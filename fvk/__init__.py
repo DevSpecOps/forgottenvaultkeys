@@ -1,9 +1,10 @@
 """
-ForgottenVaultKeys (fvk) — Zero-dependency programmatic API & CLI for secret
-detection, ML false-positive suppression, AST blast-radius analysis, runtime
-secret injection, and cryptographic commit attestation.
+ForgottenVaultKeys (fvk) v0.3.0 — Zero-dependency secret scanner, adaptive
+Markov false-positive suppressor, AST blast-radius analyzer, runtime vault
+injector, cryptographic canary generator, and Merkle commit shield.
 """
 
+from fvk.adaptive_ml import load_local_markov_profile, train_local_markov_profile
 from fvk.attestation import (
     compute_merkle_root,
     detect_semantic_drift,
@@ -12,6 +13,7 @@ from fvk.attestation import (
 )
 from fvk.auditor import audit_local_machine, inspect_jwt
 from fvk.blast_radius import analyze_blast_radius
+from fvk.canary import generate_canary_token, inspect_canary_token
 from fvk.git_shield import build_commit_trailer, verify_head_commit
 from fvk.ml_filter import is_likely_secret, markov_log_likelihood
 from fvk.runtime import load_vault_env, run_with_vault
@@ -25,7 +27,7 @@ from fvk.scanner import (
     shannon_entropy,
 )
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 __all__ = [
     "__version__",
@@ -37,9 +39,12 @@ __all__ = [
     "detect_semantic_drift",
     "export_sarif",
     "generate_attestation",
+    "generate_canary_token",
     "generate_strong_secret",
+    "inspect_canary_token",
     "inspect_jwt",
     "is_likely_secret",
+    "load_local_markov_profile",
     "load_vault_env",
     "markov_log_likelihood",
     "run_with_vault",
@@ -47,6 +52,7 @@ __all__ = [
     "scan_file",
     "scan_git_history",
     "shannon_entropy",
+    "train_local_markov_profile",
     "verify_attestation",
     "verify_head_commit",
 ]

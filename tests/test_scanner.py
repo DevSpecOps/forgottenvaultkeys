@@ -1,5 +1,5 @@
 """
-Comprehensive unit tests for ForgottenVaultKeys (fvk) v0.2.0.
+Comprehensive unit tests for ForgottenVaultKeys (fvk) v0.3.0.
 Dynamic test fixtures prevent false positives from external secret crawlers.
 """
 
@@ -48,7 +48,7 @@ class TestForgottenVaultKeysV2(unittest.TestCase):
         return fpath
 
     def test_public_exports_and_version(self) -> None:
-        self.assertEqual(fvk.__version__, "0.2.0")
+        self.assertEqual(fvk.__version__, "0.3.0")
         for sym in ("scan_directory", "analyze_blast_radius", "generate_attestation", "run_with_vault"):
             self.assertTrue(hasattr(fvk, sym))
 
@@ -139,7 +139,7 @@ class TestForgottenVaultKeysV2(unittest.TestCase):
         self._write("ok.py", "X = 1\n")
         subprocess.run(["git", "add", "."], cwd=self.base_path, check=True)
 
-        ok, trailer = build_commit_trailer(self.base_path, version="0.2.0")
+        ok, trailer = build_commit_trailer(self.base_path, version="0.3.0")
         self.assertTrue(ok)
         subprocess.run(
             ["git", "commit", "-m", f"feat: clean\n\n{trailer}"],
@@ -170,6 +170,36 @@ class TestForgottenVaultKeysV2(unittest.TestCase):
         for f in v_dir.iterdir():
             f.unlink(missing_ok=True)
         v_dir.rmdir()
+    
+    def test_adaptive_dirichlet_markov_training(self) -> None:
+        from fvk.adaptive_ml import load_local_markov_profile, train_local_markov_profile
+
+        self._write(
+            "ml_model.py",
+            "def compute_tensor_logits_grad(qk_matmul_softmax_scale): return qk_matmul_softmax_scale\n",
+        )
+        prof_path = train_local_markov_profile(self.base_path)
+        try:
+            self.assertTrue(prof_path.exists())
+            prof = load_local_markov_profile(self.base_path)
+            self.assertIsNotNone(prof)
+            self.assertGreater(prof["transitions_observed"], 10)
+        finally:
+            prof_path.unlink(missing_ok=True)
+            prof_path.parent.rmdir()
+
+    def test_cryptographic_canary_generation_and_inspection(self) -> None:
+        from fvk.canary import generate_canary_token, inspect_canary_token
+
+        decoy = generate_canary_token("payments-service")
+        self.assertTrue(decoy.startswith("AKIAFVK"))
+        self.assertEqual(len(decoy), 20)
+
+        meta = inspect_canary_token(decoy)
+        self.assertTrue(meta["is_fvk_canary"])
+        self.assertEqual(len(meta["repo_fingerprint"]), 4)
+        self.assertRegex(meta["issued_utc_date"], r"^\d{4}-\d{2}-\d{2}$")
+
 
 
 if __name__ == "__main__":

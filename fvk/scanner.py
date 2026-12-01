@@ -1,5 +1,5 @@
 """
-ForgottenVaultKeys (fvk) v0.2.0 — Zero-dependency secret scanner, ML bigram
+ForgottenVaultKeys (fvk) v0.3.0 — Zero-dependency secret scanner, ML bigram
 false-positive suppressor, AST blast-radius analyzer, runtime vault injector,
 and cryptographic commit shield.
 """
@@ -180,7 +180,7 @@ def scan_file(
             if token.startswith(("http", "eyJ")):
                 continue
             entropy = shannon_entropy(token)
-            if is_likely_secret(token, entropy, entropy_threshold, ll_threshold):
+            if is_likely_secret(token, entropy, entropy_threshold, ll_threshold, project_root=filepath.parent):
                 ll_score = markov_log_likelihood(token)
                 findings.append(
                     {
@@ -468,7 +468,7 @@ def export_sarif(findings: list[dict], output_path: Path) -> None:
                 "tool": {
                     "driver": {
                         "name": "ForgottenVaultKeys",
-                        "version": "0.2.0",
+                        "version": "0.3.0",
                         "informationUri": "https://github.com",
                         "rules": rules_metadata,
                     }
@@ -488,6 +488,8 @@ def main() -> None:
         verify_attestation,
     )
     from fvk.git_shield import prepare_commit_msg, verify_head_commit
+    from fvk.adaptive_ml import train_local_markov_profile
+    from fvk.canary import generate_canary_token, inspect_canary_token
 
     subcmd = sys.argv[int(1)] if len(sys.argv) > 1 else ""
 
@@ -582,17 +584,46 @@ def main() -> None:
             print(f"[OK] FVK Shield hook installed -> {hook}")
             sys.exit(0)
         if sh_args.prepare_msg:
-            sys.exit(prepare_commit_msg(Path(sh_args.prepare_msg), Path.cwd(), version="0.2.0"))
+            sys.exit(prepare_commit_msg(Path(sh_args.prepare_msg), Path.cwd(), version="0.3.0"))
         if sh_args.verify_head:
             ok, msg = verify_head_commit(Path.cwd())
             print(f"[FVK SHIELD] {msg}")
             sys.exit(0 if ok else 1)
+    
+    if subcmd == "train":
+        tr_p = argparse.ArgumentParser(
+            prog="fvk train",
+            description="Train local Dirichlet-Multinomial Markov profile to suppress domain false positives.",
+        )
+        tr_p.add_argument("path", nargs="?", default=".")
+        tr_args = tr_p.parse_args(sys.argv[2:])
+        profile_file = train_local_markov_profile(Path(tr_args.path))
+        print(f"[OK] Local Bayesian Markov profile saved -> {profile_file}")
+        sys.exit(0)
+
+    if subcmd == "canary":
+        cn_p = argparse.ArgumentParser(
+            prog="fvk canary",
+            description="Generate or inspect cryptographic honeytoken canary keys.",
+        )
+        cn_p.add_argument("--tag", default="default-repo", help="Repository tag embedded in canary")
+        cn_p.add_argument("--inspect", type=str, help="Decode metadata from an existing canary token")
+        cn_args = cn_p.parse_args(sys.argv[2:])
+        if cn_args.inspect:
+            info = inspect_canary_token(cn_args.inspect)
+            for k, v in info.items():
+                print(f"  {k}: {v}")
+            sys.exit(0 if info.get("is_fvk_canary") else 1)
+        token = generate_canary_token(cn_args.tag)
+        print(f"[CANARY] Decoy token generated: {token}")
+        sys.exit(0)
+
 
     parser = argparse.ArgumentParser(
         prog="fvk",
-        description="ForgottenVaultKeys v0.2.0 — ML secret scanner, AST blast-radius & Merkle commit shield.",
+        description="ForgottenVaultKeys v0.3.0 — ML secret scanner, AST blast-radius & Merkle commit shield.",
     )
-    parser.add_argument("--version", action="version", version="%(prog)s 0.2.0")
+    parser.add_argument("--version", action="version", version="%(prog)s 0.3.0")
     parser.add_argument("paths", nargs="*", default=["."])
     parser.add_argument("--roast", action="store_true")
     parser.add_argument("--entropy", type=float, default=4.6)

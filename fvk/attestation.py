@@ -130,7 +130,7 @@ def generate_attestation(
 
     payload = {
         "schema": "fvk-attestation-v1",
-        "tool_version": "0.2.0",
+        "tool_version": "0.3.0",
         "timestamp_utc": int(time.time()),
         "project": project_root.resolve().name,
         "status": status,

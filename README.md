@@ -1,10 +1,10 @@
 # ForgottenVaultKeys (`fvk`)
 
 [![CI (WinLinMac)](https://github.com)](https://github.com)
+[![Release & PyPI](https://github.com)](https://github.com)
 [![PyPI version](https://shields.io)](https://pypi.org)
 [![Python versions](https://shields.io)](https://pypi.org)
-[![Dependencies](https://shields.io)](https://github.com)
-[![License: MIT](https://shields.io)](https://opensource.org)
+[![License: MIT](https://shields.io)](https://github.com)
 
 **Zero-dependency secret scanner, 2D Markov false-positive suppressor, AST blast-radius analyzer, in-memory runtime vault injector, and cryptographic commit shield.**
 
