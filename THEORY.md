@@ -55,7 +55,7 @@ To bridge the gap between theoretical threat modeling and empirical incident res
 Common IitM primitives include:
 1. **Key Material Leakage:** Committing high-entropy secrets (API tokens, asymmetric private keys, symmetric master keys) to distributed version control systems, rendering keyspace size irrelevant.
 2. **Access Control Nullification:** Deploying permissive filesystem masks (`0777`) or binding internal stateful services (e.g., Redis, PostgreSQL, Elasticsearch) to wildcard network interfaces (`0.0.0.0/0`) without transport or identity verification.
-3. **Authentication Bypass Persistence:** Introducing temporary conditional flags (`TODO`, `FIXME`, debug tokens) that disable verification mechanisms in production environments.
+3. **Authentication Bypass Persistence:** Introducing temporary conditional flags (`TODO`, `FIXME`, debug tokens) that disable verification mechanisms in production environments. <!-- fvk:ignore -->
 
 ---
 

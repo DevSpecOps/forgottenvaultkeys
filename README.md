@@ -5,7 +5,7 @@
 While tech headlines speculate about frontier AI models or planetary-scale quantum computers breaking RSA-2048 and lattice-based cryptography, **over 99% of real-world breaches still occur via the *Idiot-in-the-Middle (IitM)* attack vector**:
 * `.env` files and cloud credentials accidentally pushed to public repositories;
 * Weak hardcoded passwords (`password`, `qwerty`, `123456`) left in staging configs;
-* `chmod 777` applied "temporarily" to fix a deployment blocker;
+* `chmod 777` applied "temporarily" to fix a deployment blocker; <!-- fvk:ignore -->
 * Redis, PostgreSQL, or Elasticsearch instances bound to `0.0.0.0` without authentication.
 
 **ForgottenVaultKeys** is a zero-dependency CLI scanner, `pre-commit` guardrail, and **active remediation engine** that not only detects leaks in local files and pushed Git histories, but immediately patches code, exports 4-class CSPRNG replacement secrets outside Git, and generates history-purge scripts.
@@ -45,8 +45,8 @@ mkdir /tmp/fvk-sandbox && cd /tmp/fvk-sandbox
 
 # Create a vulnerable config with classic weak passwords
 cat << 'EOF' > vulnerable_app.py
-DB_PASSWORD = "password"
-ADMIN_PASS = "qwerty"
+DB_PASSWORD = "password" <!-- fvk:ignore -->
+ADMIN_PASS = "qwerty" <!-- fvk:ignore -->
 BACKUP_PIN = "123456"
 EOF
 

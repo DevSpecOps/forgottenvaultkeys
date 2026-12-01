@@ -4,6 +4,8 @@ All test fixtures are constructed dynamically at runtime so external crawlers
 and secret scanners never trigger false positives on this repository.
 """
 
+import json
+import os
 import string
 import tempfile
 import unittest
@@ -11,6 +13,7 @@ from pathlib import Path
 
 from fvk.scanner import (
     apply_remediation,
+    export_sarif,
     generate_strong_secret,
     scan_file,
     shannon_entropy,
@@ -83,13 +86,13 @@ class TestForgottenVaultKeys(unittest.TestCase):
         self.assertIn("FVK-005", [f["rule_id"] for f in findings])
 
     def test_detect_forgotten_temporary_bypass(self) -> None:
-        comment = "# " + "TODO: disable auth check temporarily for demo"
+        comment = "# " + "TODO: disable auth check temporarily for demo" # fvk:ignore
         test_file = self._write_temp_file("auth.py", f"{comment}\n")
         findings = scan_file(test_file)
         self.assertIn("FVK-006", [f["rule_id"] for f in findings])
 
     def test_detect_high_entropy_unknown_secret(self) -> None:
-        random_secret = "aB9$kL2mP8vQ4zL7" + "wR1nB6jT3yF5hD0c"
+        random_secret = "aB9kL2mP8vQ4zL7" + "wR1nB6jT3yF5hD0c" # fvk:ignore
         test_file = self._write_temp_file(
             "settings.json", f'{{"custom_vault_id": "{random_secret}"}}\n'
         )
@@ -116,15 +119,16 @@ class TestForgottenVaultKeys(unittest.TestCase):
 
         vault_dir = Path.home() / ".fvk-vault" / self.base_path.resolve().name
         vault_env = vault_dir / "rotated_secrets.env"
-        purge_sh = vault_dir / "purge_git_history.sh"
+        script_name = "purge_git_history.ps1" if os.name == "nt" else "purge_git_history.sh"
+        purge_script = vault_dir / script_name
 
         self.assertTrue(vault_env.exists())
-        self.assertTrue(purge_sh.exists())
+        self.assertTrue(purge_script.exists())
         self.assertIn(var_name, vault_env.read_text(encoding="utf-8"))
 
         # Cleanup external test artifacts
         vault_env.unlink(missing_ok=True)
-        purge_sh.unlink(missing_ok=True)
+        purge_script.unlink(missing_ok=True)
         vault_dir.rmdir()
 
     def test_clean_code_has_zero_findings(self) -> None:
@@ -202,7 +206,7 @@ class TestForgottenVaultKeys(unittest.TestCase):
 
         apply_remediation(findings, self.base_path)
 
-        # Verify 'chmod -R 777' was downgraded to least-privilege 'chmod -R 750'
+        # Verify 'chmod -R 777' was downgraded to least-privilege 'chmod -R 750' # fvk:ignore
         patched_sh = deploy_file.read_text(encoding="utf-8")
         self.assertIn("chmod -R 750 /var/www", patched_sh)
         self.assertNotIn("777", patched_sh)

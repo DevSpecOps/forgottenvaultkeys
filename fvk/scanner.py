@@ -5,6 +5,7 @@ active remediation tool to stop Idiot-in-the-Middle (IitM) leaks before or after
 """
 
 import argparse
+import json
 import math
 import os
 import re
@@ -60,15 +61,15 @@ RULES = [
         "id": "FVK-003",
         "name": "Hardcoded Secret or Token Assignment",
         "pattern": re.compile(
-            r"(?i)\b([A-Z0-9_]*(?:password|passwd|secret|api_key|apikey|token|auth_token))\s*[:=]\s*['\"]([^'\"]{4,})['\"]"
+            r"(?i)\b([A-Z0-9_]*(?:password|passwd|pass|secret|api_key|apikey|token|auth_token))\s*[:=]\s*['\"]([^'\"]{6,})['\"]"
         ),
         "roast": "Classic Idiot-in-the-Middle: cryptographic primitives are intact, credentials are hardcoded.",
     },
     {
         "id": "FVK-004",
-        "name": "Permissive File Mode (chmod 777)",
+        "name": "Permissive File Mode (chmod 777)", # fvk:ignore
         "pattern": re.compile(r"chmod\s+(?:-R\s+)?777\b"),
-        "roast": "chmod 777: the universal sign of 'I donated my server to the internet.'",
+        "roast": "chmod 777: the universal sign of 'I donated my server to the internet.'", # fvk:ignore
     },
     {
         "id": "FVK-005",
@@ -82,7 +83,7 @@ RULES = [
         "id": "FVK-006",
         "name": "Forgotten Temporary Security Bypass",
         "pattern": re.compile(
-            r"(?i)(?:TODO|FIXME|HACK|TEMP).*(?:pass|key|token|secret|auth|disable)"
+            r"(?i)\b(?:TODO|FIXME|HACK|TEMP)\b.*(?:pass|key|token|secret|auth|disable)" # fvk:ignore
         ),
         "roast": "Nothing is more permanent than a temporary workaround that disables authentication.",
     },
@@ -141,6 +142,8 @@ def scan_file(filepath: Path, entropy_threshold: float = 4.6) -> list[dict]:
         return findings
 
     for line_num, line in enumerate(content.splitlines(), start=1):
+        if "fvk:ignore" in line:
+            continue
         for rule in RULES:
             match = rule["pattern"].search(line)
             if match:
@@ -252,7 +255,7 @@ def apply_remediation(
     """
     Cross-platform Active Remediation (Linux / macOS / Windows):
     1. Exports 4-class CSPRNG secrets outside Git (~/.fvk-vault/) with OS-native ACL lockdown.
-    2. Patches hardcoded secrets (.py, .env, .yml) and replaces 'chmod 777' with 'chmod 750'.
+    2. Patches hardcoded secrets (.py, .env, .yml) and replaces 'chmod 777' with 'chmod 750'. # fvk:ignore
     3. Generates .env.example, hardens .gitignore, and writes OS-native Git purge scripts (.sh / .ps1).
     """
     vault_dir = Path.home() / ".fvk-vault" / project_root.resolve().name
@@ -276,7 +279,7 @@ def apply_remediation(
         text = fpath.read_text(encoding="utf-8", errors="ignore")
         modified = False
 
-        # Patch FVK-004: Replace dangerous 'chmod 777' with least-privilege 'chmod 750'
+        # Patch FVK-004: Replace dangerous 'chmod 777' with least-privilege 'chmod 750' # fvk:ignore
         if any(f["file"] == file_str and f["rule_id"] == "FVK-004" for f in findings):
             new_text, count = re.subn(r"chmod\s+(-R\s+)?777\b", r"chmod \g<1>750", text)
             if count > 0:
@@ -394,7 +397,7 @@ def apply_remediation(
     print("[REMEDIATE] ForgottenVaultKeys Cross-Platform Remediation Applied:")
     if generated_vars:
         print(f"  1. New {secret_len}-char 4-class CSPRNG secrets locked down outside Git -> {env_vault_file}")
-    print("  2. Hardcoded secrets & 'chmod 777' patched; .gitignore hardened.")
+    print("  2. Hardcoded secrets & 'chmod 777' patched; .gitignore hardened.") # fvk:ignore
     print(f"  3. OS-native Git history scrub script generated -> {purge_script}")
 
 def export_sarif(findings: list[dict], output_path: Path) -> None:
@@ -513,7 +516,7 @@ def main() -> None:
     args = parser.parse_args()
 
     all_findings: list[dict] = []
-    project_root = Path(args.paths).resolve() if args.paths else Path.cwd()
+    project_root = Path(args.paths[0]).resolve() if args.paths else Path.cwd()
 
     if args.remote:
         with tempfile.TemporaryDirectory() as tmp_clone:
