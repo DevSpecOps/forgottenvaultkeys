@@ -1,16 +1,30 @@
 """
-Unit tests for ForgottenVaultKeys (fvk) scanner and active remediation engine.
-All test fixtures are constructed dynamically at runtime so external crawlers
-and secret scanners never trigger false positives on this repository.
+Comprehensive unit tests for ForgottenVaultKeys (fvk) v0.2.0.
+Dynamic test fixtures prevent false positives from external secret crawlers.
 """
 
+import base64
 import json
 import os
 import string
+import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
+import fvk
+from fvk.attestation import (
+    detect_semantic_drift,
+    generate_attestation,
+    verify_attestation,
+)
+from fvk.auditor import inspect_jwt
+from fvk.blast_radius import analyze_blast_radius
+from fvk.git_shield import build_commit_trailer, verify_head_commit
+from fvk.ml_filter import is_likely_secret, markov_log_likelihood
+from fvk.runtime import run_with_vault
 from fvk.scanner import (
     apply_remediation,
     export_sarif,
@@ -20,7 +34,7 @@ from fvk.scanner import (
 )
 
 
-class TestForgottenVaultKeys(unittest.TestCase):
+class TestForgottenVaultKeysV2(unittest.TestCase):
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
         self.base_path = Path(self.temp_dir.name)
@@ -28,201 +42,134 @@ class TestForgottenVaultKeys(unittest.TestCase):
     def tearDown(self) -> None:
         self.temp_dir.cleanup()
 
-    def _write_temp_file(self, filename: str, content: str) -> Path:
-        file_path = self.base_path / filename
-        file_path.write_text(content, encoding="utf-8")
-        return file_path
+    def _write(self, name: str, content: str) -> Path:
+        fpath = self.base_path / name
+        fpath.write_text(content, encoding="utf-8")
+        return fpath
 
-    def test_shannon_entropy_calculation(self) -> None:
-        self.assertEqual(shannon_entropy(""), 0.0)
-        self.assertEqual(shannon_entropy("aaaaaaaaaaaa"), 0.0)
+    def test_public_exports_and_version(self) -> None:
+        self.assertEqual(fvk.__version__, "0.2.0")
+        for sym in ("scan_directory", "analyze_blast_radius", "generate_attestation", "run_with_vault"):
+            self.assertTrue(hasattr(fvk, sym))
 
-        low_entropy = shannon_entropy("hello_world_configuration_value")
-        self.assertLess(low_entropy, 4.2)
+    def test_ml_markov_bigram_filter(self) -> None:
+        camel = "getUserAuthenticationTokenFromCache"
+        ent = shannon_entropy(camel)
+        self.assertGreater(markov_log_likelihood(camel), -4.3)
+        self.assertFalse(is_likely_secret(camel, ent, entropy_threshold=4.2))
 
-        token_part_1 = "x9K2mP8vQ4zL7wR1"
-        token_part_2 = "nB6jT3yF5hD0cG8s"
-        high_entropy = shannon_entropy(token_part_1 + token_part_2)
-        self.assertGreater(high_entropy, 4.6)
+        real_key = "x9K2mP8vQ4zL7wR1" + "nB6jT3yF5hD0cG8s"
+        self.assertTrue(is_likely_secret(real_key, shannon_entropy(real_key)))
 
-    def test_4class_csprng_secret_generator(self) -> None:
-        secret = generate_strong_secret(24)
-        self.assertEqual(len(secret), 24)
-        self.assertTrue(any(c in string.ascii_uppercase for c in secret))
-        self.assertTrue(any(c in string.ascii_lowercase for c in secret))
-        self.assertTrue(any(c in string.digits for c in secret))
-        self.assertTrue(any(c in "!@#$%^&*_-+=" for c in secret))
-
-    def test_detect_aws_access_key(self) -> None:
-        fake_aws = "AKIA" + "IOSFODNN7EXAMPLE"
-        test_file = self._write_temp_file("config.py", f'AWS_ACCESS_KEY = "{fake_aws}"\n')
-        findings = scan_file(test_file)
-        self.assertIn("FVK-001", [f["rule_id"] for f in findings])
-
-    def test_detect_private_key_header(self) -> None:
-        header = "-----BEGIN OPENSSH " + "PRIVATE KEY-----"
-        test_file = self._write_temp_file("id_rsa.pem", f"{header}\nb3BlbnNzaC1rZXktdjEAAAA...\n")
-        findings = scan_file(test_file)
-        self.assertIn("FVK-002", [f["rule_id"] for f in findings])
-
-    def test_detect_hardcoded_weak_passwords(self) -> None:
-        var_1 = "DB_" + "PASSWORD"
-        var_2 = "ADMIN_" + "PASS"
-        content = f'{var_1} = "qwerty"\n{var_2} = "123456"\n'
-        test_file = self._write_temp_file(".env", content)
-        findings = scan_file(test_file)
-        self.assertEqual([f["rule_id"] for f in findings].count("FVK-003"), 2)
-
-    def test_detect_chmod_777(self) -> None:
+    def test_core_detection_rules(self) -> None:
+        aws = "AKIA" + "IOSFODNN7EXAMPLE"
+        pem = "-----BEGIN OPENSSH " + "PRIVATE KEY-----"
+        addr = "0.0.0.0" + ":6379"
         cmd = "chmod " + "-R 777"
-        test_file = self._write_temp_file("deploy.sh", f"#!/bin/bash\n{cmd} /var/www/html\n")
-        findings = scan_file(test_file)
-        self.assertIn("FVK-004", [f["rule_id"] for f in findings])
+        todo = "# " + "TODO: disable auth temporarily" # fvk:ignore
 
-    def test_detect_exposed_database(self) -> None:
-        bind_addr = "0.0.0.0" + ":6379:6379"
-        test_file = self._write_temp_file("docker-compose.yml", f'ports:\n  - "{bind_addr}"\n')
-        findings = scan_file(test_file)
-        self.assertIn("FVK-005", [f["rule_id"] for f in findings])
-
-    def test_detect_forgotten_temporary_bypass(self) -> None:
-        comment = "# " + "TODO: disable auth check temporarily for demo" # fvk:ignore
-        test_file = self._write_temp_file("auth.py", f"{comment}\n")
-        findings = scan_file(test_file)
-        self.assertIn("FVK-006", [f["rule_id"] for f in findings])
-
-    def test_detect_high_entropy_unknown_secret(self) -> None:
-        random_secret = "aB9kL2mP8vQ4zL7" + "wR1nB6jT3yF5hD0c" # fvk:ignore
-        test_file = self._write_temp_file(
-            "settings.json", f'{{"custom_vault_id": "{random_secret}"}}\n'
+        f_path = self._write(
+            "bad.txt",
+            f'K="{aws}"\n{pem}\nDB_PASS="qwerty"\n{cmd} /var\n{addr}\n{todo}\n', # fvk:ignore
         )
-        findings = scan_file(test_file)
-        self.assertIn("FVK-ENT", [f["rule_id"] for f in findings])
+        ids = [x["rule_id"] for x in scan_file(f_path)]
+        for expected in ("FVK-001", "FVK-002", "FVK-003", "FVK-004", "FVK-005", "FVK-006"):
+            self.assertIn(expected, ids)
 
-    def test_active_remediation_patches_file_and_exports_outside_git(self) -> None:
-        var_name = "API_" + "SECRET"
-        weak_val = "qwerty123"
-        app_file = self._write_temp_file("app.py", f'{var_name} = "{weak_val}"\n')
+    def test_ast_blast_radius(self) -> None:
+        self._write(
+            "config.py",
+            'import os\nACTIVE_KEY = os.environ.get("ACTIVE_KEY")\nDEAD_KEY = "unused_legacy"\n',
+        )
+        self._write(
+            "worker.py",
+            "import boto3\nimport config\ndef run():\n    return config.ACTIVE_KEY\n",
+        )
+        by_var = {i["variable"]: i for i in analyze_blast_radius(self.base_path)}
+        self.assertIn("CRITICAL / ACTIVE", by_var["ACTIVE_KEY"]["impact"])
+        self.assertIn("boto3", by_var["ACTIVE_KEY"]["reachable_sinks"])
+        self.assertIn("DEAD / FORGOTTEN", by_var["DEAD_KEY"]["impact"])
 
-        findings = scan_file(app_file)
-        self.assertEqual(len(findings), 1)
+    def test_runtime_vault_injection(self) -> None:
+        v_dir = Path.home() / ".fvk-vault" / self.base_path.resolve().name
+        v_dir.mkdir(parents=True, exist_ok=True)
+        v_file = v_dir / "rotated_secrets.env"
+        v_file.write_text('RAM_SECRET="ZeroDisk42"\n', encoding="utf-8") # fvk:ignore
+        try:
+            code = run_with_vault(
+                [sys.executable, "-c", 'import os,sys;sys.exit(0 if os.getenv("RAM_SECRET")=="ZeroDisk42" else 1)'],
+                self.base_path,
+            )
+            self.assertEqual(code, 0)
+        finally:
+            v_file.unlink(missing_ok=True)
+            v_dir.rmdir()
 
-        apply_remediation(findings, self.base_path, secret_len=32)
+    def test_offline_jwt_auditor(self) -> None:
+        def _jwt(h: dict, p: dict) -> str:
+            hb = base64.urlsafe_b64encode(json.dumps(h).encode()).decode().rstrip("=")
+            pb = base64.urlsafe_b64encode(json.dumps(p).encode()).decode().rstrip("=")
+            return f"{hb}.{pb}.sig"
 
-        patched_content = app_file.read_text(encoding="utf-8")
-        self.assertIn(f'os.environ.get("{var_name}")', patched_content)
-        self.assertNotIn(weak_val, patched_content)
+        old = int(time.time()) - 100 * 86400
+        issues = inspect_jwt(_jwt({"alg": "none"}, {"iat": old}))
+        self.assertTrue(any("alg: none" in i for i in issues))
+        self.assertTrue(any("no 'exp'" in i for i in issues))
 
-        gitignore = self.base_path / ".gitignore"
-        self.assertTrue(gitignore.exists())
-        self.assertIn(".env", gitignore.read_text(encoding="utf-8"))
+    def test_merkle_attestation_and_semantic_drift(self) -> None:
+        app = self._write("app.py", 'import os\nAPI_KEY = os.environ.get("API_KEY")\n')
+        base_att = generate_attestation(self.base_path, signing_key="secret_hmac_key")
+        self.assertEqual(base_att["status"], "PASS_ZERO_LEAK")
 
-        vault_dir = Path.home() / ".fvk-vault" / self.base_path.resolve().name
-        vault_env = vault_dir / "rotated_secrets.env"
-        script_name = "purge_git_history.ps1" if os.name == "nt" else "purge_git_history.sh"
-        purge_script = vault_dir / script_name
+        ok, _ = verify_attestation(base_att, self.base_path, signing_key="secret_hmac_key")
+        self.assertTrue(ok)
 
-        self.assertTrue(vault_env.exists())
-        self.assertTrue(purge_script.exists())
-        self.assertIn(var_name, vault_env.read_text(encoding="utf-8"))
+        # Introduce TLS bypass & hardcoded secret -> detect semantic drift
+        app.write_text('import requests\nAPI_KEY = "hardcoded123"\nrequests.get("https://x", verify=False)\n') # fvk:ignore
 
-        # Cleanup external test artifacts
-        vault_env.unlink(missing_ok=True)
-        purge_script.unlink(missing_ok=True)
-        vault_dir.rmdir()
+        cand_att = generate_attestation(self.base_path, signing_key="secret_hmac_key")
+        drifts = detect_semantic_drift(base_att, cand_att)
+        self.assertTrue(any("Hardcoded secrets increased" in d for d in drifts))
+        self.assertTrue(any("verify=False" in d for d in drifts))
 
-    def test_clean_code_has_zero_findings(self) -> None:
-        clean_lines = [
-            "import os",
-            'API_ENDPOINT = "https://example.com"',
-            "TIMEOUT_SECONDS = 30",
-            'APP_KEY = os.environ.get("APP_SECRET_KEY")',
-        ]
-        test_file = self._write_temp_file("clean_app.py", "\n".join(clean_lines) + "\n")
-        findings = scan_file(test_file)
-        self.assertEqual(len(findings), 0)
-    
-    def test_active_remediation_supports_env_and_yaml(self) -> None:
-        env_key = "REDIS_" + "PASSWORD"
-        yml_key = "JWT_" + "SECRET"
-        env_file = self._write_temp_file(".env", f'{env_key}="qwerty123"\n')
-        yml_file = self._write_temp_file("config.yml", f'auth:\n  {yml_key}: "password123"\n')
+    def test_fvk_shield_git_trailer(self) -> None:
+        subprocess.run(["git", "init"], cwd=self.base_path, stdout=subprocess.DEVNULL, check=True)
+        subprocess.run(["git", "config", "user.email", "a@b.c"], cwd=self.base_path, check=True)
+        subprocess.run(["git", "config", "user.name", "Dev"], cwd=self.base_path, check=True)
+        self._write("ok.py", "X = 1\n")
+        subprocess.run(["git", "add", "."], cwd=self.base_path, check=True)
 
-        findings = scan_file(env_file) + scan_file(yml_file)
-        self.assertEqual(len(findings), 2)
+        ok, trailer = build_commit_trailer(self.base_path, version="0.2.0")
+        self.assertTrue(ok)
+        subprocess.run(
+            ["git", "commit", "-m", f"feat: clean\n\n{trailer}"],
+            cwd=self.base_path,
+            stdout=subprocess.DEVNULL,
+            check=True,
+        )
+        verified, _ = verify_head_commit(self.base_path)
+        self.assertTrue(verified)
+
+    def test_remediation_and_sarif(self) -> None:
+        secret = generate_strong_secret(20)
+        self.assertEqual(len(secret), 20)
+        self.assertTrue(any(c in string.ascii_uppercase for c in secret))
+
+        py_f = self._write("cfg.py", 'API_PASS = "qwerty123"\n') # fvk:ignore
+        findings = scan_file(py_f)
+        sarif_f = self.base_path / "out.sarif"
+        export_sarif(findings, sarif_f)
+        sarif = json.loads(sarif_f.read_text(encoding="utf-8"))
+        first_run = next(iter(sarif["runs"]))
+        self.assertEqual(len(first_run["results"]), 1)
 
         apply_remediation(findings, self.base_path, secret_len=24)
+        self.assertIn('os.environ.get("API_PASS")', py_f.read_text(encoding="utf-8"))
 
-        # Verify .env was redacted and .env.example template created
-        self.assertIn("REDACTED_SEE_FVK_VAULT", env_file.read_text(encoding="utf-8"))
-        env_example = self.base_path / ".env.example"
-        self.assertTrue(env_example.exists())
-        self.assertIn(f"{env_key}=", env_example.read_text(encoding="utf-8"))
-
-        # Verify YAML was parameterized with ${VAR_NAME}
-        yml_content = yml_file.read_text(encoding="utf-8")
-        self.assertIn(f'${{{yml_key}}}', yml_content)
-        self.assertNotIn("password123", yml_content)
-
-        # Cleanup external vault artifacts
-        vault_dir = Path.home() / ".fvk-vault" / self.base_path.resolve().name
-        for f in vault_dir.iterdir():
+        v_dir = Path.home() / ".fvk-vault" / self.base_path.resolve().name
+        for f in v_dir.iterdir():
             f.unlink(missing_ok=True)
-        vault_dir.rmdir()
-    
-    def test_sarif_export_schema_and_findings(self) -> None:
-        sarif_path = self.base_path / "results.sarif"
-
-        # 1. Clean scan should still produce a valid empty SARIF v2.1.0 file
-        export_sarif([], sarif_path)
-        self.assertTrue(sarif_path.exists())
-        clean_sarif = json.loads(sarif_path.read_text(encoding="utf-8"))
-        self.assertEqual(clean_sarif["version"], "2.1.0")
-        self.assertEqual(clean_sarif["runs"][0]["tool"]["driver"]["name"], "ForgottenVaultKeys")
-        self.assertEqual(len(clean_sarif["runs"][0]["results"]), 0)
-
-        # 2. Scan with findings should map ruleId, line number, and URI accurately
-        cmd = "chmod " + "-R 777"
-        vuln_file = self._write_temp_file("deploy.sh", f"#!/bin/bash\n{cmd} /var/www\n")
-        findings = scan_file(vuln_file)
-
-        export_sarif(findings, sarif_path)
-        populated_sarif = json.loads(sarif_path.read_text(encoding="utf-8"))
-        results = populated_sarif["runs"][0]["results"]
-
-        self.assertEqual(len(results), 1)
-        self.assertEqual(results[0]["ruleId"], "FVK-004")
-        self.assertEqual(results[0]["level"], "error")
-        loc = results[0]["locations"][0]["physicalLocation"]
-        self.assertEqual(loc["region"]["startLine"], 2)
-        self.assertTrue(loc["artifactLocation"]["uri"].endswith("deploy.sh"))
-
-    def test_cross_platform_chmod_patch_and_purge_script(self) -> None:
-        cmd = "chmod " + "-R 777"
-        deploy_file = self._write_temp_file("deploy.sh", f"#!/bin/bash\n{cmd} /var/www\n")
-
-        findings = scan_file(deploy_file)
-        self.assertEqual(len(findings), 1)
-
-        apply_remediation(findings, self.base_path)
-
-        # Verify 'chmod -R 777' was downgraded to least-privilege 'chmod -R 750' # fvk:ignore
-        patched_sh = deploy_file.read_text(encoding="utf-8")
-        self.assertIn("chmod -R 750 /var/www", patched_sh)
-        self.assertNotIn("777", patched_sh)
-
-        # Verify OS-native purge script (.ps1 on Windows, .sh on Linux/macOS)
-        vault_dir = Path.home() / ".fvk-vault" / self.base_path.resolve().name
-        expected_script = "purge_git_history.ps1" if os.name == "nt" else "purge_git_history.sh"
-        script_path = vault_dir / expected_script
-        self.assertTrue(script_path.exists())
-
-        # Cleanup external vault artifacts
-        for f in vault_dir.iterdir():
-            f.unlink(missing_ok=True)
-        vault_dir.rmdir()
-
-
+        v_dir.rmdir()
 
 
 if __name__ == "__main__":

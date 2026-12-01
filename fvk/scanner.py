@@ -1,7 +1,7 @@
-#!/usr/bin/env python3
 """
-ForgottenVaultKeys (fvk) — Lightweight zero-dependency secret scanner and
-active remediation tool to stop Idiot-in-the-Middle (IitM) leaks before or after push.
+ForgottenVaultKeys (fvk) v0.2.0 — Zero-dependency secret scanner, ML bigram
+false-positive suppressor, AST blast-radius analyzer, runtime vault injector,
+and cryptographic commit shield.
 """
 
 import argparse
@@ -15,6 +15,11 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+from fvk.auditor import JWT_PATTERN, audit_local_machine, inspect_jwt
+from fvk.blast_radius import analyze_blast_radius
+from fvk.ml_filter import is_likely_secret, markov_log_likelihood
+from fvk.runtime import run_with_vault
 
 IGNORED_DIRS = {
     ".git",
@@ -67,9 +72,9 @@ RULES = [
     },
     {
         "id": "FVK-004",
-        "name": "Permissive File Mode (chmod 777)", # fvk:ignore
+        "name": "Permissive File Mode (chmod 777)",  # fvk:ignore
         "pattern": re.compile(r"chmod\s+(?:-R\s+)?777\b"),
-        "roast": "chmod 777: the universal sign of 'I donated my server to the internet.'", # fvk:ignore
+        "roast": "Permissive 777 mode: the universal sign of donating a server to the internet.",
     },
     {
         "id": "FVK-005",
@@ -83,7 +88,7 @@ RULES = [
         "id": "FVK-006",
         "name": "Forgotten Temporary Security Bypass",
         "pattern": re.compile(
-            r"(?i)\b(?:TODO|FIXME|HACK|TEMP)\b.*(?:pass|key|token|secret|auth|disable)" # fvk:ignore
+            r"(?i)\b(?:TODO|FIXME|HACK|TEMP)\b.*(?:pass|key|token|secret|auth|disable)"  # fvk:ignore
         ),
         "roast": "Nothing is more permanent than a temporary workaround that disables authentication.",
     },
@@ -103,38 +108,30 @@ def shannon_entropy(data: str) -> float:
 
 
 def generate_strong_secret(length: int = 32) -> str:
-    """
-    Generate a CSPRNG secret enforcing all 4 character classes
-    (uppercase, lowercase, digits, special symbols) with Fisher-Yates
-    cryptographic shuffling via secrets.SystemRandom().
-    """
+    """Generate a 4-class CSPRNG secret shuffled via secrets.SystemRandom()."""
     if length < 12:
         length = 12
-
     upper = string.ascii_uppercase
     lower = string.ascii_lowercase
     digits = string.digits
     specials = "!@#$%^&*_-+="
     full_alphabet = upper + lower + digits + specials
 
-    # Guarantee at least one character from each of the 4 classes
-    password_chars = [
+    chars = [
         secrets.choice(upper),
         secrets.choice(lower),
         secrets.choice(digits),
         secrets.choice(specials),
     ]
-
-    # Fill remaining length from the combined pool
-    password_chars.extend(secrets.choice(full_alphabet) for _ in range(length - 4))
-
-    # Cryptographically shuffle to eliminate positional bias
-    secrets.SystemRandom().shuffle(password_chars)
-    return "".join(password_chars)
+    chars.extend(secrets.choice(full_alphabet) for _ in range(length - 4))
+    secrets.SystemRandom().shuffle(chars)
+    return "".join(chars)
 
 
-def scan_file(filepath: Path, entropy_threshold: float = 4.6) -> list[dict]:
-    """Scan a single file against regex rules and Shannon entropy heuristics."""
+def scan_file(
+    filepath: Path, entropy_threshold: float = 4.6, ll_threshold: float = -4.45
+) -> list[dict]:
+    """Scan a file using regex rules, offline JWT inspection, and 2D (Entropy + Markov) scoring."""
     findings = []
     try:
         content = filepath.read_text(encoding="utf-8", errors="ignore")
@@ -144,6 +141,7 @@ def scan_file(filepath: Path, entropy_threshold: float = 4.6) -> list[dict]:
     for line_num, line in enumerate(content.splitlines(), start=1):
         if "fvk:ignore" in line:
             continue
+
         for rule in RULES:
             match = rule["pattern"].search(line)
             if match:
@@ -164,16 +162,33 @@ def scan_file(filepath: Path, entropy_threshold: float = 4.6) -> list[dict]:
                     }
                 )
 
+        for jwt_match in JWT_PATTERN.findall(line):
+            for issue in inspect_jwt(jwt_match):
+                findings.append(
+                    {
+                        "file": str(filepath),
+                        "line": line_num,
+                        "rule_id": "FVK-JWT",
+                        "name": f"JWT Hygiene Anomaly ({issue})",
+                        "roast": "Hardcoded JWT tokens age like milk — keep them out of source control.",
+                        "snippet": line.strip()[:100],
+                        "var_name": "JWT_TOKEN",
+                    }
+                )
+
         for token in re.findall(r"['\"]([A-Za-z0-9+/=_-]{24,64})['\"]", line):
+            if token.startswith(("http", "eyJ")):
+                continue
             entropy = shannon_entropy(token)
-            if entropy >= entropy_threshold and not token.startswith("http"):
+            if is_likely_secret(token, entropy, entropy_threshold, ll_threshold):
+                ll_score = markov_log_likelihood(token)
                 findings.append(
                     {
                         "file": str(filepath),
                         "line": line_num,
                         "rule_id": "FVK-ENT",
-                        "name": f"High Entropy String ({entropy:.2f} bits/char)",
-                        "roast": "Suspiciously uniform randomness detected. Looks like a forgotten vault key.",
+                        "name": f"High-Entropy Secret (H={entropy:.2f}, Markov LL={ll_score:.2f})",
+                        "roast": "Failed both randomness and natural-language bigram checks. Definitely a key.",
                         "snippet": line.strip()[:100],
                         "var_name": "RECOVERED_API_TOKEN",
                     }
@@ -182,12 +197,14 @@ def scan_file(filepath: Path, entropy_threshold: float = 4.6) -> list[dict]:
     return findings
 
 
-def scan_directory(target: Path, entropy_threshold: float) -> list[dict]:
+def scan_directory(
+    target: Path, entropy_threshold: float = 4.6, ll_threshold: float = -4.45
+) -> list[dict]:
     """Recursively scan a file or directory."""
     findings = []
     if target.is_file():
         if target.suffix.lower() not in IGNORED_EXTS:
-            findings.extend(scan_file(target, entropy_threshold))
+            findings.extend(scan_file(target, entropy_threshold, ll_threshold))
         return findings
 
     for root, dirs, files in os.walk(target):
@@ -195,11 +212,13 @@ def scan_directory(target: Path, entropy_threshold: float) -> list[dict]:
         for file in files:
             file_path = Path(root) / file
             if file_path.suffix.lower() not in IGNORED_EXTS:
-                findings.extend(scan_file(file_path, entropy_threshold))
+                findings.extend(scan_file(file_path, entropy_threshold, ll_threshold))
     return findings
 
 
-def scan_git_history(repo_path: Path, entropy_threshold: float) -> list[dict]:
+def scan_git_history(
+    repo_path: Path, entropy_threshold: float = 4.6, ll_threshold: float = -4.45
+) -> list[dict]:
     """Scan full Git commit diffs to catch secrets deleted in later commits."""
     try:
         result = subprocess.run(
@@ -218,19 +237,17 @@ def scan_git_history(repo_path: Path, entropy_threshold: float) -> list[dict]:
         tmp_path = Path(tmp.name)
 
     try:
-        findings = scan_file(tmp_path, entropy_threshold)
+        findings = scan_file(tmp_path, entropy_threshold, ll_threshold)
         for item in findings:
             item["file"] = f"git-history:{repo_path.name}"
         return findings
     finally:
         tmp_path.unlink(missing_ok=True)
 
+
 def _lock_down_path(target: Path, is_dir: bool = False) -> None:
-    """
-    Enforce owner-only permissions across Linux, macOS, and Windows (NTFS ACLs).
-    """
+    """Enforce owner-only permissions across Linux, macOS, and Windows (NTFS ACLs)."""
     if os.name == "nt":
-        # On Windows, restrict NTFS ACLs strictly to the current user
         username = os.environ.get("USERNAME", "")
         if username:
             subprocess.run(
@@ -252,25 +269,22 @@ def _lock_down_path(target: Path, is_dir: bool = False) -> None:
 def apply_remediation(
     findings: list[dict], project_root: Path, secret_len: int = 32
 ) -> None:
-    """
-    Cross-platform Active Remediation (Linux / macOS / Windows):
-    1. Exports 4-class CSPRNG secrets outside Git (~/.fvk-vault/) with OS-native ACL lockdown.
-    2. Patches hardcoded secrets (.py, .env, .yml) and replaces 'chmod 777' with 'chmod 750'. # fvk:ignore
-    3. Generates .env.example, hardens .gitignore, and writes OS-native Git purge scripts (.sh / .ps1).
-    """
+    """Cross-platform Active Remediation (Linux / macOS / Windows)."""
     vault_dir = Path.home() / ".fvk-vault" / project_root.resolve().name
     vault_dir.mkdir(parents=True, exist_ok=True)
     _lock_down_path(vault_dir, is_dir=True)
 
     env_vault_file = vault_dir / "rotated_secrets.env"
     is_windows = os.name == "nt"
-    purge_script = vault_dir / ("purge_git_history.ps1" if is_windows else "purge_git_history.sh")
+    purge_script = vault_dir / (
+        "purge_git_history.ps1" if is_windows else "purge_git_history.sh"
+    )
 
     affected_files = sorted(
         {f["file"] for f in findings if not f["file"].startswith("git-history:")}
     )
     generated_vars: dict[str, str] = {}
-    env_template_keys: set[str] = set()
+    env_template_keys: set[str] = set()  # fvk:ignore
 
     for file_str in affected_files:
         fpath = Path(file_str)
@@ -279,14 +293,12 @@ def apply_remediation(
         text = fpath.read_text(encoding="utf-8", errors="ignore")
         modified = False
 
-        # Patch FVK-004: Replace dangerous 'chmod 777' with least-privilege 'chmod 750' # fvk:ignore
         if any(f["file"] == file_str and f["rule_id"] == "FVK-004" for f in findings):
-            new_text, count = re.subn(r"chmod\s+(-R\s+)?777\b", r"chmod \g<1>750", text)
+            new_text, count = re.subn(r"chmod\s+(-R\s+)?777\b", r"chmod \g<1>750", text)  # fvk:ignore
             if count > 0:
                 text = new_text
                 modified = True
 
-        # Patch FVK-003: Hardcoded credentials
         for item in [
             f for f in findings if f["file"] == file_str and f["rule_id"] == "FVK-003"
         ]:
@@ -360,33 +372,29 @@ def apply_remediation(
         with gitignore.open("a", encoding="utf-8") as gf:
             gf.write("\n# Added by ForgottenVaultKeys\n" + "\n".join(rules_to_add) + "\n")
 
-    posix_files = [Path(f).as_posix() for f in affected_files] if affected_files else [".env"]
+    posix_files = (
+        [Path(f).as_posix() for f in affected_files] if affected_files else [".env"]
+    )
     target_list = " ".join(posix_files)
     paths_args = " ".join(f"--path {p}" for p in posix_files)
 
     if is_windows:
         purge_lines = [
             f"# Auto-generated by ForgottenVaultKeys — Run in PowerShell inside {project_root.resolve()}",
-            "# STEP 1: REVOKE all leaked keys in your cloud/API dashboards BEFORE running this!",
             '$ErrorActionPreference = "Stop"',
-            'Write-Host "[1/3] Removing leaked files from Git index..."',
             f"git rm --cached --ignore-unmatch {target_list}",
-            'Write-Host "[2/3] Scrubbing leaked paths from entire Git commit history..."',
             f"git filter-repo --invert-paths {paths_args} --force",
-            'Write-Host "[3/3] Done! Now force-push clean history: git push origin --force --all"',
+            'Write-Host "Done! Now run: git push origin --force --all"',
             "",
         ]
     else:
         purge_lines = [
             "#!/usr/bin/env bash",
             f"# Auto-generated by ForgottenVaultKeys — Run inside {project_root.resolve()}",
-            "# STEP 1: REVOKE all leaked keys in your cloud/API dashboards BEFORE running this!",
             "set -euo pipefail",
-            'echo "[1/3] Removing leaked files from Git index (keeping local copies)..."',
             f"git rm --cached --ignore-unmatch {target_list} || true",
-            'echo "[2/3] Scrubbing leaked paths from entire Git commit history..."',
             f"git filter-repo --invert-paths {paths_args} --force",
-            'echo "[3/3] Done! Now force-push clean history: git push origin --force --all"',
+            'echo "Done! Now run: git push origin --force --all"',
             "",
         ]
 
@@ -396,9 +404,11 @@ def apply_remediation(
 
     print("[REMEDIATE] ForgottenVaultKeys Cross-Platform Remediation Applied:")
     if generated_vars:
-        print(f"  1. New {secret_len}-char 4-class CSPRNG secrets locked down outside Git -> {env_vault_file}")
-    print("  2. Hardcoded secrets & 'chmod 777' patched; .gitignore hardened.") # fvk:ignore
-    print(f"  3. OS-native Git history scrub script generated -> {purge_script}")
+        print(f"  1. Rotated secrets locked down outside Git -> {env_vault_file}")
+    print("  2. Hardcoded secrets & permissive modes patched; .gitignore hardened.")
+    print(f"  3. OS-native Git purge script generated -> {purge_script}")
+    print("  4. Run your app securely via: fvk run -- <your_command>")
+
 
 def export_sarif(findings: list[dict], output_path: Path) -> None:
     """Export findings in SARIF v2.1.0 format for GitHub Code Scanning."""
@@ -412,27 +422,32 @@ def export_sarif(findings: list[dict], output_path: Path) -> None:
         }
         for r in RULES
     ]
-    rules_metadata.append(
-        {
-            "id": "FVK-ENT",
-            "name": "HighEntropyString",
-            "shortDescription": {"text": "High Entropy Secret Detected"},
-            "fullDescription": {
-                "text": "Cryptographically uniform random string detected; likely an unprefixed API token."
-            },
-            "defaultConfiguration": {"level": "warning"},
-        }
-    )
+    for extra_id, extra_name, extra_desc in [
+        ("FVK-JWT", "JWTHygieneAnomaly", "JWT security or rotation policy violation."),
+        ("FVK-ENT", "HighEntropySecret", "High-entropy string failing Markov bigram check."),
+    ]:
+        rules_metadata.append(
+            {
+                "id": extra_id,
+                "name": extra_name,
+                "shortDescription": {"text": extra_name},
+                "fullDescription": {"text": extra_desc},
+                "defaultConfiguration": {"level": "warning"},
+            }
+        )
 
     results = []
     for item in findings:
-        # Normalize file path for SARIF URI (skip synthetic git-history prefixes)
         raw_file = item["file"]
-        uri = raw_file.replace("\\", "/") if not raw_file.startswith("git-history:") else ".git"
+        uri = (
+            raw_file.replace("\\", "/")
+            if not raw_file.startswith("git-history:")
+            else ".git"
+        )
         results.append(
             {
                 "ruleId": item["rule_id"],
-                "level": "warning" if item["rule_id"] == "FVK-ENT" else "error",
+                "level": "warning" if item["rule_id"] in {"FVK-ENT", "FVK-JWT"} else "error",
                 "message": {"text": f"{item['name']}: {item['roast']}"},
                 "locations": [
                     {
@@ -462,77 +477,152 @@ def export_sarif(findings: list[dict], output_path: Path) -> None:
             }
         ],
     }
-
     output_path.write_text(json.dumps(sarif_log, indent=2), encoding="utf-8")
     print(f"[SARIF] Report exported -> {output_path}")
 
 
-
-
 def main() -> None:
-    parser = argparse.ArgumentParser(
-        description="ForgottenVaultKeys — Stopping & remediating Idiot-in-the-Middle before and after push."
+    from fvk.attestation import (
+        detect_semantic_drift,
+        generate_attestation,
+        verify_attestation,
     )
-    parser.add_argument(
-        "paths", nargs="*", default=["."], help="Files or directories to scan"
-    )
-    parser.add_argument(
-        "--roast", action="store_true", help="Enable sarcastic security commentary"
-    )
-    parser.add_argument(
-        "--entropy",
-        type=float,
-        default=4.6,
-        help="Shannon entropy threshold (default: 4.6)",
-    )
-    parser.add_argument(
-        "--git-history",
-        action="store_true",
-        help="Also scan full local Git commit history",
-    )
-    parser.add_argument(
-        "--remote",
-        type=str,
-        help="Clone and scan an already-pushed remote Git repository URL",
-    )
-    parser.add_argument(
-        "--remediate",
-        action="store_true",
-        help="Auto-patch weak secrets, export 4-class CSPRNG keys outside Git, and generate history purge script",
-    )
-    parser.add_argument(
-        "--secret-length",
-        type=int,
-        default=32,
-        help="Length of generated replacement secrets (default: 32)",
-    )
-    parser.add_argument(
-        "--sarif",
-        type=str,
-        help="Export scan results to a SARIF v2.1.0 file (e.g., results.sarif)",
-    )
+    from fvk.git_shield import prepare_commit_msg, verify_head_commit
 
-    
+    subcmd = sys.argv[int(1)] if len(sys.argv) > 1 else ""
+
+    if subcmd == "run":
+        cmd = sys.argv[2:]
+        if cmd and cmd[int(0)] == "--":
+            cmd = cmd[1:]
+        sys.exit(run_with_vault(cmd, Path.cwd()))
+
+    if subcmd == "audit":
+        audit_p = argparse.ArgumentParser(prog="fvk audit", description="Audit local SSH/AWS keys.")
+        audit_p.add_argument("--max-age", type=int, default=90)
+        audit_args = audit_p.parse_args(sys.argv[2:])
+        stale = audit_local_machine(audit_args.max_age)
+        if not stale:
+            print(f"[OK] Local workstation audit clean (rotated within {audit_args.max_age} days).")
+            sys.exit(0)
+        print(f"[ALERT] Found {len(stale)} stale credential(s):")
+        for item in stale:
+            print(f"  - {item['target']}: {item['issue']}")
+        sys.exit(1)
+
+    if subcmd == "blast-radius":
+        br_p = argparse.ArgumentParser(prog="fvk blast-radius", description="Trace AST secret blast radius.")
+        br_p.add_argument("path", nargs="?", default=".")
+        br_args = br_p.parse_args(sys.argv[2:])
+        results = analyze_blast_radius(Path(br_args.path))
+        if not results:
+            print("[OK] No secret variables found in Python AST.")
+            sys.exit(0)
+        for entry in results:
+            print(f"  * {entry['variable']} ({entry['defined_in']}) -> {entry['impact']}")
+        sys.exit(0)
+
+    if subcmd == "attest":
+        att_p = argparse.ArgumentParser(prog="fvk attest", description="Generate Merkle attestation.")
+        att_p.add_argument("path", nargs="?", default=".")
+        att_p.add_argument("--out", default="fvk-attestation.json")
+        att_p.add_argument("--key-env", default="FVK_ATTEST_KEY")
+        att_args = att_p.parse_args(sys.argv[2:])
+        att = generate_attestation(Path(att_args.path), os.environ.get(att_args.key_env), Path(att_args.out))
+        print(f"[ATTEST] Status: {att['status']} | Merkle: {att['merkle_root_sha256'][:16]}...")
+        sys.exit(0 if att["status"] == "PASS_ZERO_LEAK" else 1)
+
+    if subcmd == "verify":
+        ver_p = argparse.ArgumentParser(prog="fvk verify", description="Verify cryptographic attestation.")
+        ver_p.add_argument("attestation_file")
+        ver_p.add_argument("path", nargs="?", default=".")
+        ver_p.add_argument("--key-env", default="FVK_ATTEST_KEY")
+        ver_args = ver_p.parse_args(sys.argv[2:])
+        att_data = json.loads(Path(ver_args.attestation_file).read_text(encoding="utf-8"))
+        ok, errs = verify_attestation(att_data, Path(ver_args.path), os.environ.get(ver_args.key_env))
+        if ok:
+            print("[OK] Attestation & Merkle tree verified.")
+            sys.exit(0)
+        for e in errs:
+            print(f"  - {e}")
+        sys.exit(1)
+
+
+    if subcmd == "drift":
+        dr_p = argparse.ArgumentParser(prog="fvk drift", description="Detect semantic security posture drift.")
+        dr_p.add_argument("baseline")
+        dr_p.add_argument("candidate")
+        dr_args = dr_p.parse_args(sys.argv[2:])
+        drifts = detect_semantic_drift(
+            json.loads(Path(dr_args.baseline).read_text(encoding="utf-8")),
+            json.loads(Path(dr_args.candidate).read_text(encoding="utf-8")),
+        )
+        if not drifts:
+            print("[OK] Zero negative security posture drift.")
+            sys.exit(0)
+        for d in drifts:
+            print(f"  * {d}")
+        sys.exit(1)
+
+    if subcmd == "shield":
+        sh_p = argparse.ArgumentParser(prog="fvk shield", description="Git commit Merkle shield.")
+        sh_p.add_argument("--install", action="store_true")
+        sh_p.add_argument("--prepare-msg", type=str)
+        sh_p.add_argument("--verify-head", action="store_true")
+        sh_args = sh_p.parse_args(sys.argv[2:])
+        if sh_args.install:
+            hooks_dir = Path.cwd() / ".git" / "hooks"
+            if not hooks_dir.is_dir():
+                print("[ERROR] .git/hooks not found.", file=sys.stderr)
+                sys.exit(1)
+            hook = hooks_dir / "prepare-commit-msg"
+            hook.write_text('#!/bin/sh\nfvk shield --prepare-msg "$1"\n', encoding="utf-8")
+            if os.name != "nt":
+                os.chmod(hook, 0o755)
+            print(f"[OK] FVK Shield hook installed -> {hook}")
+            sys.exit(0)
+        if sh_args.prepare_msg:
+            sys.exit(prepare_commit_msg(Path(sh_args.prepare_msg), Path.cwd(), version="0.2.0"))
+        if sh_args.verify_head:
+            ok, msg = verify_head_commit(Path.cwd())
+            print(f"[FVK SHIELD] {msg}")
+            sys.exit(0 if ok else 1)
+
+    parser = argparse.ArgumentParser(
+        prog="fvk",
+        description="ForgottenVaultKeys v0.2.0 — ML secret scanner, AST blast-radius & Merkle commit shield.",
+    )
+    parser.add_argument("--version", action="version", version="%(prog)s 0.2.0")
+    parser.add_argument("paths", nargs="*", default=["."])
+    parser.add_argument("--roast", action="store_true")
+    parser.add_argument("--entropy", type=float, default=4.6)
+    parser.add_argument("--ll-threshold", type=float, default=-4.45)
+    parser.add_argument("--git-history", action="store_true")
+    parser.add_argument("--remote", type=str)
+    parser.add_argument("--remediate", action="store_true")
+    parser.add_argument("--secret-length", type=int, default=32)
+    parser.add_argument("--sarif", type=str)
     args = parser.parse_args()
 
     all_findings: list[dict] = []
-    project_root = Path(args.paths[0]).resolve() if args.paths else Path.cwd()
+    first_path = next(iter(args.paths), ".")
+    project_root = Path(first_path).resolve()
 
     if args.remote:
         with tempfile.TemporaryDirectory() as tmp_clone:
             clone_path = Path(tmp_clone) / "target_repo"
-            print(f"[INFO] Cloning remote repository {args.remote} for full inspection...")
             subprocess.run(["git", "clone", args.remote, str(clone_path)], check=True)
-            all_findings.extend(scan_directory(clone_path, args.entropy))
-            all_findings.extend(scan_git_history(clone_path, args.entropy))
+            all_findings.extend(scan_directory(clone_path, args.entropy, args.ll_threshold))
+            all_findings.extend(scan_git_history(clone_path, args.entropy, args.ll_threshold))
     else:
         for raw_path in args.paths:
             target = Path(raw_path)
-            all_findings.extend(scan_directory(target, args.entropy))
+            all_findings.extend(scan_directory(target, args.entropy, args.ll_threshold))
             if args.git_history and (target / ".git").exists():
-                all_findings.extend(scan_git_history(target, args.entropy))
-            if args.sarif:
-                export_sarif(all_findings, Path(args.sarif))
+                all_findings.extend(scan_git_history(target, args.entropy, args.ll_threshold))
+
+    if args.sarif:
+        export_sarif(all_findings, Path(args.sarif))
 
     if not all_findings:
         print("[OK] ForgottenVaultKeys: Clean scan. Zero Idiot-in-the-Middle vectors detected.")
@@ -554,3 +644,6 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+
+

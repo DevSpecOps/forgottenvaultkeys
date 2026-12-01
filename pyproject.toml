@@ -1,14 +1,30 @@
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=61.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "forgottenvaultkeys"
 version = "0.2.0"
-description = "Stopping & remediating Idiot-in-the-Middle before and after push"
+description = "Stopping & remediating Idiot-in-the-Middle (IitM) leaks before and after push"
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "MIT" }
+authors = [{ name = "DevSpecOps" }]
+keywords = ["security", "devsecops", "secret-scanner", "pre-commit", "cryptography", "remediation", "sarif"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Topic :: Security",
+]
+
+[project.urls]
+Homepage = "https://github.com/DevSpecOps/forgottenvaultkeys"
+Repository = "https://github.com/DevSpecOps/forgottenvaultkeys"
+Issues = "https://github.com/DevSpecOps/forgottenvaultkeys/issues"
 
 [project.scripts]
 fvk = "fvk.scanner:main"
