@@ -1,5 +1,5 @@
 """
-Comprehensive unit tests for ForgottenVaultKeys (fvk) v0.3.0.
+Comprehensive unit tests for ForgottenVaultKeys (fvk) v0.4.0.
 Dynamic test fixtures prevent false positives from external secret crawlers.
 """
 
@@ -48,7 +48,7 @@ class TestForgottenVaultKeysV2(unittest.TestCase):
         return fpath
 
     def test_public_exports_and_version(self) -> None:
-        self.assertEqual(fvk.__version__, "0.3.0")
+        self.assertEqual(fvk.__version__, "0.4.0")
         for sym in ("scan_directory", "analyze_blast_radius", "generate_attestation", "run_with_vault"):
             self.assertTrue(hasattr(fvk, sym))
 
@@ -139,7 +139,7 @@ class TestForgottenVaultKeysV2(unittest.TestCase):
         self._write("ok.py", "X = 1\n")
         subprocess.run(["git", "add", "."], cwd=self.base_path, check=True)
 
-        ok, trailer = build_commit_trailer(self.base_path, version="0.3.0")
+        ok, trailer = build_commit_trailer(self.base_path, version="0.4.0")
         self.assertTrue(ok)
         subprocess.run(
             ["git", "commit", "-m", f"feat: clean\n\n{trailer}"],
@@ -200,6 +200,48 @@ class TestForgottenVaultKeysV2(unittest.TestCase):
         self.assertEqual(len(meta["repo_fingerprint"]), 4)
         self.assertRegex(meta["issued_utc_date"], r"^\d{4}-\d{2}-\d{2}$")
 
+    def test_cross_layer_iac_and_ast_blast_radius(self) -> None:
+        self._write(".env", 'STRIPE_API_KEY="sk_live_dummy"\nUNUSED_IAC_KEY="old_val"\n')  # fvk:ignore
+        self._write(
+            "payment.py",
+            'import os, stripe\nSTRIPE_API_KEY = os.environ.get("STRIPE_API_KEY")\ndef charge(): return STRIPE_API_KEY\n',
+        )
+        by_var = {i["variable"]: i for i in analyze_blast_radius(self.base_path)}
+        self.assertIn(".env:1", by_var["STRIPE_API_KEY"]["iac_sources"])
+        self.assertIn("CRITICAL / ACTIVE", by_var["STRIPE_API_KEY"]["impact"])
+        self.assertIn("DEAD / FORGOTTEN", by_var["UNUSED_IAC_KEY"]["impact"])
+
+    def test_pqc_crypto_agility_auditor(self) -> None:
+        from fvk.pqc_auditor import audit_crypto_agility
+
+        self._write(
+            "legacy_crypto.py",
+            "import hashlib\nh = hashlib.md5(b'data')\nrsa.generate_private_key(public_exponent=65537, key_size=2048)\n",
+        )
+        self._write("nginx.conf", "ssl_protocols TLSv1.1 TLSv1.2;\n")
+        issues = audit_crypto_agility(self.base_path)
+        prims = {i["primitive"] for i in issues}
+        self.assertIn("MD5", prims)
+        self.assertIn("RSA-2048", prims)
+        self.assertIn("TLSv1.1", prims)
+
+    def test_incremental_staged_diff_scanner(self) -> None:
+        from fvk.diff_scanner import scan_git_diff
+
+        subprocess.run(["git", "init"], cwd=self.base_path, stdout=subprocess.DEVNULL, check=True)
+        subprocess.run(["git", "config", "user.email", "a@b.c"], cwd=self.base_path, check=True)
+        subprocess.run(["git", "config", "user.name", "Dev"], cwd=self.base_path, check=True)
+
+        f = self._write("app.py", "X = 1\n")
+        subprocess.run(["git", "add", "."], cwd=self.base_path, check=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=self.base_path, stdout=subprocess.DEVNULL, check=True)
+
+        f.write_text('X = 1\nSTAGED_PASSWORD = "qwerty123"\n', encoding="utf-8") # fvk:ignore
+        subprocess.run(["git", "add", "app.py"], cwd=self.base_path, check=True)
+
+        diff_findings = scan_git_diff(self.base_path, staged=True)
+        self.assertEqual(len(diff_findings), 1)
+        self.assertEqual(diff_findings[int(0)]["line"], 2)
 
 
 if __name__ == "__main__":

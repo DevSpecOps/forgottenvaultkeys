@@ -1,5 +1,5 @@
 """
-ForgottenVaultKeys (fvk) v0.3.0 — Zero-dependency secret scanner, ML bigram
+ForgottenVaultKeys (fvk) v0.4.0 — Zero-dependency secret scanner, ML bigram
 false-positive suppressor, AST blast-radius analyzer, runtime vault injector,
 and cryptographic commit shield.
 """
@@ -20,6 +20,7 @@ from fvk.auditor import JWT_PATTERN, audit_local_machine, inspect_jwt
 from fvk.blast_radius import analyze_blast_radius
 from fvk.ml_filter import is_likely_secret, markov_log_likelihood
 from fvk.runtime import run_with_vault
+
 
 IGNORED_DIRS = {
     ".git",
@@ -468,7 +469,7 @@ def export_sarif(findings: list[dict], output_path: Path) -> None:
                 "tool": {
                     "driver": {
                         "name": "ForgottenVaultKeys",
-                        "version": "0.3.0",
+                        "version": "0.4.0",
                         "informationUri": "https://github.com",
                         "rules": rules_metadata,
                     }
@@ -482,6 +483,8 @@ def export_sarif(findings: list[dict], output_path: Path) -> None:
 
 
 def main() -> None:
+    from fvk.diff_scanner import scan_git_diff
+    from fvk.pqc_auditor import audit_crypto_agility
     from fvk.attestation import (
         detect_semantic_drift,
         generate_attestation,
@@ -584,7 +587,7 @@ def main() -> None:
             print(f"[OK] FVK Shield hook installed -> {hook}")
             sys.exit(0)
         if sh_args.prepare_msg:
-            sys.exit(prepare_commit_msg(Path(sh_args.prepare_msg), Path.cwd(), version="0.3.0"))
+            sys.exit(prepare_commit_msg(Path(sh_args.prepare_msg), Path.cwd(), version="0.4.0"))
         if sh_args.verify_head:
             ok, msg = verify_head_commit(Path.cwd())
             print(f"[FVK SHIELD] {msg}")
@@ -617,13 +620,30 @@ def main() -> None:
         token = generate_canary_token(cn_args.tag)
         print(f"[CANARY] Decoy token generated: {token}")
         sys.exit(0)
+    
+    if subcmd == "crypto-audit":
+        ca_p = argparse.ArgumentParser(
+        prog="fvk crypto-audit",
+        description="Audit codebase for PQC readiness (NIST FIPS 203) and weak primitives.",
+        )
+        ca_p.add_argument("path", nargs="?", default=".")
+        ca_args = ca_p.parse_args(sys.argv[2:])
+        crypto_issues = audit_crypto_agility(Path(ca_args.path))
+        if not crypto_issues:
+            print("[OK] Cryptographic agility audit clean (no weak or Shor-vulnerable primitives).")
+            sys.exit(0)
+        print(f"[ALERT] Found {len(crypto_issues)} cryptographic hygiene issue(s):\n")
+        for item in crypto_issues:
+            print(f"  * [{item['primitive']}] {item['location']} -> {item['recommendation']}")
+        sys.exit(1)
+
 
 
     parser = argparse.ArgumentParser(
         prog="fvk",
-        description="ForgottenVaultKeys v0.3.0 — ML secret scanner, AST blast-radius & Merkle commit shield.",
+        description="ForgottenVaultKeys v0.4.0 — ML secret scanner, AST blast-radius & Merkle commit shield.",
     )
-    parser.add_argument("--version", action="version", version="%(prog)s 0.3.0")
+    parser.add_argument("--version", action="version", version="%(prog)s 0.4.0")
     parser.add_argument("paths", nargs="*", default=["."])
     parser.add_argument("--roast", action="store_true")
     parser.add_argument("--entropy", type=float, default=4.6)
@@ -633,13 +653,27 @@ def main() -> None:
     parser.add_argument("--remediate", action="store_true")
     parser.add_argument("--secret-length", type=int, default=32)
     parser.add_argument("--sarif", type=str)
+    parser.add_argument("--staged", action="store_true", help="Scan only staged git diff lines")
+    parser.add_argument("--diff", type=str, help="Scan only added lines compared to Git ref")
+
     args = parser.parse_args()
 
     all_findings: list[dict] = []
     first_path = next(iter(args.paths), ".")
     project_root = Path(first_path).resolve()
 
-    if args.remote:
+    if args.staged or args.diff:
+        all_findings.extend(
+            scan_git_diff(
+                Path(first_path),
+                staged=args.staged,
+                diff_ref=args.diff,
+                entropy_threshold=args.entropy,
+                ll_threshold=args.ll_threshold,
+            )
+        )
+    
+    elif args.remote:
         with tempfile.TemporaryDirectory() as tmp_clone:
             clone_path = Path(tmp_clone) / "target_repo"
             subprocess.run(["git", "clone", args.remote, str(clone_path)], check=True)

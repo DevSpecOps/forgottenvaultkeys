@@ -1,9 +1,10 @@
 """
-ForgottenVaultKeys (fvk) v0.3.0 — Zero-dependency secret scanner, adaptive
+ForgottenVaultKeys (fvk) v0.4.0 — Zero-dependency secret scanner, adaptive
 Markov false-positive suppressor, AST blast-radius analyzer, runtime vault
 injector, cryptographic canary generator, and Merkle commit shield.
 """
-
+from fvk.diff_scanner import scan_git_diff
+from fvk.pqc_auditor import audit_crypto_agility
 from fvk.adaptive_ml import load_local_markov_profile, train_local_markov_profile
 from fvk.attestation import (
     compute_merkle_root,
@@ -27,7 +28,7 @@ from fvk.scanner import (
     shannon_entropy,
 )
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 __all__ = [
     "__version__",
@@ -55,4 +56,6 @@ __all__ = [
     "train_local_markov_profile",
     "verify_attestation",
     "verify_head_commit",
+    "audit_crypto_agility",
+    "scan_git_diff",
 ]
