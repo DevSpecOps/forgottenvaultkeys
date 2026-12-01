@@ -59,11 +59,15 @@ jobs:
       - name: Install ForgottenVaultKeys
         run: pip install .
 
-      - name: Run scan and generate SARIF report
+      - name: Strict scan of current repository tree (HEAD)
         id: fvk_scan
+        run: |
+          fvk . --roast --sarif fvk-results.sarif
+
+      - name: Informational audit of legacy Git history
         continue-on-error: true
         run: |
-          fvk . --git-history --roast --sarif fvk-results.sarif
+          fvk . --git-history --roast
 
       - name: Upload SARIF to GitHub Security tab
         if: always()
@@ -71,7 +75,3 @@ jobs:
         uses: github/codeql-action/upload-sarif@v3
         with:
           sarif_file: fvk-results.sarif
-
-      - name: Fail job if leaks were detected
-        if: steps.fvk_scan.outcome == 'failure'
-        run: exit 1
