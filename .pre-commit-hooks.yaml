@@ -1,0 +1,6 @@
+- id: forgotten-vault-keys
+  name: ForgottenVaultKeys (IitM Scanner)
+  description: Scans staged files for hardcoded secrets, high-entropy keys, and dangerous configs
+  entry: fvk --roast
+  language: python
+  types: [text]

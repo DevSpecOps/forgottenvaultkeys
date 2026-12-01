@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "forgottenvaultkeys"
+version = "0.2.0"
+description = "Stopping & remediating Idiot-in-the-Middle before and after push"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+
+[project.scripts]
+fvk = "fvk.scanner:main"
