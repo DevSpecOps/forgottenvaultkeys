@@ -2,6 +2,8 @@
 Zero-Leak Cryptographic Attestation & Semantic Security Drift (`fvk attest` / `fvk drift`).
 """
 
+from __future__ import annotations
+
 import ast
 import hashlib
 import hmac

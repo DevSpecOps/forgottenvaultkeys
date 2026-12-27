@@ -5,6 +5,8 @@ Dockerfile) into Python AST consumers (os.environ.get / os.getenv) and downstrea
 network/cloud sinks—distinguishing dead forgotten keys from production-critical ones.
 """
 
+from __future__ import annotations
+
 import ast
 import os
 import re
@@ -119,8 +121,9 @@ class _ModuleVisitor(ast.NodeVisitor):
     def visit_Call(self, node: ast.Call) -> None:
         # Track os.getenv("VAR") and os.environ.get("VAR")
         if isinstance(node.func, ast.Attribute) and node.func.attr in {"get", "getenv"}:
-            if node.args and isinstance(node.args[int(0)], ast.Constant) and isinstance(node.args[int(0)].value, str):
-                env_key = node.args[int(0)].value
+            first_argument = node.args[0] if node.args else None
+            if isinstance(first_argument, ast.Constant) and isinstance(first_argument.value, str):
+                env_key = first_argument.value
                 if _is_sensitive_name(env_key):
                     self.env_keys_read[env_key] = self._current_func or "<module>"
         self.generic_visit(node)

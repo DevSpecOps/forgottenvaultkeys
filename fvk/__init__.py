@@ -1,10 +1,10 @@
 """
-ForgottenVaultKeys (fvk) v0.4.0 — Zero-dependency secret scanner, adaptive
+ForgottenVaultKeys (fvk) v1.0.0 — Zero-dependency secret scanner, adaptive
 Markov false-positive suppressor, AST blast-radius analyzer, runtime vault
 injector, cryptographic canary generator, and Merkle commit shield.
 """
-from fvk.diff_scanner import scan_git_diff
-from fvk.pqc_auditor import audit_crypto_agility
+__version__ = "1.0.0"
+
 from fvk.adaptive_ml import load_local_markov_profile, train_local_markov_profile
 from fvk.attestation import (
     compute_merkle_root,
@@ -15,8 +15,10 @@ from fvk.attestation import (
 from fvk.auditor import audit_local_machine, inspect_jwt
 from fvk.blast_radius import analyze_blast_radius
 from fvk.canary import generate_canary_token, inspect_canary_token
+from fvk.diff_scanner import scan_git_diff
 from fvk.git_shield import build_commit_trailer, verify_head_commit
-from fvk.ml_filter import is_likely_secret, markov_log_likelihood
+from fvk.ml_filter import is_likely_secret, length_normalized_entropy, markov_log_likelihood
+from fvk.pqc_auditor import audit_crypto_agility
 from fvk.runtime import load_vault_env, run_with_vault
 from fvk.scanner import (
     apply_remediation,
@@ -27,8 +29,6 @@ from fvk.scanner import (
     scan_git_history,
     shannon_entropy,
 )
-
-__version__ = "0.4.0"
 
 __all__ = [
     "__version__",
@@ -45,10 +45,11 @@ __all__ = [
     "inspect_canary_token",
     "inspect_jwt",
     "is_likely_secret",
+    "length_normalized_entropy",
     "load_local_markov_profile",
     "load_vault_env",
     "markov_log_likelihood",
-    "run_with_vault",
+    "run_with_vault",  # fvk:ignore reason="public API symbol export, not a credential"
     "scan_directory",
     "scan_file",
     "scan_git_history",

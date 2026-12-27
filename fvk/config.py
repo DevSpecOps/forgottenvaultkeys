@@ -1,0 +1,304 @@
+"""Dependency-free project configuration and first-run setup for FVK."""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+from pathlib import Path
+from typing import Any, Dict, List, Tuple
+
+try:  # Python 3.11+
+    import tomllib  # type: ignore[import-not-found]
+except ImportError:  # Python 3.9-3.10
+    tomllib = None  # type: ignore[assignment]
+
+
+class FVKConfigError(ValueError):
+    """Raised when `.fvk.toml` is malformed or contains unsupported settings."""
+
+
+DEFAULT_CONFIG: Dict[str, Dict[str, Any]] = {
+    "scan": {
+        "entropy_threshold": 4.6,
+        "normalized_entropy_threshold": 0.72,
+        "ll_threshold": -4.45,
+        "workers": 0,
+        "parallel_threshold": 128,
+        "max_file_size": 2_000_000,
+        "exclude_dirs": [],
+        "exclude_files": [".fvk-baseline.json"],
+    },
+    "baseline": {"path": ".fvk-baseline.json"},
+}
+
+_CONFIG_KEYS = {
+    "scan": {
+        "entropy_threshold",
+        "normalized_entropy_threshold",
+        "ll_threshold",
+        "workers",
+        "parallel_threshold",
+        "max_file_size",
+        "exclude_dirs",
+        "exclude_files",
+    },
+    "baseline": {"path"},
+}
+
+
+def _strip_comment(line: str) -> str:
+    """Remove a TOML comment while preserving `#` inside quoted strings."""
+    quote = ""
+    escaped = False
+    for index, char in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if char == "\\" and quote == '"':
+            escaped = True
+            continue
+        if char in ("'", '"'):
+            if not quote:
+                quote = char
+            elif quote == char:
+                quote = ""
+        elif char == "#" and not quote:
+            return line[:index]
+    return line
+
+
+def _split_array_items(value: str) -> List[str]:
+    body = value[1:-1].strip()
+    if not body:
+        return []
+    items: List[str] = []
+    start = 0
+    quote = ""
+    escaped = False
+    depth = 0
+    for index, char in enumerate(body):
+        if escaped:
+            escaped = False
+            continue
+        if char == "\\" and quote == '"':
+            escaped = True
+            continue
+        if char in ("'", '"'):
+            if not quote:
+                quote = char
+            elif quote == char:
+                quote = ""
+        elif not quote:
+            if char == "[":
+                depth += 1
+            elif char == "]":
+                depth -= 1
+            elif char == "," and depth == 0:
+                items.append(body[start:index].strip())
+                start = index + 1
+    tail = body[start:].strip()
+    if tail:
+        items.append(tail)
+    return items
+
+
+def _parse_toml_scalar(raw: str) -> Any:
+    raw = raw.strip()
+    if not raw:
+        raise FVKConfigError("Missing TOML value")
+    if raw.startswith('"'):
+        try:
+            value = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise FVKConfigError("Invalid TOML basic string: {0}".format(exc)) from exc
+        if not isinstance(value, str):
+            raise FVKConfigError("Expected a TOML string")
+        return value
+    if raw.startswith("'"):
+        if len(raw) < 2 or not raw.endswith("'"):
+            raise FVKConfigError("Invalid TOML literal string")
+        return raw[1:-1]
+    if raw.startswith("["):
+        if not raw.endswith("]"):
+            raise FVKConfigError("Unclosed TOML array")
+        return [_parse_toml_scalar(item) for item in _split_array_items(raw)]
+    if raw == "true":
+        return True
+    if raw == "false":
+        return False
+    if re.fullmatch(r"[+-]?(?:0|[1-9][0-9]*)", raw):
+        return int(raw)
+    if re.fullmatch(r"[+-]?(?:[0-9]+\.[0-9]*|[0-9]*\.[0-9]+)(?:[eE][+-]?[0-9]+)?", raw):
+        return float(raw)
+    raise FVKConfigError("Unsupported TOML value: {0}".format(raw))
+
+
+def parse_toml_fallback(text: str) -> Dict[str, Any]:
+    """Parse the deliberately small TOML subset used by `.fvk.toml` on Python 3.9."""
+    result: Dict[str, Any] = {}
+    section: Tuple[str, ...] = ()
+    seen_tables = set()
+    for number, original in enumerate(text.splitlines(), start=1):
+        line = _strip_comment(original).strip()
+        if not line:
+            continue
+        if line.startswith("["):
+            if not line.endswith("]") or line.startswith("[["):
+                raise FVKConfigError("Invalid table declaration at line {0}".format(number))
+            section = tuple(part.strip() for part in line[1:-1].split("."))
+            if section in seen_tables:
+                raise FVKConfigError("Duplicate table at line {0}".format(number))
+            seen_tables.add(section)
+            if not section or any(not re.fullmatch(r"[A-Za-z0-9_-]+", p) for p in section):
+                raise FVKConfigError("Invalid table name at line {0}".format(number))
+            target = result
+            for part in section:
+                current = target.setdefault(part, {})
+                if not isinstance(current, dict):
+                    raise FVKConfigError("Table conflicts with value at line {0}".format(number))
+                target = current
+            continue
+        if "=" not in line:
+            raise FVKConfigError("Expected key=value at line {0}".format(number))
+        key, raw_value = line.split("=", 1)
+        key = key.strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", key):
+            raise FVKConfigError("Invalid key at line {0}".format(number))
+        target = result
+        for part in section:
+            target = target.setdefault(part, {})
+        if key in target:
+            raise FVKConfigError("Duplicate key '{0}' at line {1}".format(key, number))
+        target[key] = _parse_toml_scalar(raw_value)
+    return result
+
+
+def _validate_config(raw: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    config = json.loads(json.dumps(DEFAULT_CONFIG))
+    for section, values in raw.items():
+        if section not in _CONFIG_KEYS or not isinstance(values, dict):
+            raise FVKConfigError("Unsupported configuration section: {0}".format(section))
+        for key, value in values.items():
+            if key not in _CONFIG_KEYS[section]:
+                raise FVKConfigError("Unknown configuration key: {0}.{1}".format(section, key))
+            config[section][key] = value
+
+    scan = config["scan"]
+    for key in ("entropy_threshold", "normalized_entropy_threshold", "ll_threshold"):
+        if isinstance(scan[key], bool) or not isinstance(scan[key], (int, float)):
+            raise FVKConfigError("scan.{0} must be a number".format(key))
+        if not math.isfinite(float(scan[key])):
+            raise FVKConfigError("scan.{0} must be finite".format(key))
+    if not 0.0 <= float(scan["normalized_entropy_threshold"]) <= 1.0:
+        raise FVKConfigError("scan.normalized_entropy_threshold must be between 0 and 1")
+    if float(scan["entropy_threshold"]) < 0.0:
+        raise FVKConfigError("scan.entropy_threshold must not be negative")
+    if isinstance(scan["workers"], bool) or not isinstance(scan["workers"], int) or scan["workers"] < 0:
+        raise FVKConfigError("scan.workers must be a non-negative integer")
+    for key in ("parallel_threshold", "max_file_size"):
+        if isinstance(scan[key], bool) or not isinstance(scan[key], int) or scan[key] < 1:
+            raise FVKConfigError("scan.{0} must be a positive integer".format(key))
+    for key in ("exclude_dirs", "exclude_files"):
+        if not isinstance(scan[key], list) or not all(isinstance(item, str) for item in scan[key]):
+            raise FVKConfigError("scan.{0} must be an array of strings".format(key))
+    baseline_path = config["baseline"]["path"]
+    if not isinstance(baseline_path, str) or not baseline_path.strip():
+        raise FVKConfigError("baseline.path must be a non-empty string")
+    return config
+
+
+def load_config(project_root: Path) -> Dict[str, Dict[str, Any]]:
+    """Load and validate `.fvk.toml`; absent config uses safe built-in defaults."""
+    config_path = project_root / ".fvk.toml"
+    if not config_path.exists():
+        return json.loads(json.dumps(DEFAULT_CONFIG))
+    try:
+        text = config_path.read_text(encoding="utf-8")
+        raw = tomllib.loads(text) if tomllib is not None else parse_toml_fallback(text)
+    except (OSError, ValueError) as exc:
+        raise FVKConfigError("Cannot parse {0}: {1}".format(config_path, exc)) from exc
+    if not isinstance(raw, dict):
+        raise FVKConfigError("The configuration root must be a TOML table")
+    return _validate_config(raw)
+
+
+def _write_text_lf(path: Path, content: str) -> None:
+    with path.open("w", encoding="utf-8", newline="\n") as stream:
+        stream.write(content)
+
+
+def initialize_project(project_root: Path) -> List[str]:
+    """Create a starter policy, a remote pre-commit hook and a cache ignore rule."""
+    root = project_root.resolve()
+    if not root.is_dir():
+        raise FVKConfigError("Project path is not a directory: {0}".format(root))
+    created: List[str] = []
+
+    config_path = root / ".fvk.toml"
+    if config_path.exists():
+        raise FVKConfigError("Refusing to overwrite existing {0}".format(config_path))
+    _write_text_lf(
+        config_path,
+        "# ForgottenVaultKeys policy — all settings use the Python standard library.\n"
+        "[scan]\n"
+        "entropy_threshold = 4.6\n"
+        "normalized_entropy_threshold = 0.72\n"
+        "ll_threshold = -4.45\n"
+        "workers = 0\n"
+        "parallel_threshold = 128\n"
+        "max_file_size = 2000000\n"
+        'exclude_dirs = [".git", ".venv", "venv", "node_modules", ".fvk-cache", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", ".nox"]\n'
+        'exclude_files = [".fvk-baseline.json"]\n\n'
+        "[baseline]\n"
+        'path = ".fvk-baseline.json"\n',
+    )
+    created.append(str(config_path.relative_to(root)))
+
+    gitignore = root / ".gitignore"
+    existing_ignore = gitignore.read_text(encoding="utf-8") if gitignore.exists() else ""
+    if ".fvk-cache/" not in existing_ignore.splitlines():
+        with gitignore.open("a", encoding="utf-8", newline="\n") as stream:
+            if existing_ignore and not existing_ignore.endswith("\n"):
+                stream.write("\n")
+            stream.write(".fvk-cache/\n")
+        created.append(str(gitignore.relative_to(root)))
+
+    hook_config = root / ".pre-commit-config.yaml"
+    hook_block = (
+        "  - repo: https://github.com/DevSpecOps/forgottenvaultkeys\n"
+        "    rev: v1.0.0\n"
+        "    hooks:\n"
+        "      - id: forgotten-vault-keys\n"
+        "        args: [--quiet]\n"
+        "        pass_filenames: false\n"
+    )
+    if hook_config.exists():
+        text = hook_config.read_text(encoding="utf-8")
+        if "forgotten-vault-keys" in text:
+            pass
+        elif re.search(r"(?m)^repos:\s*(?:\[\])?\s*$", text):
+            lines = text.splitlines(keepends=True)
+            start = next(
+                i
+                for i, line in enumerate(lines)
+                if re.match(r"^repos:\s*(?:\[\])?\s*$", line.rstrip("\r\n"))
+            )
+            lines[start] = "repos:\n"
+            end = len(lines)
+            for i in range(start + 1, len(lines)):
+                if lines[i].strip() and not lines[i][0].isspace() and not lines[i].startswith("#"):
+                    end = i
+                    break
+            lines.insert(end, hook_block)
+            _write_text_lf(hook_config, "".join(lines))
+            created.append(str(hook_config.relative_to(root)))
+        else:
+            separator = "\n" if text and not text.endswith("\n") else ""
+            _write_text_lf(hook_config, text + separator + "\nrepos:\n" + hook_block)
+            created.append(str(hook_config.relative_to(root)))
+    else:
+        _write_text_lf(hook_config, "repos:\n" + hook_block)
+        created.append(str(hook_config.relative_to(root)))
+
+    return created

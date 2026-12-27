@@ -5,22 +5,31 @@ Dirichlet-Multinomial MAP estimator over repository-specific identifiers,
 suppressing domain-specific false positives without cloud telemetry.
 """
 
+from __future__ import annotations
+
 import json
 import math
 import os
 import re
+import tempfile
 from collections import Counter
 from pathlib import Path
 
-IGNORED_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__", ".idea", ".vscode", "dist", "build"} 
+IGNORED_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__", ".idea", ".vscode", "dist", "build", ".fvk-cache", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", ".nox"}
 IGNORED_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".ico", ".pdf", ".zip", ".gz", ".tar", ".exe", ".bin", ".woff", ".woff2"}
 
-ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789"
+ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789"  # fvk:ignore reason="fixed Markov model alphabet"
 VOCAB_SIZE = len(ALPHABET) * len(ALPHABET)
 ALPHA_PRIOR = 0.25
 
 
 def _profile_path(project_root: Path) -> Path:
+    """Store repository-local model state under the ignored `.fvk-cache` directory."""
+    return project_root.resolve() / ".fvk-cache" / "markov_profile.json"
+
+
+def _legacy_profile_path(project_root: Path) -> Path:
+    """Read pre-v1 profiles from the previous per-repository home-directory location."""
     return Path.home() / ".fvk-vault" / project_root.resolve().name / "markov_profile.json"
 
 
@@ -78,16 +87,31 @@ def train_local_markov_profile(project_root: Path) -> Path:
         "default_unseen_log2": round(default_unseen_log2, 4),
         "bigram_log2": learned_log2,
     }
-    out_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    fd, temporary_name = tempfile.mkstemp(prefix=".fvk-profile-", suffix=".tmp", dir=str(out_file.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
+            json.dump(payload, stream, indent=2)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary_name, str(out_file))
+    except Exception:
+        try:
+            os.unlink(temporary_name)
+        except OSError:
+            pass
+        raise
     return out_file
 
 
 def load_local_markov_profile(project_root: Path) -> dict | None:
-    """Load locally trained Markov profile if available."""
-    p = _profile_path(project_root)
-    if not p.is_file():
-        return None
-    try:
-        return json.loads(p.read_text(encoding="utf-8"))
-    except Exception:
-        return None
+    """Load repository-local Markov state, falling back to the legacy user cache."""
+    for profile_path in (_profile_path(project_root), _legacy_profile_path(project_root)):
+        if not profile_path.is_file():
+            continue
+        try:
+            with profile_path.open("r", encoding="utf-8") as stream:
+                return json.load(stream)
+        except (OSError, ValueError):
+            continue
+    return None

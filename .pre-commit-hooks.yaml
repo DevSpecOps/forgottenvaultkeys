@@ -1,6 +1,7 @@
 - id: forgotten-vault-keys
-  name: ForgottenVaultKeys (IitM Scanner)
+  name: ForgottenVaultKeys secret scanner
   description: Scans staged files for hardcoded secrets, high-entropy keys, and dangerous configs
-  entry: fvk --roast
+  entry: fvk --staged --quiet
   language: python
   types: [text]
+  pass_filenames: false
