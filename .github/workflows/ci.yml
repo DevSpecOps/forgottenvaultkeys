@@ -40,7 +40,7 @@ jobs:
 
   quality-and-wheel:
     name: Static Quality, Security and Wheel Validation
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -74,7 +74,7 @@ jobs:
 
   self-scan:
     name: Self-scan Repository and Upload SARIF
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: [unit-tests, quality-and-wheel]
     permissions:
       contents: read
@@ -99,12 +99,13 @@ jobs:
 
   action-lint:
     name: GitHub Action and Workflow Lint
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version: "stable"
+          cache: false
       - name: Install actionlint
         run: go install github.com/rhysd/actionlint/cmd/actionlint@latest
       - name: Lint workflows and composite action
