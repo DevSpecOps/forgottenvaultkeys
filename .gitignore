@@ -3,7 +3,9 @@ __pycache__/
 *.egg-info/
 dist/
 build/
+paper/
 .venv/
 venv/
 fvk-results.sarif
 fvk-attestation.json
+.fvk-cache/

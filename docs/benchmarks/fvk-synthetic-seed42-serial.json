@@ -1,0 +1,22 @@
+{
+  "accuracy": 1.0,
+  "benchmark": "forgottenvaultkeys-synthetic-v1",
+  "false_negative": 0,
+  "false_positive": 0,
+  "files_per_second": 3929.51,
+  "labelled_files": 1001,
+  "median_latency_ms": 254.739,
+  "negative_files": 501,
+  "note": "Synthetic labelled fixtures; results are reproducible for the same seed and environment, not representative of all production repositories.",
+  "platform": "Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.41",
+  "positive_files": 500,
+  "precision": 1.0,
+  "python_version": "3.11.18",
+  "recall": 1.0,
+  "runs": 3,
+  "samples_requested": 1000,
+  "seed": 42,
+  "true_negative": 501,
+  "true_positive": 500,
+  "workers": 1
+}

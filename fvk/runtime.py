@@ -4,7 +4,9 @@ Injects secrets from ~/.fvk-vault/<project>/rotated_secrets.env directly into RA
 """
 
 import os
-import subprocess
+
+# The explicit user command is passed as argv; no shell is invoked.
+import subprocess  # nosec B404
 import sys
 from pathlib import Path
 
@@ -53,7 +55,7 @@ def run_with_vault(command: list[str], project_root: Path) -> int:
     child_env.update(injected)
 
     try:
-        result = subprocess.run(command, env=child_env, check=False)
+        result = subprocess.run(command, env=child_env, check=False)  # nosec B603
         return result.returncode
     except FileNotFoundError:
         print(f"[ERROR] Executable not found: {command}", file=sys.stderr)

@@ -1,89 +1,231 @@
 # ForgottenVaultKeys (`fvk`)
 
-[![CI (WinLinMac)](https://github.com)](https://github.com)
-[![Release & PyPI](https://github.com)](https://github.com)
-[![PyPI version](https://shields.io)](https://pypi.org)
-[![Python versions](https://shields.io)](https://pypi.org)
-[![License: MIT](https://shields.io)](https://github.com)
+[![CI](https://github.com/DevSpecOps/forgottenvaultkeys/actions/workflows/ci.yml/badge.svg)](https://github.com/DevSpecOps/forgottenvaultkeys/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/forgottenvaultkeys)](https://pypi.org/project/forgottenvaultkeys/)
+[![Python](https://img.shields.io/pypi/pyversions/forgottenvaultkeys)](https://pypi.org/project/forgottenvaultkeys/)
+[![License](https://img.shields.io/pypi/l/forgottenvaultkeys)](LICENSE)
 
-**Zero-dependency secret scanner, 2D Markov false-positive suppressor, AST blast-radius analyzer, in-memory runtime vault injector, and cryptographic commit shield.**
+**A zero-runtime-dependency secret scanner and developer security toolkit for Python 3.9+.**
 
-**ForgottenVaultKeys** enforces deterministic secret hygiene across Linux, Windows, and macOS without introducing external dependencies. Full documentation and mathematical formulations are available in [THEORY.md](THEORY.md).
+ForgottenVaultKeys scans source trees, staged Git changes and Git history; detects hardcoded credentials and high-entropy values; provides local policy, secret-free finding baselines, SARIF output, pre-commit integration and a ready-to-use GitHub Action.
 
----
+> **Zero-Dependency is a release invariant:** `dependencies = []` in package metadata and the `fvk` runtime imports only the Python standard library. Build and development tools are separate from runtime requirements.
 
-## Core Architecture
+## Why FVK
 
-1. **2D Statistical Secret Detection (`ml_filter.py`):** Combines univariate Shannon entropy and a Laplace-smoothed Markov bigram model to suppress false positives on structured identifiers.
-2. **AST Data-Flow Blast Radius (`blast_radius.py`):** Parses Python ASTs to build dependency graphs and distinguish unused keys from production-critical credentials.
-3. **Out-of-Band Active Remediation (`scanner.py`):** Patches hardcoded secrets across `.py`, `.env`, and `.yml`/`.yaml` files, tightens file permissions, exports CSPRNG replacement secrets to `~/.fvk-vault/`, and generates history-purge scripts. <!-- fvk:ignore -->
-4. **Zero-Disk Runtime Vault Injection (`runtime.py`):** Injects rotated credentials directly into child process RAM via `fvk run -- <command>`.
-5. **Offline Cryptographic Hygiene Auditor (`auditor.py`):** Inspects JWT tokens and audits local developer keystores (`~/.ssh`, `~/.aws`).
-6. **Merkle Commit Shield & Semantic Drift (`attestation.py`, `git_shield.py`):** Computes SHA-256 Merkle roots and embeds verifiable `FVK-Attested` trailers into Git commits.
+- **No runtime dependency tree.** It does not install or import NumPy, PyYAML, Click, Pydantic, or other third-party runtime packages.
+- **Fast feedback.** Scan a working tree, only staged additions, or additions against a chosen Git revision.
+- **Two-stage statistical filter.** Deterministic noise filters run before token-payload entropy and bigram Markov scoring.
+- **Policy without a framework.** `.fvk.toml`, inline suppressions and a SHA-256-only baseline use the standard library.
+- **CI-friendly output.** JSON and SARIF 2.1.0 reports redact displayed credential values. Exit codes are stable: `0`, `1`, and `2`.
+- **Scales to larger repositories.** Files can be scanned with a bounded `ProcessPoolExecutor` worker pool.
 
----
-
-## Installation & Quick Start
+## Install
 
 ```bash
-pip install forgottenvaultkeys
+python -m pip install forgottenvaultkeys
 fvk --version
-fvk --help
 ```
 
-### Basic Scanning & CLI Usage
-* **Scan working tree:** `fvk . --roast`
-* **Audit Git history:** `fvk . --git-history --roast`
-* **Inspect remote repository:** `fvk --remote https://github.com --roast`
-* **Export SARIF v2.1.0:** `fvk . --sarif fvk-results.sarif`
-* **AST Blast-Radius Analysis:** `fvk blast-radius .`
-* **Active Remediation:** `fvk . --roast --remediate --secret-length 32`
-* **Run with RAM Injection:** `fvk run -- python app.py`
-* **Workstation Audit:** `fvk audit --max-age 90`
-* **Git Commit Shield & Attestations:** `fvk shield --install`, `fvk attest . --out fvk-attestation.json`
+FVK supports Python 3.9 and newer. The distribution declares an empty runtime dependency list. A normal installation does not need a third-party Python package to run FVK.
 
----
+## Quick start
 
-## Programmatic Python Library API
+```bash
+# Scan the current repository
+fvk .
 
-**ForgottenVaultKeys** exposes a zero-dependency Python API (`fvk`) for CI/CD and custom tooling integration:
+# Scan only staged additions (useful in pre-commit and CI)
+fvk --staged
+
+# Scan additions relative to a Git revision
+fvk --diff origin/main
+
+# Emit machine-readable JSON or SARIF
+fvk . --json
+fvk . --sarif fvk-results.sarif
+```
+
+A finding exits with status `1`; a clean scan exits with `0`. Invalid configuration, unreadable scan targets, or Git execution errors exit with `2`. `--quiet` suppresses human-readable output without changing the exit status.
+
+## Project policy: `fvk init`
+
+Run once from the repository root:
+
+```bash
+fvk init
+```
+
+The command creates `.fvk.toml`, adds `.fvk-cache/` to `.gitignore`, and adds the FVK hook to `.pre-commit-config.yaml`. Existing configuration is preserved; an existing `.fvk.toml` is never overwritten.
+
+Example policy:
+
+```toml
+[scan]
+entropy_threshold = 4.6
+normalized_entropy_threshold = 0.72
+ll_threshold = -4.45
+workers = 0                 # 0 = automatic, bounded to 8 processes
+parallel_threshold = 128
+max_file_size = 2000000
+exclude_dirs = [".git", ".venv", "venv", "node_modules", ".fvk-cache"]
+exclude_files = [".fvk-baseline.json"]
+
+[baseline]
+path = ".fvk-baseline.json"
+```
+
+Unknown sections and keys, incorrect types and invalid values are rejected rather than silently ignored. Python 3.11+ uses the standard-library `tomllib` parser. Python 3.9–3.10 use a small built-in parser for the documented FVK configuration subset (tables, strings, arrays, numbers and booleans); it is not intended to be a general-purpose TOML implementation.
+
+### Inline suppression
+
+Suppress a line with a visible source comment:
 
 ```python
-from pathlib import Path
-from fvk import (
-    analyze_blast_radius,
-    apply_remediation,
-    export_sarif,
-    generate_attestation,
-    generate_strong_secret,
-    scan_directory,
-)
-
-target = Path("./service")
-findings = scan_directory(target, entropy_threshold=4.6, ll_threshold=-4.45)
-if findings:
-    export_sarif(findings, Path("fvk-results.sarif"))
-    apply_remediation(findings, target, secret_len=32)
+TEST_API_TOKEN = "synthetic-fixture-value"  # fvk:ignore reason="non-production test fixture"
 ```
 
----
+The directive is also recognized in common `//`, `--` and HTML comment forms. Include a short reason so code review can distinguish an intentional fixture from an accidental suppression.
 
-## Pre-Commit Integration
+## Safe baseline for existing repositories
 
-Add to your `.pre-commit-config.yaml`:
+Legacy repositories may already contain findings. Create a baseline once:
+
+```bash
+fvk baseline .
+```
+
+The generated `.fvk-baseline.json` contains only unique SHA-256 fingerprints. It does **not** contain source snippets, token values, filenames or line numbers. Normal scans suppress findings whose fingerprint is already present; new findings still fail the scan.
+
+FVK refuses to overwrite an existing baseline. Review a proposed replacement and explicitly use `--force` when regenerating it:
+
+```bash
+fvk baseline . --force
+```
+
+**Security note:** SHA-256 is a one-way hash, not encryption. A fingerprint derived from a weak, guessable value may still be vulnerable to offline guessing. Keep baselines in trusted repositories, protect access to them, and do not treat a baseline as a safe place to store secrets. The baseline intentionally records only hashes, but those hashes are still security metadata.
+
+Use `--no-baseline` to show all findings, including existing baseline entries.
+
+## Detection model
+
+FVK runs deterministic noise reduction before its statistical filter:
+
+1. UUIDv4 values and standalone 40-/64-character hexadecimal digests (including `sha256:` forms) are excluded from entropy scoring.
+2. Known package-lock integrity/checksum fields are treated as build metadata rather than secret candidates. Common lockfiles include `package-lock.json`, `npm-shrinkwrap.json`, `yarn.lock`, `pnpm-lock.yaml`, `poetry.lock`, `Pipfile.lock`, `Cargo.lock` and `composer.lock`.
+3. Known provider markers such as `ghp_`, `github_pat_`, `AKIA`, `sk-`, `sk-proj-`, `xoxb-`, `npm_`, `glpat-`, `hf_` and JWT's `eyJ` prefix are removed before payload entropy and bigram scoring. The detector still retains the complete source context for its fingerprint.
+4. The payload is evaluated using Shannon entropy normalized by string length, (H/\log_2(L)), and a first-order bigram log-likelihood model. Names such as `secret`, `token`, `password`, `dsn`, `api_key` and `credential` strengthen the contextual score.
+
+The default normalized-entropy gate applies to candidates of at least 12 characters. It is a heuristic filter, not a proof that a value is or is not a secret. The exact scoring gates and limitations are documented in [THEORY.md](THEORY.md).
+
+FVK skips binary files (including files containing NUL bytes), known binary extensions and files above the configured size limit. An unreadable file or failed Git operation is an error (`2`), not a clean result.
+
+## Incremental Git scanning
+
+```bash
+# Only index/staged additions
+fvk --staged
+
+# Added lines relative to a local or remote ref
+fvk --diff origin/main
+```
+
+Deleted lines are not scanned by these incremental modes. Use `fvk . --git-history` when you need to search committed history for credentials that were later removed. Git must be installed and available on `PATH`.
+
+## Parallel scanning
+
+Repositories with at least `parallel_threshold` candidate files can use `ProcessPoolExecutor`. `workers = 0` selects an automatic worker count; FVK caps the pool at eight processes to avoid oversubscribing large CI runners. Set `workers = 1` for deterministic single-process execution or benchmark both modes for your repository.
+
+## JSON and SARIF reporting
+
+```bash
+fvk . --json > fvk-results.json
+fvk . --sarif fvk-results.sarif
+```
+
+SARIF uses version `2.1.0` and repository-relative artifact paths. Finding snippets in JSON/human output are redacted; SARIF messages contain rule descriptions rather than the matched secret. Do not publish scan reports indiscriminately: file paths, rule IDs and SHA-256 fingerprints are still security metadata.
+
+## GitHub Action
+
+After the `v1.0.0` tag is published, add this workflow to a consuming repository:
+
+```yaml
+name: Secret Scan
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  fvk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: DevSpecOps/forgottenvaultkeys@v1.0.0
+        with:
+          scan-path: .
+          sarif-file: fvk-results.sarif
+          fail-on-findings: "true"
+```
+
+The composite action installs the checked-out package with `pip install --no-deps`, writes a SARIF report, uploads it to GitHub Code Scanning, and then enforces the FVK exit code. The calling workflow needs `security-events: write` for SARIF upload. Set `fail-on-findings: "false"` to publish findings without failing the job; configuration and execution errors still fail.
+
+## pre-commit
+
+`fvk init` adds the hook automatically. The equivalent manual configuration is:
 
 ```yaml
 repos:
-  - repo: https://github.com
-    rev: v0.2.0
+  - repo: https://github.com/DevSpecOps/forgottenvaultkeys
+    rev: v1.0.0
     hooks:
       - id: forgotten-vault-keys
 ```
 
-Run `pre-commit install` to activate.
+The hook scans staged additions, not every file in the worktree.
 
----
+## Reproducible benchmark
 
-## Citation & License
+Run the synthetic labelled benchmark with a fixed seed:
 
-If you reference **ForgottenVaultKeys** in academic or engineering publications, please cite the software package as outlined in the repository. Released under the [MIT License](LICENSE).
+```bash
+python scripts/benchmark.py --samples 1000 --seed 42 --runs 3 --workers 4 --json benchmark.json
+```
+
+A reference run in the development container (Python 3.11.18, Debian/Linux, seed `42`, three measured runs) produced:
+
+| Mode | Labelled files | Precision | Recall | Median latency | Throughput |
+|---|---:|---:|---:|---:|---:|
+| Single process | 1,001 | 100.00% | 100.00% | 254.739 ms | 3,930 files/s |
+| 4 processes | 1,001 | 100.00% | 100.00% | 103.537 ms | 9,668 files/s |
+
+A second single-process run with seed `43` also measured 100.00% precision and 100.00% recall (240.856 ms median). The synthetic set contained 500 labelled positive files and 501 negatives, including natural-language text, UUIDs, SHA digests, lockfile integrity values and SVG geometry. These measurements are reproducible for a given seed and environment, but **they are not a representative real-world corpus and do not establish production-wide 100% precision or recall**. Benchmark your own labelled repository corpus before setting an accuracy SLA. Timings are machine-dependent.
+
+## Python API
+
+```python
+from pathlib import Path
+from fvk import scan_directory, export_sarif, length_normalized_entropy
+
+findings = scan_directory(Path("./service"))
+if findings:
+    export_sarif(findings, Path("fvk-results.sarif"))
+```
+
+The package also exposes the existing AST blast-radius analysis, local Markov profile training, runtime environment injection, workstation audit, cryptographic agility audit, canary generation and Git attestation helpers. See the `fvk` modules and [THEORY.md](THEORY.md) for details.
+
+## Canary signing key
+
+`fvk canary` generates an AWS-shaped decoy marker. Set `FVK_CANARY_SIGNING_KEY` to a persistent secret when canaries must be verified across runs. Without it, generation uses an ephemeral random key; `fvk canary --inspect` can still decode the marker and date but explicitly reports that the MAC was not verified. The short tag is an integrity hint, not an authentication mechanism.
+
+## Remediation safety
+
+`--remediate` modifies source files and can generate a separate Git-history purge script. Review every proposed edit and generated script before using it. Rotating a string in a repository does not rotate the corresponding credential at its provider; revoke/rotate the real credential independently. Git-history rewriting and force-pushing can disrupt collaborators and must be planned with repository owners.
+
+## Development and release validation
+
+The GitHub CI matrix exercises Python 3.9 and 3.13 on Linux, Windows and macOS, verifies that installed package metadata declares no runtime requirements, runs tests and static/security checks, builds wheel and source distributions, installs the wheel with `--no-deps`, and self-scans into SARIF. Build/test/lint tools are development dependencies only.
+
+See [CHANGELOG.md](CHANGELOG.md) for release history. Released under the [MIT License](LICENSE).

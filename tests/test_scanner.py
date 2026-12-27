@@ -1,11 +1,10 @@
 """
-Comprehensive unit tests for ForgottenVaultKeys (fvk) v0.4.0.
+Comprehensive unit tests for ForgottenVaultKeys (fvk) v1.0.0.
 Dynamic test fixtures prevent false positives from external secret crawlers.
 """
 
 import base64
 import json
-import os
 import string
 import subprocess
 import sys
@@ -48,8 +47,8 @@ class TestForgottenVaultKeysV2(unittest.TestCase):
         return fpath
 
     def test_public_exports_and_version(self) -> None:
-        self.assertEqual(fvk.__version__, "0.4.0")
-        for sym in ("scan_directory", "analyze_blast_radius", "generate_attestation", "run_with_vault"):
+        self.assertEqual(fvk.__version__, "1.0.0")
+        for sym in ("scan_directory", "analyze_blast_radius", "generate_attestation", "run_with_vault"):  # fvk:ignore reason="public API symbol fixture"
             self.assertTrue(hasattr(fvk, sym))
 
     def test_ml_markov_bigram_filter(self) -> None:
@@ -58,11 +57,11 @@ class TestForgottenVaultKeysV2(unittest.TestCase):
         self.assertGreater(markov_log_likelihood(camel), -4.3)
         self.assertFalse(is_likely_secret(camel, ent, entropy_threshold=4.2))
 
-        real_key = "x9K2mP8vQ4zL7wR1" + "nB6jT3yF5hD0cG8s"
+        real_key = "x9K2mP8vQ4zL7wR1" + "nB6jT3yF5hD0cG8s"  # fvk:ignore reason="synthetic entropy fixture"
         self.assertTrue(is_likely_secret(real_key, shannon_entropy(real_key)))
 
     def test_core_detection_rules(self) -> None:
-        aws = "AKIA" + "IOSFODNN7EXAMPLE"
+        aws = "AKIA" + "IOSFODNN7EXAMPLE"  # fvk:ignore reason="AWS detector fixture"
         pem = "-----BEGIN OPENSSH " + "PRIVATE KEY-----"
         addr = "0.0.0.0" + ":6379"
         cmd = "chmod " + "-R 777"
@@ -139,7 +138,7 @@ class TestForgottenVaultKeysV2(unittest.TestCase):
         self._write("ok.py", "X = 1\n")
         subprocess.run(["git", "add", "."], cwd=self.base_path, check=True)
 
-        ok, trailer = build_commit_trailer(self.base_path, version="0.4.0")
+        ok, trailer = build_commit_trailer(self.base_path, version="1.0.0")
         self.assertTrue(ok)
         subprocess.run(
             ["git", "commit", "-m", f"feat: clean\n\n{trailer}"],
@@ -162,6 +161,12 @@ class TestForgottenVaultKeysV2(unittest.TestCase):
         sarif = json.loads(sarif_f.read_text(encoding="utf-8"))
         first_run = next(iter(sarif["runs"]))
         self.assertEqual(len(first_run["results"]), 1)
+        self.assertEqual(sarif["$schema"], "https://json.schemastore.org/sarif-2.1.0.json")
+        self.assertEqual(sarif["version"], "2.1.0")
+        self.assertEqual(first_run["tool"]["driver"]["version"], "1.0.0")
+        self.assertEqual(first_run["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"], "cfg.py")
+        self.assertNotIn("qwerty123", repr(findings))
+        self.assertNotIn("qwerty123", sarif_f.read_text(encoding="utf-8"))
 
         apply_remediation(findings, self.base_path, secret_len=24)
         self.assertIn('os.environ.get("API_PASS")', py_f.read_text(encoding="utf-8"))
@@ -181,6 +186,7 @@ class TestForgottenVaultKeysV2(unittest.TestCase):
         prof_path = train_local_markov_profile(self.base_path)
         try:
             self.assertTrue(prof_path.exists())
+            self.assertEqual(prof_path.parent.name, ".fvk-cache")
             prof = load_local_markov_profile(self.base_path)
             self.assertIsNotNone(prof)
             self.assertGreater(prof["transitions_observed"], 10)
@@ -197,6 +203,10 @@ class TestForgottenVaultKeysV2(unittest.TestCase):
 
         meta = inspect_canary_token(decoy)
         self.assertTrue(meta["is_fvk_canary"])
+        self.assertIsNone(meta["integrity_verified"])  # generated with an ephemeral key
+        stable = generate_canary_token("payments-service", signing_secret="unit-test-signing-key")  # fvk:ignore reason="canary signing-key test fixture"
+        self.assertTrue(inspect_canary_token(stable, signing_secret="unit-test-signing-key")["integrity_verified"])  # fvk:ignore reason="canary verification test fixture"
+        self.assertFalse(inspect_canary_token(stable, signing_secret="wrong-signing-key")["integrity_verified"])  # fvk:ignore reason="canary invalid-key test fixture"
         self.assertEqual(len(meta["repo_fingerprint"]), 4)
         self.assertRegex(meta["issued_utc_date"], r"^\d{4}-\d{2}-\d{2}$")
 
