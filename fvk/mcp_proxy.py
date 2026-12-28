@@ -139,9 +139,26 @@ def _encode_message(message: Dict[str, Any]) -> bytes:
     return encoded
 
 
+MCP_MRTR_REQUEST_METHODS = frozenset({"prompts/get", "resources/read", "tools/call"})
+MCP_MRTR_INPUT_METHODS = frozenset({"elicitation/create", "roots/list", "sampling/createMessage"})
+
+
+def _request_metadata(message: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Return the per-request metadata from the standard MCP params._meta field."""
+    params = message.get("params")
+    metadata = params.get("_meta") if isinstance(params, dict) else None
+    return metadata if isinstance(metadata, dict) else None
+
+
+def _request_client_capabilities(message: Dict[str, Any]) -> Dict[str, Any]:
+    metadata = _request_metadata(message)
+    capabilities = metadata.get("io.modelcontextprotocol/clientCapabilities") if metadata else None
+    return capabilities if isinstance(capabilities, dict) else {}
+
+
 def _request_is_modern(message: Dict[str, Any], legacy_peer: bool) -> bool:
-    metadata = message.get("_meta")
-    version = metadata.get(_PROTOCOL_VERSION_KEY) if isinstance(metadata, dict) else None
+    metadata = _request_metadata(message)
+    version = metadata.get(_PROTOCOL_VERSION_KEY) if metadata is not None else None
     if not isinstance(version, str):
         return False
     # Protocol versions use ISO dates. 2026-07-28 introduced complete-result
@@ -153,6 +170,200 @@ def _request_is_modern(message: Dict[str, Any], legacy_peer: bool) -> bool:
         return (year, month, day) >= (2026, 7, 28)
     except (TypeError, ValueError):
         return False
+
+
+def _mcp_request_inspection_view(params: Dict[str, Any]) -> Dict[str, Any]:
+    """Return request fields safe to inspect without interpreting opaque requestState."""
+    return {key: value for key, value in params.items() if key != "requestState"}
+
+
+def _mcp_result_inspection_view(result: Any) -> Any:
+    """Exclude only the top-level opaque MRTR requestState from response inspection."""
+    if isinstance(result, dict) and result.get("resultType") == "input_required":
+        return {key: value for key, value in result.items() if key != "requestState"}
+    return result
+
+
+def _valid_input_responses(value: Any) -> bool:
+    """Validate the MRTR response-map container while preserving schema-defined any values."""
+    return isinstance(value, dict)
+
+
+def _valid_elicitation_form_schema(schema: Any) -> bool:
+    """Validate the restricted, top-level-only MCP elicitation form schema."""
+    if (
+        not isinstance(schema, dict)
+        or schema.get("type") != "object"
+        or not isinstance(schema.get("properties"), dict)
+        or ("required" in schema and (
+            not isinstance(schema["required"], list)
+            or not all(isinstance(item, str) for item in schema["required"])
+        ))
+        or ("$schema" in schema and not isinstance(schema["$schema"], str))
+    ):
+        return False
+
+    for definition in schema["properties"].values():
+        if not isinstance(definition, dict):
+            return False
+        field_type = definition.get("type")
+        if not isinstance(field_type, str):
+            return False
+        if field_type == "string":
+            if "enum" in definition and (
+                not isinstance(definition["enum"], list)
+                or not all(isinstance(item, str) for item in definition["enum"])
+            ):
+                return False
+            if "oneOf" in definition and (
+                not isinstance(definition["oneOf"], list)
+                or any(
+                    not isinstance(item, dict)
+                    or not isinstance(item.get("const"), str)
+                    or not isinstance(item.get("title"), str)
+                    for item in definition["oneOf"]
+                )
+            ):
+                return False
+        elif field_type in {"number", "integer"}:
+            for key in ("minimum", "maximum", "default"):
+                value = definition.get(key)
+                if key in definition and (
+                    isinstance(value, bool)
+                    or not isinstance(value, (int, float))
+                    or (isinstance(value, float) and not math.isfinite(value))
+                ):
+                    return False
+        elif field_type == "boolean":
+            if "default" in definition and not isinstance(definition["default"], bool):
+                return False
+        elif field_type == "array":
+            items = definition.get("items")
+            if not isinstance(items, dict):
+                return False
+            simple_enum = (
+                items.get("type") == "string"
+                and isinstance(items.get("enum"), list)
+                and all(isinstance(item, str) for item in items["enum"])
+            )
+            titled_enum = (
+                isinstance(items.get("anyOf"), list)
+                and all(
+                    isinstance(item, dict)
+                    and isinstance(item.get("const"), str)
+                    and isinstance(item.get("title"), str)
+                    for item in items["anyOf"]
+                )
+            )
+            if not (simple_enum or titled_enum):
+                return False
+        else:
+            return False
+    return True
+
+
+def _valid_mcp_common_request_params(params: Dict[str, Any]) -> bool:
+    """Validate MRTR common fields while leaving requestState opaque."""
+    if "requestState" in params and not isinstance(params["requestState"], str):
+        return False
+    if "inputResponses" in params and not _valid_input_responses(params["inputResponses"]):
+        return False
+    return True
+
+
+def _valid_mcp_input_required_result(
+    method: str,
+    result: Any,
+    client_capabilities: Any,
+) -> bool:
+    """Validate a modern InputRequiredResult and its per-request capability gates."""
+    if method not in MCP_MRTR_REQUEST_METHODS or not isinstance(result, dict):
+        return False
+    if "inputRequests" not in result and "requestState" not in result:
+        return False
+    if "requestState" in result and not isinstance(result["requestState"], str):
+        return False
+    if "inputRequests" not in result:
+        return True
+    requests = result["inputRequests"]
+    if not isinstance(requests, dict) or not isinstance(client_capabilities, dict):
+        return False
+
+    for request in requests.values():
+        if not isinstance(request, dict):
+            return False
+        request_method = request.get("method")
+        request_params = request.get("params", {})
+        if not isinstance(request_method, str) or request_method not in MCP_MRTR_INPUT_METHODS:
+            return False
+
+        if request_method == "elicitation/create":
+            if not isinstance(request_params, dict):
+                return False
+            capability = client_capabilities.get("elicitation")
+            mode = request_params.get("mode", "form")
+            message = request_params.get("message")
+            if not isinstance(capability, dict) or not isinstance(message, str):
+                return False
+            if mode == "form":
+                schema = request_params.get("requestedSchema")
+                if "form" in capability:
+                    if not isinstance(capability["form"], dict):
+                        return False
+                elif "url" in capability:
+                    return False
+                if not _valid_elicitation_form_schema(schema):
+                    return False
+            elif mode == "url":
+                if not isinstance(capability.get("url"), dict):
+                    return False
+                if not isinstance(request_params.get("url"), str):
+                    return False
+            else:
+                return False
+        elif request_method == "sampling/createMessage":
+            if not isinstance(request_params, dict) or not isinstance(client_capabilities.get("sampling"), dict):
+                return False
+            messages = request_params.get("messages")
+            max_tokens = request_params.get("maxTokens")
+            if (
+                not isinstance(messages, list)
+                or isinstance(max_tokens, bool)
+                or not isinstance(max_tokens, (int, float))
+                or (isinstance(max_tokens, float) and not math.isfinite(max_tokens))
+            ):
+                return False
+            for item in messages:
+                role = item.get("role") if isinstance(item, dict) else None
+                if not isinstance(role, str) or role not in {"user", "assistant"}:
+                    return False
+                content = item.get("content")
+                if isinstance(content, dict):
+                    if not isinstance(content.get("type"), str):
+                        return False
+                elif isinstance(content, list):
+                    if any(not isinstance(block, dict) or not isinstance(block.get("type"), str) for block in content):
+                        return False
+                else:
+                    return False
+            sampling_capability = client_capabilities["sampling"]
+            if (
+                ("tools" in request_params or "toolChoice" in request_params)
+                and not isinstance(sampling_capability.get("tools"), dict)
+            ):
+                return False
+            if "includeContext" in request_params:
+                include_context = request_params["includeContext"]
+                if not isinstance(include_context, str) or include_context not in {"none", "thisServer", "allServers"}:
+                    return False
+                if include_context != "none" and not isinstance(sampling_capability.get("context"), dict):
+                    return False
+        elif request_method == "roots/list":
+            if request_params is None:
+                request_params = {}
+            if not isinstance(request_params, dict) or not isinstance(client_capabilities.get("roots"), dict):
+                return False
+    return True
 
 
 def _json_rpc_error(request_id: Any, code: int, message: str) -> Dict[str, Any]:
@@ -192,6 +403,7 @@ def _valid_mcp_content_result(method: str, result: Any) -> bool:
         for item in messages:
             if (
                 not isinstance(item, dict)
+                or not isinstance(item.get("role"), str)
                 or item.get("role") not in {"user", "assistant"}
                 or not isinstance(item.get("content"), dict)
                 or not isinstance(item["content"].get("type"), str)
@@ -215,11 +427,27 @@ def _valid_mcp_content_result(method: str, result: Any) -> bool:
 def _scan_result_payload(result: Any) -> Any:
     """Preserve structured content while scanning all textual blocks across containers.
 
-    TextResourceContents and UTF-8 BlobResourceContents are inspected as text. Opaque
-    base64 image/audio blocks and non-UTF-8 resource blobs are retained as metadata-free
-    binary placeholders so entropy detection does not mistake media bytes for secrets.
+    Text blocks, MRTR elicitation messages, sampling system prompts, descriptions and
+    free-form input request/response values are inspected as text. Only the top-level
+    MRTR requestState transport field is opaque and must be removed by its caller.
+    Opaque base64 image/audio blocks and non-UTF-8 resource blobs remain
+    metadata-free binary placeholders so entropy detection does not mistake media bytes
+    for secrets.
     """
     parts: List[str] = []
+
+    def collect_content(value: Any) -> Any:
+        """Scan free-form values returned in ElicitResult.content without assuming field names."""
+        if isinstance(value, str):
+            parts.append(value)
+            return value
+        if isinstance(value, list):
+            return [collect_content(item) for item in value]
+        if isinstance(value, dict):
+            # MRTR response values are arbitrary JSON objects. Inspect every string
+            # value, including roots URIs and nested values named requestState.
+            return {key: collect_content(child) for key, child in value.items()}
+        return value
 
     def collect(value: Any) -> Any:
         if isinstance(value, dict):
@@ -230,6 +458,17 @@ def _scan_result_payload(result: Any) -> Any:
                     if isinstance(child, str):
                         parts.append(child)
                     sanitized[key] = child
+                elif key in {"message", "systemPrompt", "description", "title", "url", "uri"}:
+                    if isinstance(child, str):
+                        parts.append(child)
+                    sanitized[key] = child
+                elif key in {"inputResponses", "inputRequests"}:
+                    sanitized[key] = collect_content(child)
+                elif key == "content":
+                    if isinstance(value.get("action"), str) and value.get("action") in {"accept", "decline", "cancel"}:
+                        sanitized[key] = collect_content(child)
+                    else:
+                        sanitized[key] = collect(child)
                 elif key == "blob":
                     if not isinstance(child, str):
                         raise MCPProxyError("MCP resource blob must be a base64 string")
@@ -244,7 +483,7 @@ def _scan_result_payload(result: Any) -> Any:
                     if decoded_text:
                         parts.append(decoded_text)
                     sanitized["opaque_binary_blob_bytes"] = len(decoded)
-                elif key == "data" and block_type in {"image", "audio"}:
+                elif key == "data" and isinstance(block_type, str) and block_type in {"image", "audio"}:
                     if not isinstance(child, str):
                         raise MCPProxyError("MCP image/audio data must be a base64 string")
                     try:
@@ -534,7 +773,10 @@ def run_stdio_proxy(
         """Inspect malformed content before suppression and record a safe decision."""
         reason = "res_error"
         try:
-            guard.enforce("mcp_response", _scan_result_payload(result))
+            guard.enforce(
+                "mcp_response",
+                _scan_result_payload(_mcp_result_inspection_view(result)),
+            )
         except AgentGuardBlockedError:
             reason = "res_block"
         except (AgentGuardError, MCPProxyError):
@@ -619,16 +861,17 @@ def run_stdio_proxy(
                             valid_result = False
                             if isinstance(result_obj, dict):
                                 result_type = result_obj.get("resultType")
-                                valid_result = result_type in {"complete", "input_required"}
+                                valid_result = isinstance(result_type, str) and result_type in {"complete", "input_required"}
                                 if valid_result and request.get("tools_call") and result_type == "complete":
                                     valid_result = (
                                         isinstance(result_obj.get("content"), list)
-                                        and type(result_obj.get("isError")) is bool
+                                        and ("isError" not in result_obj or type(result_obj["isError"]) is bool)
                                     )
                                 if valid_result and result_type == "input_required":
-                                    valid_result = (
-                                        isinstance(result_obj.get("inputRequests"), dict)
-                                        or isinstance(result_obj.get("requestState"), str)
+                                    valid_result = _valid_mcp_input_required_result(
+                                        request.get("method", ""),
+                                        result_obj,
+                                        request.get("client_capabilities", {}),
                                     )
                                 if (
                                     valid_result
@@ -651,7 +894,8 @@ def run_stdio_proxy(
                                         isinstance(ttl_ms, int)
                                         and not isinstance(ttl_ms, bool)
                                         and ttl_ms >= 0
-                                        and result_obj.get("cacheScope") in {"public", "private"}
+                                        and isinstance(result_obj.get("cacheScope"), str)
+                                        and result_obj["cacheScope"] in {"public", "private"}
                                     )
                             if not valid_result:
                                 if request.get("mcp_content_boundary") and "result" in message:
@@ -675,9 +919,27 @@ def run_stdio_proxy(
                                     )
                                 changed = True
                         if (
+                            not request.get("modern")
+                            and "result" in message
+                            and isinstance(message.get("result"), dict)
+                            and message["result"].get("resultType") == "input_required"
+                        ):
+                            if request.get("tools_call"):
+                                message = _tool_execution_error(
+                                    message["id"], False,
+                                    "FVK rejected an MCP multi-round-trip result for a legacy peer.",
+                                )
+                            else:
+                                message = _json_rpc_error(
+                                    message["id"], -32603,
+                                    "FVK rejected an MCP multi-round-trip result for a legacy peer.",
+                                )
+                            changed = True
+                        if (
                             request.get("mcp_content_boundary")
                             and not request.get("modern")
                             and "result" in message
+                            and not changed
                             and not _valid_mcp_content_result(request.get("method", ""), message["result"])
                         ):
                             audit_invalid_mcp_response(request, message["result"])
@@ -689,7 +951,10 @@ def run_stdio_proxy(
                         if request.get("tools_call"):
                             if "result" in message and not changed:
                                 try:
-                                    guard.enforce("tool_result", _scan_result_payload(message["result"]))
+                                    guard.enforce(
+                                        "tool_result",
+                                        _scan_result_payload(_mcp_result_inspection_view(message["result"])),
+                                    )
                                     denied_targets = _denied_embedded_resource_targets(message["result"], profile)
                                     for target_kind, identifier, deny_reason in denied_targets:
                                         record_mcp_tool_policy_decision(
@@ -747,7 +1012,10 @@ def run_stdio_proxy(
                         if request.get("mcp_content_boundary") and not request.get("tools_call"):
                             if "result" in message and not changed:
                                 try:
-                                    guard.enforce("mcp_response", _scan_result_payload(message["result"]))
+                                    guard.enforce(
+                                        "mcp_response",
+                                        _scan_result_payload(_mcp_result_inspection_view(message["result"])),
+                                    )
                                     denied_embedded = _denied_embedded_resource_targets(message["result"], profile)
                                     for target_kind, identifier, deny_reason in denied_embedded:
                                         record_mcp_tool_policy_decision(
@@ -823,6 +1091,11 @@ def run_stdio_proxy(
                         payload = _encode_message(message) if changed else raw
                     else:
                         payload = raw
+                elif "method" in message and "id" in message and client_era != "legacy":
+                    # MCP 2026-07-28 replaces standalone server-initiated requests
+                    # with InputRequiredResult; never leak an out-of-pattern request.
+                    log("unsupported server-initiated MCP request was suppressed for a modern peer")
+                    continue
                 elif message.get("method") == "notifications/message":
                     try:
                         guard.enforce("mcp_response", _scan_result_payload(message.get("params", {})))
@@ -878,11 +1151,12 @@ def run_stdio_proxy(
             "jsonrpc": "2.0",
             "id": probe_id,
             "method": "server/discover",
-            "params": {},
-            "_meta": {
-                _PROTOCOL_VERSION_KEY: CURRENT_MCP_VERSION,
-                "io.modelcontextprotocol/clientCapabilities": {},
-                "io.modelcontextprotocol/clientInfo": {"name": "ForgottenVaultKeys", "version": "1.7.0"},
+            "params": {
+                "_meta": {
+                    _PROTOCOL_VERSION_KEY: CURRENT_MCP_VERSION,
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                    "io.modelcontextprotocol/clientInfo": {"name": "ForgottenVaultKeys", "version": "1.8.0"},
+                },
             },
         }
         _write_process_input(upstream_stdin, _encode_message(request))
@@ -925,7 +1199,8 @@ def run_stdio_proxy(
             or isinstance(result.get("ttlMs"), bool)
             or not isinstance(result.get("ttlMs"), int)
             or result["ttlMs"] < 0
-            or result.get("cacheScope") not in {"public", "private"}
+            or not isinstance(result.get("cacheScope"), str)
+            or result["cacheScope"] not in {"public", "private"}
         ):
             raise MCPProxyError("MCP server/discover response is malformed")
         supported = [value for value in result_versions if value in {CURRENT_MCP_VERSION, LEGACY_MCP_VERSION}]
@@ -1009,8 +1284,8 @@ def run_stdio_proxy(
                 break
 
             method = message.get("method")
-            request_meta = message.get("_meta")
-            modern_request = isinstance(request_meta, dict) and _PROTOCOL_VERSION_KEY in request_meta
+            request_meta = _request_metadata(message)
+            modern_request = request_meta is not None and _PROTOCOL_VERSION_KEY in request_meta
             if method == "initialize":
                 params = message.get("params")
                 requested_legacy = params.get("protocolVersion") if isinstance(params, dict) else None
@@ -1039,6 +1314,7 @@ def run_stdio_proxy(
                 modern_meta = cast(Dict[str, Any], request_meta)
                 protocol_version = modern_meta.get(_PROTOCOL_VERSION_KEY)
                 client_capabilities = modern_meta.get("io.modelcontextprotocol/clientCapabilities")
+                client_info_present = "io.modelcontextprotocol/clientInfo" in modern_meta
                 client_info = modern_meta.get("io.modelcontextprotocol/clientInfo")
                 if client_era == "legacy":
                     _write_all(
@@ -1053,11 +1329,16 @@ def run_stdio_proxy(
                 if (
                     protocol_version != CURRENT_MCP_VERSION
                     or not isinstance(client_capabilities, dict)
-                    or not isinstance(client_info, dict)
-                    or not isinstance(client_info.get("name"), str)
-                    or not client_info.get("name")
-                    or not isinstance(client_info.get("version"), str)
-                    or not client_info.get("version")
+                    or (
+                        client_info_present
+                        and (
+                            not isinstance(client_info, dict)
+                            or not isinstance(client_info.get("name"), str)
+                            or not client_info.get("name")
+                            or not isinstance(client_info.get("version"), str)
+                            or not client_info.get("version")
+                        )
+                    )
                     or CURRENT_MCP_VERSION not in upstream_versions
                 ):
                     _write_all(
@@ -1070,7 +1351,7 @@ def run_stdio_proxy(
                     )
                     continue
                 client_era = "modern"
-            elif isinstance(method, str) and client_era != "legacy":
+            elif isinstance(method, str) and "id" in message and client_era != "legacy":
                 _write_all(
                     output_stream,
                     _encode_message(_json_rpc_error(
@@ -1123,6 +1404,25 @@ def run_stdio_proxy(
                     )
                     continue
 
+            params_object = message.get("params")
+            if isinstance(params_object, dict) and (
+                "inputResponses" in params_object or "requestState" in params_object
+            ):
+                if (
+                    legacy_peer
+                    or method not in MCP_MRTR_REQUEST_METHODS
+                    or not _valid_mcp_common_request_params(params_object)
+                ):
+                    _write_all(
+                        output_stream,
+                        _encode_message(_json_rpc_error(
+                            request_id, -32602,
+                            "Invalid or unsupported MCP multi-round-trip request parameters.",
+                        )),
+                        output_lock,
+                    )
+                    continue
+
             if method in {"resources/read", "prompts/get"}:
                 if "id" not in message:
                     _write_all(
@@ -1163,7 +1463,13 @@ def run_stdio_proxy(
                 # Inspect first so the core Agent Guard ledger exists even when the
                 # resource/prompt profile subsequently denies this target.
                 try:
-                    guard.enforce("mcp_request", {"method": method, "params": params})
+                    guard.enforce(
+                        "mcp_request",
+                        _scan_result_payload({
+                            "method": method,
+                            "params": _mcp_request_inspection_view(params),
+                        }),
+                    )
                 except AgentGuardBlockedError:
                     try:
                         record_mcp_tool_policy_decision(
@@ -1228,6 +1534,7 @@ def run_stdio_proxy(
                         "policy_target": policy_target,
                         "modern": _request_is_modern(message, legacy_peer),
                         "method": method,
+                        "client_capabilities": _request_client_capabilities(message),
                     }
             elif method in MCP_CONTENT_RESPONSE_METHODS:
                 if request_key is not None:
@@ -1238,6 +1545,7 @@ def run_stdio_proxy(
                             "policy_target": "mcp-method:" + method,
                             "modern": _request_is_modern(message, legacy_peer),
                             "method": method,
+                            "client_capabilities": _request_client_capabilities(message),
                         }
             elif method == "tools/call":
                 if "id" not in message:
@@ -1267,7 +1575,11 @@ def run_stdio_proxy(
                     )
                     continue
                 try:
-                    guard.enforce("tool_arguments", {"tool_name": tool_name, "arguments": arguments})
+                    tool_payload = {"tool_name": tool_name, "arguments": arguments}
+                    for key, value in _mcp_request_inspection_view(params).items():
+                        if key not in {"name", "arguments"}:
+                            tool_payload[key] = value
+                    guard.enforce("tool_arguments", _scan_result_payload(tool_payload))
                 except AgentGuardBlockedError:
                     try:
                         record_mcp_tool_policy_decision(
@@ -1358,6 +1670,7 @@ def run_stdio_proxy(
                         "tool_name": tool_name,
                         "method": method,
                         "modern": _request_is_modern(message, legacy_peer),
+                        "client_capabilities": _request_client_capabilities(message),
                     }
             elif request_key is not None:
                 with pending_lock:

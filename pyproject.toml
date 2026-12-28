@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "forgottenvaultkeys"
-version = "1.7.0"
+version = "1.8.0"
 description = "Zero-dependency secret scanning, AI-agent security adapters and MCP stdio policy proxy for Python 3.9+"
 readme = "README.md"
 requires-python = ">=3.9"

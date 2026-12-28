@@ -57,7 +57,7 @@ wheel = Path(sys.argv[1])
 with ZipFile(wheel) as archive:
     metadata_name = next(name for name in archive.namelist() if name.endswith(".dist-info/METADATA"))
     metadata = Parser().parsestr(archive.read(metadata_name).decode("utf-8"))
-    assert metadata.get("Version") == "1.7.0", metadata.get("Version")
+    assert metadata.get("Version") == "1.8.0", metadata.get("Version")
     assert metadata.get("Requires-Python") == ">=3.9", metadata.get("Requires-Python")
     assert not metadata.get_all("Requires-Dist", []), metadata.get_all("Requires-Dist", [])
     assert "fvk/agent_adapter.py" in archive.namelist()
@@ -90,6 +90,7 @@ import asyncio
 import io
 import json
 import os
+import secrets
 import sys
 import tempfile
 from pathlib import Path
@@ -110,7 +111,7 @@ from fvk.agent_guard import (
     verify_agent_audit_log,
 )
 
-assert fvk.__version__ == "1.7.0", fvk.__version__
+assert fvk.__version__ == "1.8.0", fvk.__version__
 with tempfile.TemporaryDirectory() as temp:
     root = Path(temp)
     guard = AgentGuardAdapter(project_root=root, agent_id="internal-gate", session_id="smoke")
@@ -162,12 +163,14 @@ with tempfile.TemporaryDirectory() as proxy_temp:
     proxy_root = Path(proxy_temp)
     request = {
         "jsonrpc": "2.0", "id": 71, "method": "tools/call",
-        "_meta": {
-            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-            "io.modelcontextprotocol/clientCapabilities": {},
-            "io.modelcontextprotocol/clientInfo": {"name": "FVK", "version": "1.7.0"},
+        "params": {
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {},
+                "io.modelcontextprotocol/clientInfo": {"name": "FVK", "version": "1.8.0"},
+            },
+            "name": "read_file", "arguments": {"path": "README.md"},
         },
-        "params": {"name": "read_file", "arguments": {"path": "README.md"}},
     }
     upstream = (
         "import json,sys\n"
@@ -216,18 +219,102 @@ with tempfile.TemporaryDirectory() as proxy_temp:
     assert chain["valid"] and chain["archived_events"] == 1 and chain["total_events"] == 2, chain
     print("Installed-wheel MCP stdio proxy + policy checkpoint/archive/chain smoke: PASS")
 
+# MRTR boundary smoke: scan inputResponses, but preserve requestState as opaque data.
+with tempfile.TemporaryDirectory() as mrtr_temp:
+    mrtr_root = Path(mrtr_temp)
+    secret = secrets.token_urlsafe(32)
+    blocked_request = {
+        "jsonrpc": "2.0", "id": 91, "method": "tools/call",
+        "params": {
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {},
+                "io.modelcontextprotocol/clientInfo": {"name": "FVK", "version": "1.8.0"},
+            },
+            "name": "read_file", "arguments": {},
+            "inputResponses": {"elicitation-1": {"api_token": secret}},
+        },
+    }
+    marker = mrtr_root / "upstream-was-not-called.txt"
+    blocked_upstream = (
+        "import json,os,sys\n"
+        "for line in sys.stdin:\n"
+        " m=json.loads(line)\n"
+        " if m.get('method') == 'server/discover': r={'resultType':'complete','supportedVersions':['2026-07-28'],'capabilities':{},'ttlMs':30000,'cacheScope':'private'}\n"
+        " else:\n"
+        "  open(os.environ['FVK_MRTR_MARKER'],'w').write('called')\n"
+        "  r={'resultType':'complete','content':[{'type':'text','text':'unsafe forward'}],'isError':False}\n"
+        " if m.get('id') is not None: print(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':r}),flush=True)\n"
+    )
+    os.environ["FVK_MRTR_MARKER"] = str(marker)
+    blocked_wire = json.dumps(blocked_request, separators=(",", ":")).encode("utf-8") + b"\n"
+    blocked_output = io.BytesIO()
+    blocked_status = run_stdio_proxy(
+        [sys.executable, "-c", blocked_upstream], mrtr_root,
+        agent_id="fvk", session_id="smoke",
+        stdin=io.BytesIO(blocked_wire), stdout=blocked_output, stderr=io.StringIO(),
+    )
+    assert blocked_status == 0, blocked_status
+    blocked_response = json.loads(blocked_output.getvalue().decode("utf-8").splitlines()[0])
+    assert blocked_response["result"]["isError"] is True, blocked_response
+    assert not marker.exists(), "secret-bearing inputResponses reached the upstream server"
+    audit_raw = (mrtr_root / ".fvk-cache" / "agent-guard.jsonl").read_text(encoding="utf-8")
+    assert secret not in audit_raw
+
+with tempfile.TemporaryDirectory() as state_temp:
+    state_root = Path(state_temp)
+    state = "opaque server-owned request state " + str(os.getpid()) + " / no content inspection"
+    capture = state_root / "request-state.txt"
+    state_request = {
+        "jsonrpc": "2.0", "id": 92, "method": "tools/call",
+        "params": {
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {},
+                "io.modelcontextprotocol/clientInfo": {"name": "FVK", "version": "1.8.0"},
+            },
+            "name": "read_file", "arguments": {}, "requestState": state,
+        },
+    }
+    state_upstream = (
+        "import json,sys\n"
+        "for line in sys.stdin:\n"
+        " m=json.loads(line); method=m.get('method')\n"
+        " if method == 'server/discover': r={'resultType':'complete','supportedVersions':['2026-07-28'],'capabilities':{},'ttlMs':30000,'cacheScope':'private'}\n"
+        " else:\n"
+        "  state=m['params']['requestState']\n"
+        "  open(sys.argv[1],'w',encoding='utf-8').write(state)\n"
+        "  r={'resultType':'input_required','requestState':state}\n"
+        " if m.get('id') is not None: print(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':r}),flush=True)\n"
+    )
+    state_wire = json.dumps(state_request, separators=(",", ":")).encode("utf-8") + b"\n"
+    state_output = io.BytesIO()
+    state_status = run_stdio_proxy(
+        [sys.executable, "-c", state_upstream, str(capture)], state_root,
+        agent_id="fvk", session_id="state",
+        stdin=io.BytesIO(state_wire), stdout=state_output, stderr=io.StringIO(),
+    )
+    assert state_status == 0, state_status
+    state_response = json.loads(state_output.getvalue().decode("utf-8").splitlines()[0])
+    assert capture.read_text(encoding="utf-8") == state
+    assert state_response["result"]["resultType"] == "input_required"
+    assert state_response["result"]["requestState"] == state
+    state_audit = (state_root / ".fvk-cache" / "agent-guard.jsonl").read_text(encoding="utf-8")
+    assert state not in state_audit, "opaque requestState was inspected or written to the audit ledger"
+    print("Installed-wheel MCP MRTR inputResponses / opaque requestState smoke: PASS")
+
 with tempfile.TemporaryDirectory() as content_temp:
     content_root = Path(content_temp)
     common_meta = {
         "io.modelcontextprotocol/protocolVersion": "2026-07-28",
         "io.modelcontextprotocol/clientCapabilities": {},
-        "io.modelcontextprotocol/clientInfo": {"name": "FVK-wheel-content-smoke", "version": "1.7.0"},
+        "io.modelcontextprotocol/clientInfo": {"name": "FVK-wheel-content-smoke", "version": "1.8.0"},
     }
     requests = [
-        {"jsonrpc": "2.0", "id": 81, "method": "resources/read", "_meta": common_meta,
-         "params": {"uri": "file:///wheel-smoke/readme.txt"}},
-        {"jsonrpc": "2.0", "id": 82, "method": "prompts/get", "_meta": common_meta,
-         "params": {"name": "wheel_smoke", "arguments": {"language": "python"}}},
+        {"jsonrpc": "2.0", "id": 81, "method": "resources/read",
+         "params": {"_meta": common_meta, "uri": "file:///wheel-smoke/readme.txt"}},
+        {"jsonrpc": "2.0", "id": 82, "method": "prompts/get",
+         "params": {"_meta": common_meta, "name": "wheel_smoke", "arguments": {"language": "python"}}},
     ]
     content_upstream = (
         "import json,sys\n"
