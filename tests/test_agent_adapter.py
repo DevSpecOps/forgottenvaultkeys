@@ -429,5 +429,221 @@ class TestAgentGuardAdapter(unittest.TestCase):
             self.guard.guard_tool(object())
 
 
+    def test_sync_generator_secret_split_across_chunks_is_blocked_before_release(self):
+        calls = []
+
+        def tool():
+            calls.append("started")
+            yield 'API_TOKEN="' + SYNTHETIC_SECRET[:17]
+            calls.append("finished")
+            yield SYNTHETIC_SECRET[17:] + '"'
+
+        guarded = self.guard.guard_tool(tool)
+        with self.assertRaises(AgentGuardBlockedError) as raised:
+            guarded()
+        self.assertEqual(raised.exception.stage, "tool_result")
+        self.assertIsNone(raised.exception.__context__)
+        self.assertIsNone(raised.exception.__cause__)
+        self.assert_adapter_traceback_redacted(raised.exception)
+        self.assertEqual(calls, ["started", "finished"])
+        self.assertEqual(verify_agent_audit_log(self.root)["events"], 2)
+
+    def test_safe_sync_generator_is_buffered_then_replayed_in_order(self):
+        yielded = []
+
+        def tool():
+            yielded.append("first")
+            yield "alpha"
+            yielded.append("second")
+            yield "beta"
+
+        result = self.guard.guard_tool(tool)()
+        self.assertEqual(yielded, ["first", "second"])
+        self.assertEqual(list(result), ["alpha", "beta"])
+        audit = verify_agent_audit_log(self.root)
+        self.assertTrue(audit["valid"], audit)
+        self.assertEqual(audit["events"], 2)
+
+    def test_sync_byte_stream_detects_split_secret_across_chunk_boundary(self):
+        def tool():
+            token = ('API_TOKEN="' + SYNTHETIC_SECRET + '"').encode("utf-8")
+            yield token[:19]
+            yield token[19:]
+
+        with self.assertRaises(AgentGuardBlockedError) as raised:
+            self.guard.guard_tool(tool)()
+        self.assert_adapter_traceback_redacted(raised.exception)
+        self.assertEqual(verify_agent_audit_log(self.root)["events"], 2)
+
+    def test_async_generator_secret_split_across_chunks_is_blocked(self):
+        async def tool():
+            yield 'API_TOKEN="' + SYNTHETIC_SECRET[:13]
+            await asyncio.sleep(0)
+            yield SYNTHETIC_SECRET[13:] + '"'
+
+        async def consume():
+            return [item async for item in self.guard.guard_tool(tool)()]
+
+        with self.assertRaises(AgentGuardBlockedError) as raised:
+            asyncio.run(consume())
+        self.assertEqual(raised.exception.stage, "tool_result")
+        self.assertEqual(verify_agent_audit_log(self.root)["events"], 2)
+
+    def test_async_coroutine_returning_async_stream_is_buffered(self):
+        async def stream():
+            yield "one"
+            yield "two"
+
+        async def tool():
+            return stream()
+
+        async def consume():
+            result = await self.guard.guard_tool(tool)()
+            return [item async for item in result]
+
+        self.assertEqual(asyncio.run(consume()), ["one", "two"])
+        self.assertEqual(verify_agent_audit_log(self.root)["events"], 2)
+
+    def test_guard_stream_enforces_payload_limit_without_audit_or_release(self):
+        (self.root / ".fvk.toml").write_text(
+            '[agent_guard]\nmax_payload_bytes = 12\n', encoding="utf-8"
+        )
+        chunks = iter(("12345678", "90123"))
+        with self.assertRaises(AgentGuardError):
+            self.guard.guard_stream(chunks)
+        self.assertFalse((self.root / ".fvk-cache" / "agent-guard.jsonl").exists())
+
+    def test_stream_exception_is_inspected_before_propagation(self):
+        def tool():
+            yield "not released"
+            raise RuntimeError('API_TOKEN="' + SYNTHETIC_SECRET + '"')
+
+        with self.assertRaises(AgentGuardBlockedError) as raised:
+            self.guard.guard_tool(tool)()
+        self.assertEqual(raised.exception.stage, "tool_result")
+        self.assertIsNone(raised.exception.__context__)
+        self.assertIsNone(raised.exception.__cause__)
+        self.assert_adapter_traceback_redacted(raised.exception)
+
+
+
+    def test_sync_generator_is_closed_when_stream_limit_is_exceeded(self):
+        (self.root / ".fvk.toml").write_text(
+            '[agent_guard]\nmax_payload_bytes = 12\n', encoding="utf-8"
+        )
+        closed = []
+
+        def tool():
+            try:
+                yield "aaaaaaaaaaaaa"
+                yield "never reached"
+            finally:
+                closed.append(True)
+
+        with self.assertRaises(AgentGuardError):
+            self.guard.guard_tool(tool)()
+        self.assertEqual(closed, [True])
+
+    def test_async_generator_is_closed_when_stream_limit_is_exceeded(self):
+        (self.root / ".fvk.toml").write_text(
+            '[agent_guard]\nmax_payload_bytes = 12\n', encoding="utf-8"
+        )
+        closed = []
+
+        async def tool():
+            try:
+                yield "aaaaaaaaaaaaa"
+                yield "never reached"
+            finally:
+                closed.append(True)
+
+        async def consume():
+            try:
+                return [item async for item in self.guard.guard_tool(tool)()]
+            except AgentGuardError:
+                self.assertEqual(closed, [True])
+                raise
+
+        with self.assertRaises(AgentGuardError):
+            asyncio.run(consume())
+        self.assertEqual(closed, [True])
+
+    def test_utf8_character_split_across_byte_chunks_is_supported(self):
+        def tool():
+            yield b"caf\xc3"
+            yield b"\xa9"
+
+        self.assertEqual(list(self.guard.guard_tool(tool)()), [b"caf\xc3", b"\xa9"])
+        self.assertEqual(verify_agent_audit_log(self.root)["events"], 2)
+
+    def test_async_generator_secret_exception_is_redacted(self):
+        async def tool():
+            yield "safe prefix"
+            raise RuntimeError('API_TOKEN="' + SYNTHETIC_SECRET + '"')
+
+        async def consume():
+            return [item async for item in self.guard.guard_tool(tool)()]
+
+        with self.assertRaises(AgentGuardBlockedError) as raised:
+            asyncio.run(consume())
+        self.assertEqual(raised.exception.stage, "tool_result")
+        self.assertIsNone(raised.exception.__context__)
+        self.assertIsNone(raised.exception.__cause__)
+        self.assert_adapter_traceback_redacted(raised.exception)
+        self.assertNotIn(SYNTHETIC_SECRET, str(raised.exception))
+
+
+
+    def test_partial_sync_stream_is_inspected_before_nonsecret_exception(self):
+        def tool():
+            yield 'API_TOKEN="' + SYNTHETIC_SECRET + '"'
+            raise RuntimeError("synthetic producer failure")
+
+        with self.assertRaises(AgentGuardBlockedError) as raised:
+            self.guard.guard_tool(tool)()
+        self.assertEqual(raised.exception.stage, "tool_result")
+        self.assertIsNone(raised.exception.__context__)
+        self.assertIsNone(raised.exception.__cause__)
+        self.assert_adapter_traceback_redacted(raised.exception)
+        self.assertEqual(verify_agent_audit_log(self.root)["events"], 2)
+
+    def test_partial_async_stream_is_inspected_before_nonsecret_exception(self):
+        async def tool():
+            yield 'API_TOKEN="' + SYNTHETIC_SECRET + '"'
+            await asyncio.sleep(0)
+            raise RuntimeError("synthetic producer failure")
+
+        async def consume():
+            return [item async for item in self.guard.guard_tool(tool)()]
+
+        with self.assertRaises(AgentGuardBlockedError) as raised:
+            asyncio.run(consume())
+        self.assertEqual(raised.exception.stage, "tool_result")
+        self.assertIsNone(raised.exception.__context__)
+        self.assertIsNone(raised.exception.__cause__)
+        self.assert_adapter_traceback_redacted(raised.exception)
+        self.assertEqual(verify_agent_audit_log(self.root)["events"], 2)
+
+    def test_empty_sync_and_async_streams_are_allowed_without_empty_result_events(self):
+        def sync_tool():
+            if False:
+                yield "unreachable"
+
+        async def async_tool():
+            if False:
+                yield "unreachable"
+
+        self.assertEqual(list(self.guard.guard_tool(sync_tool)()), [])
+
+        async def consume_async():
+            return [item async for item in self.guard.guard_tool(async_tool)()]
+
+        self.assertEqual(asyncio.run(consume_async()), [])
+        report = verify_agent_audit_log(self.root)
+        self.assertTrue(report["valid"], report)
+        self.assertEqual(report["events"], 2)  # arguments only; empty results have no payload event
+
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -4,7 +4,7 @@ ForgottenVaultKeys groups public releases around validated major checkpoints. In
 
 ## Intermediate versions
 
-Versions such as 1.2.0 and 1.3.0 may be merged into main after the internal validation gate passes. They are not tagged, published to PyPI or announced as GitHub Releases. Multiple intermediate changes accumulate until the next major release candidate, for example 2.0.0.
+Versions such as 1.2.0, 1.3.0, 1.4.0 and 1.5.0 may be merged into main after the internal validation gate passes. They are not tagged, published to PyPI or announced as GitHub Releases. Multiple intermediate changes accumulate until the next major release candidate, for example 2.0.0.
 
 Run the internal gate from a clean checkout:
 
@@ -29,4 +29,4 @@ An ordinary intermediate PR may produce a GitHub Actions run with the release-sc
 
 ## Current development line
 
-1.2.0 and 1.3.0 are merged development milestones and remain unpublished. The next intended public release checkpoint is 2.0.0, subject to the major-release PR and full CI gate above.
+The latest public package/GitHub release remains `v1.1.0`. Versions 1.2.0, 1.3.0 and 1.4.0 are internal development milestones and remain unpublished; 1.5.0 is the next planned internal milestone. The next intended public release checkpoint is 2.0.0, subject to the major-release PR and full CI gate above. Public GitHub Action and pre-commit examples should continue to use `v1.1.0` until `v2.0.0` is published.

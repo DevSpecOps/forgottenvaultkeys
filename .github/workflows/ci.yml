@@ -193,7 +193,7 @@ jobs:
           python -m pip install --no-deps dist/*.whl
           python -m pip check
           fvk --version
-          python -c "import fvk; assert fvk.__version__ == '1.3.0'"
+          python -c "import importlib.metadata as m, fvk; assert fvk.__version__ == m.version('forgottenvaultkeys'); print('Package version:', fvk.__version__)"
 
   self-scan:
     name: Self-scan Repository and Upload SARIF

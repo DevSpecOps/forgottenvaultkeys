@@ -1,5 +1,5 @@
 """
-ForgottenVaultKeys (fvk) v1.3.0 — Zero-dependency secret scanner, ML bigram
+ForgottenVaultKeys (fvk) v1.4.0 — Zero-dependency secret scanner, ML bigram
 false-positive suppressor, AST blast-radius analyzer, runtime vault injector,
 and cryptographic commit shield.
 """
@@ -902,7 +902,14 @@ def main(argv: Optional[List[str]] = None) -> None:
     subcmd = arguments[0] if arguments else ""
 
     if subcmd == "agent-guard":
-        from fvk.agent_guard import AgentGuardError, inspect_agent_payload, verify_agent_audit_log
+        from fvk.agent_guard import (
+            AgentGuardError,
+            archive_agent_audit_log,
+            create_agent_audit_checkpoint,
+            inspect_agent_payload,
+            verify_agent_audit_checkpoint,
+            verify_agent_audit_log,
+        )
 
         guard_parser = argparse.ArgumentParser(
             prog="fvk agent-guard", description="Inspect AI-agent payloads and verify the local HMAC audit ledger."
@@ -919,9 +926,25 @@ def main(argv: Optional[List[str]] = None) -> None:
         verify_parser = guard_commands.add_parser("verify", help="Verify the local JSONL audit chain.")
         verify_parser.add_argument("--root", default=".")
         verify_parser.add_argument("--json", action="store_true")
+        checkpoint_parser = guard_commands.add_parser("checkpoint", help="Export a signed external ledger checkpoint.")
+        checkpoint_parser.add_argument("--out", required=True)
+        checkpoint_parser.add_argument("--root", default=".")
+        checkpoint_parser.add_argument("--force", action="store_true", help="Atomically replace an existing checkpoint")
+        archive_parser = guard_commands.add_parser("archive", help="Archive and rotate the active audit segment.")
+        archive_parser.add_argument("--out", required=True)
+        archive_parser.add_argument("--checkpoint", required=True)
+        archive_parser.add_argument("--root", default=".")
+        archive_parser.add_argument("--force", action="store_true", help="Atomically replace existing archive/checkpoint files")
+        verify_checkpoint_parser = guard_commands.add_parser(
+            "verify-checkpoint", help="Verify a signed checkpoint against the live ledger or archived segment."
+        )
+        verify_checkpoint_parser.add_argument("--checkpoint", required=True)
+        verify_checkpoint_parser.add_argument("--ledger", help="Archived JSONL segment; omit to verify the live ledger")
+        verify_checkpoint_parser.add_argument("--root", default=".")
+        verify_checkpoint_parser.add_argument("--json", action="store_true")
         guard_args = guard_parser.parse_args(arguments[1:])
         if guard_args.guard_command is None:
-            guard_parser.error("choose a command: inspect or verify")
+            guard_parser.error("choose a command: inspect, verify, checkpoint, archive or verify-checkpoint")
         root = Path(guard_args.root).resolve()
         try:
             if guard_args.guard_command == "inspect":
@@ -958,13 +981,28 @@ def main(argv: Optional[List[str]] = None) -> None:
                     print("  Raw payload persisted: no")
                 sys.exit(1 if report["blocked"] else 0)
 
-            report = verify_agent_audit_log(root)
-            if guard_args.json:
+            if guard_args.guard_command == "verify":
+                report = verify_agent_audit_log(root)
+            elif guard_args.guard_command == "checkpoint":
+                report = create_agent_audit_checkpoint(root, Path(guard_args.out), overwrite=guard_args.force)
+            elif guard_args.guard_command == "archive":
+                report = archive_agent_audit_log(
+                    root, Path(guard_args.out), Path(guard_args.checkpoint), overwrite=guard_args.force
+                )
+            else:
+                report = verify_agent_audit_checkpoint(
+                    root,
+                    Path(guard_args.checkpoint),
+                    Path(guard_args.ledger) if guard_args.ledger else None,
+                )
+            if getattr(guard_args, "json", False):
                 print(json.dumps(report, indent=2, sort_keys=True))
             else:
-                print("[FVK AGENT GUARD] {message}".format(**report))
-                if report.get("events"):
+                print("[FVK AGENT GUARD] {0}".format(report.get("message", report.get("error", "complete"))))
+                if report.get("events") is not None:
                     print("  Verified events: {0}".format(report["events"]))
+                if report.get("archived_events") is not None:
+                    print("  Archived events: {0}".format(report["archived_events"]))
                 if report.get("error"):
                     print("  Error: {0}".format(report["error"]))
             sys.exit(0 if report["valid"] else 1)

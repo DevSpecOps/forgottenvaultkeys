@@ -1,4 +1,4 @@
-# ForgottenVaultKeys Agent Security and Runtime Adapters (v1.3)
+# ForgottenVaultKeys Agent Security and Runtime Adapters (v1.4)
 
 ## Adapter contract
 
@@ -43,9 +43,9 @@ FVK stores `agent-guard.key`, `agent-guard.jsonl` and its temporary lock directo
 
 **Memory:** the scanner does not create a temporary file or persist raw payloads. Python may create in-memory copies; secure memory erasure is not guaranteed.
 
-## Runtime adapter API (v1.3)
+## Runtime adapter API (v1.3, extended in v1.4)
 
-The framework-neutral `AgentGuardAdapter` wraps this inspection API for Python applications. It supports pre-model context checks, command-output checks and sync/async tool wrappers that inspect tool arguments before invocation and results before return. It reuses the event protocol below without changing the v1.2 JSONL schema. See [`agent-adapters.md`](agent-adapters.md) for the complete adapter contract and limitations.
+The framework-neutral `AgentGuardAdapter` wraps this inspection API for Python applications. It supports pre-model context checks, command-output checks, sync/async tool wrappers and bounded sync/async text/byte streams. Full streams are inspected before any chunk is released. Version 1.4 also adds signed external audit checkpoints and crash-recoverable ledger rotation without changing the v1.2 JSONL event schema. See [`agent-adapters.md`](agent-adapters.md) and [`agent-audit-integrity.md`](agent-audit-integrity.md) for the detailed contracts and limitations.
 
 ## API
 
