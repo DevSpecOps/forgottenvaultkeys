@@ -344,6 +344,25 @@ class TestAgentGuardPolicyAndLedger(unittest.TestCase):
         self.assertEqual(report["decision"], "allow")
         self.assertFalse(lock_dir.exists())
 
+    def test_key_file_is_binary_and_preserves_exact_32_bytes(self):
+        import secrets
+        import unittest.mock
+
+        deterministic_key = b"\x0a" * 32
+        original_token_bytes = secrets.token_bytes
+
+        def deterministic_random_bytes(length=None):
+            if length == 32:
+                return deterministic_key
+            return original_token_bytes(length)
+
+        with unittest.mock.patch("fvk.agent_guard.secrets.token_bytes", side_effect=deterministic_random_bytes):
+            self.inspect("binary key storage check", stage="tool_arguments")
+        key_path = self.root / ".fvk-cache" / "agent-guard.key"
+        self.assertEqual(key_path.stat().st_size, 32)
+        self.assertEqual(key_path.read_bytes(), deterministic_key)
+        self.assertTrue(verify_agent_audit_log(self.root)["valid"])
+
     def test_key_is_created_with_restrictive_permissions_on_posix(self):
         self.inspect("harmless permission check", stage="tool_arguments")
         key = self.root / ".fvk-cache" / "agent-guard.key"

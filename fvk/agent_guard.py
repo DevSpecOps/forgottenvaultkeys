@@ -76,8 +76,11 @@ def _open_nofollow(path: Path, flags: int, mode: int = 0o600) -> int:
     if path.is_symlink():
         raise AgentGuardError("Refusing to open a symlinked Agent Guard state file")
     nofollow = getattr(os, "O_NOFOLLOW", 0)
+    binary = getattr(os, "O_BINARY", 0)
     try:
-        return os.open(str(path), flags | nofollow, mode)
+        # Windows CRT defaults to text mode unless O_BINARY is explicit. A
+        # random HMAC key can contain 0x0A, which text mode expands to CRLF.
+        return os.open(str(path), flags | nofollow | binary, mode)
     except OSError as exc:
         raise AgentGuardError("Cannot safely open the local Agent Guard state file: {0}".format(exc)) from exc
 
