@@ -11,10 +11,12 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from fvk.agent_guard import (
     LOCK_WAIT_SECONDS,
     AgentGuardError,
+    _unlink_lock_owner,
     inspect_agent_payload,
     verify_agent_audit_log,
 )
@@ -290,6 +292,67 @@ class TestAgentGuardPolicyAndLedger(unittest.TestCase):
         lines = log_path.read_text(encoding="utf-8").splitlines()
         log_path.write_text(lines[1] + "\n" + lines[0] + "\n" + lines[2] + "\n", encoding="utf-8")
         self.assertFalse(verify_agent_audit_log(self.root)["valid"])
+
+    def test_lock_owner_unlink_retries_windows_sharing_violation(self):
+        owner_path = self.root / "owner.json"
+        owner_path.write_text('{"pid": 123, "token": "test"}', encoding="utf-8")
+        original_unlink = Path.unlink
+        attempts = 0
+
+        def unlink_with_transient_sharing_violation(path, *args, **kwargs):
+            nonlocal attempts
+            if path == owner_path and attempts < 3:
+                attempts += 1
+                error = PermissionError(13, "sharing violation", str(path))
+                error.winerror = 32
+                raise error
+            return original_unlink(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "unlink", new=unlink_with_transient_sharing_violation):
+            _unlink_lock_owner(owner_path)
+
+        self.assertEqual(attempts, 3)
+        self.assertFalse(owner_path.exists())
+
+    def test_lock_owner_unlink_does_not_retry_other_permission_errors(self):
+        owner_path = self.root / "owner.json"
+        owner_path.write_text('{"pid": 123, "token": "test"}', encoding="utf-8")
+        attempts = 0
+
+        def unlink_with_access_denied(path, *args, **kwargs):
+            nonlocal attempts
+            attempts += 1
+            error = PermissionError(13, "access denied", str(path))
+            error.winerror = 5
+            raise error
+
+        with mock.patch.object(Path, "unlink", new=unlink_with_access_denied):
+            with self.assertRaises(PermissionError):
+                _unlink_lock_owner(owner_path)
+
+        self.assertEqual(attempts, 1)
+        self.assertTrue(owner_path.exists())
+
+    def test_lock_owner_unlink_fails_closed_after_retry_deadline(self):
+        owner_path = self.root / "owner.json"
+        owner_path.write_text('{"pid": 123, "token": "test"}', encoding="utf-8")
+        attempts = 0
+
+        def unlink_with_persistent_sharing_violation(path, *args, **kwargs):
+            nonlocal attempts
+            attempts += 1
+            error = PermissionError(13, "sharing violation", str(path))
+            error.winerror = 32
+            raise error
+
+        with mock.patch.object(Path, "unlink", new=unlink_with_persistent_sharing_violation):
+            with mock.patch("fvk.agent_guard.time.monotonic", side_effect=[10.0, 10.0, 12.0]):
+                with mock.patch("fvk.agent_guard.time.sleep"):
+                    with self.assertRaises(PermissionError):
+                        _unlink_lock_owner(owner_path)
+
+        self.assertEqual(attempts, 2)
+        self.assertTrue(owner_path.exists())
 
     def test_separate_processes_preserve_a_valid_audit_chain(self):
         writer = self.root / "agent_guard_writer.py"

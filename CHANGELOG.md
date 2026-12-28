@@ -4,6 +4,10 @@ All notable changes to ForgottenVaultKeys are documented here.
 
 ## [1.2.0] — 2026-12-28
 
+### Fixed
+
+- Retry transient Windows sharing violations while releasing Agent Guard lock-owner metadata during concurrent audit writes.
+
 ### Added
 
 - Local AI-agent security gate with a versioned JSONL event schema for incoming context, tool arguments, tool results and command output.
