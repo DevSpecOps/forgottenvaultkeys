@@ -14,6 +14,28 @@ The gate runs the complete test suite on Python 3.9, 3.11 and 3.13; Ruff, mypy, 
 
 The internal gate is not a claim that every OS/CPU combination has been tested. Keep local validation comprehensive, report the exact OS/architecture/Python environments used, and do not weaken source tests or security checks. The complete hosted OS/architecture matrix is reserved for major release candidates.
 
+## Pre-major forward-compatibility and protocol audit
+
+Before freezing any `X.0.0` release candidate, complete a dedicated forward-compatibility audit. This is a required release gate, separate from (and complementary to) the test/security matrix. Run it after the feature scope is stable but before applying `major-release` or starting the expensive hosted matrix. The purpose is to find compatibility changes that ordinary regression tests may not reveal because upstream standards, protocols, APIs or schemas have evolved.
+
+The audit must look beyond the versions currently implemented. Review the latest stable specifications and, where authoritative roadmaps or dated drafts exist, changes expected to become effective during the planned support/release horizon. Check at least:
+
+1. **Standards and protocols:** new revisions, changed negotiation/version selection, request versus notification semantics, new interaction patterns, required/optional fields, result discriminators, error semantics, defaults, deprecations and removed behavior.
+2. **APIs and schemas:** schema/reference diffs, field types and constraints, enum/value additions, nullable/optional behavior, nested structures, extension points, serialization and validation rules.
+3. **Compatibility:** old and new peers, mixed-version negotiation, downgrade/fallback behavior, wire compatibility, persisted data/event formats and migration requirements.
+4. **Security:** relevant security advisories/CVEs, newly documented threats, trust-boundary changes, unsafe defaults, authentication/authorization changes and deprecated security mechanisms.
+5. **Runtime and platform:** supported Python/runtime versions, OS and CPU/architecture changes, SDK/toolchain behavior, dependency lifecycle and packaging/install constraints.
+
+Prefer primary sources: official specifications, schema repositories, release notes, deprecation notices, security advisories and vendor/platform support matrices. Record both the publication date and the effective/release date when they differ. Distinguish a published stable requirement from a draft or roadmap expectation; never present a draft as an implemented requirement. Record sources and the checked version/date so the audit can be reproduced.
+
+Create `docs/release-audits/vX.0.0-compatibility.md` from [the audit template](release-audits/TEMPLATE.md). For each finding, record its source and version, changed behavior, affected FVK boundary/component, impact/severity, compatibility decision, implementation or explicit deferral, regression-test evidence and documentation impact. Record areas checked with no relevant changes too; an empty findings list must mean the review was performed, not that it was skipped.
+
+Every applicable finding must be resolved before release-candidate freeze. A deferred item requires a written rationale, bounded impact, documented limitation and explicit release-owner acceptance; unresolved critical/high-impact compatibility or security findings are a no-go. Add regression tests for each fixed behavior, including valid and invalid wire shapes, old/new peer compatibility, negotiation/fallback and malformed inputs where relevant. Update user-facing docs and the changelog alongside the implementation.
+
+After fixes, rerun the complete internal gate and then the full hosted OS/CPU/Python/security matrix described below. Revisit the audit if a relevant upstream specification changes or a late implementation change affects an audited boundary. Do not waive a compatibility finding by weakening tests, removing platform coverage or adding detector suppressions.
+
+For intermediate versions, perform proportionate checks when a change touches a fast-moving or versioned standard, protocol, API, schema or runtime. Escalate to a focused source-backed compatibility review and add regression coverage, but do not trigger the expensive hosted major-release matrix solely for an intermediate version.
+
 ## Major release candidates
 
 A PR that changes the package version to X.0.0 is the release checkpoint:
