@@ -16,7 +16,7 @@ All notable changes to ForgottenVaultKeys are documented here.
 
 ### Validation
 
-- CI tests macOS Intel (`x86_64`) and Apple Silicon (`arm64`) on Python 3.9 and 3.13 with explicit native-architecture assertions; Apple Silicon jobs run in a separate serialized matrix to avoid concurrent ARM runner acquisition.
+- CI tests macOS Intel (`x86_64`) and Apple Silicon (`arm64`) on Python 3.9 and 3.13 with explicit native-architecture assertions; Apple Silicon Python jobs are explicitly chained so only one ARM hosted runner can be requested at a time.
 
 ### Security notes
 

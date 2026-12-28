@@ -58,24 +58,58 @@ jobs:
             python -m pytest -q
           fi
 
-  unit-tests-apple-silicon:
-    name: Tests (macos-15 ARM64 / Python ${{ matrix.python-version }})
+  unit-tests-apple-silicon-py39:
+    name: Tests (macos-15 ARM64 / Python 3.9)
     runs-on: macos-15
     # Limits execution after runner assignment; hosted-runner acquisition has a separate GitHub timeout.
     timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      # macOS ARM64 hosted capacity is constrained; acquire only one M1 runner at a time.
-      max-parallel: 1
-      matrix:
-        python-version: ["3.9", "3.13"]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
-      - name: Set up Python
+      - name: Set up Python 3.9
         uses: actions/setup-python@v7
         with:
-          python-version: ${{ matrix.python-version }}
+          python-version: "3.9"
+      - name: Verify native Apple Silicon architecture
+        run: |
+          python - <<'PY'
+          import platform
+          import sys
+
+          actual = platform.machine().lower()
+          expected = "arm64"
+          print(f"Runner: macos-15; expected architecture: {expected}; actual: {actual}")
+          if actual != expected:
+              print("Expected a native Apple Silicon runner", file=sys.stderr)
+              raise SystemExit(1)
+          PY
+      - name: Install package and test runner
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install --no-deps .
+          python -m pip install pytest
+      - name: Verify zero runtime dependencies
+        run: |
+          python -c "import importlib.metadata as m; d=m.distribution('forgottenvaultkeys'); assert not d.requires, d.requires; print('Runtime dependencies: []')"
+          python -m pip check
+      - name: Run unit tests
+        run: python -m pytest -q
+
+
+  unit-tests-apple-silicon-py313:
+    name: Tests (macos-15 ARM64 / Python 3.13)
+    needs: unit-tests-apple-silicon-py39
+    if: ${{ !cancelled() }}
+    runs-on: macos-15
+    # This job is eligible only after Python 3.9 finishes, serializing runner acquisition.
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
       - name: Verify native Apple Silicon architecture
         run: |
           python - <<'PY'
@@ -140,7 +174,7 @@ jobs:
   self-scan:
     name: Self-scan Repository and Upload SARIF
     runs-on: ubuntu-24.04
-    needs: [unit-tests, unit-tests-apple-silicon, quality-and-wheel]
+    needs: [unit-tests, unit-tests-apple-silicon-py39, unit-tests-apple-silicon-py313, quality-and-wheel]
     permissions:
       contents: read
       security-events: write

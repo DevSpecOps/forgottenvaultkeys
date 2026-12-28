@@ -13,6 +13,7 @@ import unittest
 from pathlib import Path
 
 from fvk.agent_guard import (
+    LOCK_WAIT_SECONDS,
     AgentGuardError,
     inspect_agent_payload,
     verify_agent_audit_log,
@@ -325,14 +326,30 @@ class TestAgentGuardPolicyAndLedger(unittest.TestCase):
             for index in range(4)
         ]
         print("AGENT_GUARD_MP: all processes spawned", flush=True)
+        # The lock itself has a bounded 60-second wait. The process harness must
+        # allow that bound plus Windows process-startup/scheduling overhead, or
+        # it can fail before the product's own lock timeout is reached.
+        writer_timeout = LOCK_WAIT_SECONDS + 15.0
         for index, process in enumerate(processes):
             print("AGENT_GUARD_MP: collecting process {0}".format(index), flush=True)
             try:
-                stdout, stderr = process.communicate(timeout=20)
+                stdout, stderr = process.communicate(timeout=writer_timeout)
             except subprocess.TimeoutExpired:
-                process.kill()
-                process.communicate()
-                self.fail("Agent Guard subprocess writer did not finish")
+                diagnostics = []
+                for pending in processes[index:]:
+                    if pending.poll() is None:
+                        pending.kill()
+                    child_stdout, child_stderr = pending.communicate()
+                    diagnostics.append(
+                        "pid={0} exit={1} stdout={2!r} stderr={3!r}".format(
+                            pending.pid, pending.returncode, child_stdout, child_stderr
+                        )
+                    )
+                self.fail(
+                    "Agent Guard subprocess writer {0} did not finish within {1:.0f}s; {2}".format(
+                        index, writer_timeout, "; ".join(diagnostics)
+                    )
+                )
             print(
                 "AGENT_GUARD_MP: process {0} exit={1}".format(index, process.returncode),
                 flush=True,
