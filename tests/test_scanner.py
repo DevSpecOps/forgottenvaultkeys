@@ -1,5 +1,5 @@
 """
-Comprehensive unit tests for ForgottenVaultKeys (fvk) v1.0.0.
+Comprehensive unit tests for ForgottenVaultKeys (fvk) v1.1.0.
 Dynamic test fixtures prevent false positives from external secret crawlers.
 """
 
@@ -47,7 +47,7 @@ class TestForgottenVaultKeysV2(unittest.TestCase):
         return fpath
 
     def test_public_exports_and_version(self) -> None:
-        self.assertEqual(fvk.__version__, "1.0.0")
+        self.assertEqual(fvk.__version__, "1.1.0")
         for sym in ("scan_directory", "analyze_blast_radius", "generate_attestation", "run_with_vault"):  # fvk:ignore reason="public API symbol fixture"
             self.assertTrue(hasattr(fvk, sym))
 
@@ -119,6 +119,7 @@ class TestForgottenVaultKeysV2(unittest.TestCase):
         app = self._write("app.py", 'import os\nAPI_KEY = os.environ.get("API_KEY")\n')
         base_att = generate_attestation(self.base_path, signing_key="secret_hmac_key")
         self.assertEqual(base_att["status"], "PASS_ZERO_LEAK")
+        self.assertEqual(base_att["tool_version"], fvk.__version__)
 
         ok, _ = verify_attestation(base_att, self.base_path, signing_key="secret_hmac_key")
         self.assertTrue(ok)
@@ -138,7 +139,7 @@ class TestForgottenVaultKeysV2(unittest.TestCase):
         self._write("ok.py", "X = 1\n")
         subprocess.run(["git", "add", "."], cwd=self.base_path, check=True)
 
-        ok, trailer = build_commit_trailer(self.base_path, version="1.0.0")
+        ok, trailer = build_commit_trailer(self.base_path)
         self.assertTrue(ok)
         subprocess.run(
             ["git", "commit", "-m", f"feat: clean\n\n{trailer}"],
@@ -163,7 +164,7 @@ class TestForgottenVaultKeysV2(unittest.TestCase):
         self.assertEqual(len(first_run["results"]), 1)
         self.assertEqual(sarif["$schema"], "https://json.schemastore.org/sarif-2.1.0.json")
         self.assertEqual(sarif["version"], "2.1.0")
-        self.assertEqual(first_run["tool"]["driver"]["version"], "1.0.0")
+        self.assertEqual(first_run["tool"]["driver"]["version"], "1.1.0")
         self.assertEqual(first_run["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"], "cfg.py")
         self.assertNotIn("qwerty123", repr(findings))
         self.assertNotIn("qwerty123", sarif_f.read_text(encoding="utf-8"))

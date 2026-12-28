@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import re
+from datetime import date
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
@@ -18,7 +19,7 @@ class FVKConfigError(ValueError):
     """Raised when `.fvk.toml` is malformed or contains unsupported settings."""
 
 
-DEFAULT_CONFIG: Dict[str, Dict[str, Any]] = {
+DEFAULT_CONFIG: Dict[str, Any] = {
     "scan": {
         "entropy_threshold": 4.6,
         "normalized_entropy_threshold": 0.72,
@@ -30,6 +31,7 @@ DEFAULT_CONFIG: Dict[str, Dict[str, Any]] = {
         "exclude_files": [".fvk-baseline.json"],
     },
     "baseline": {"path": ".fvk-baseline.json"},
+    "suppressions": [],
 }
 
 _CONFIG_KEYS = {
@@ -135,16 +137,31 @@ def _parse_toml_scalar(raw: str) -> Any:
 
 
 def parse_toml_fallback(text: str) -> Dict[str, Any]:
-    """Parse the deliberately small TOML subset used by `.fvk.toml` on Python 3.9."""
+    """Parse the documented `.fvk.toml` subset, including suppression array tables."""
     result: Dict[str, Any] = {}
     section: Tuple[str, ...] = ()
+    array_table: Any = None
     seen_tables = set()
     for number, original in enumerate(text.splitlines(), start=1):
         line = _strip_comment(original).strip()
         if not line:
             continue
+        if line.startswith("[["):
+            if not line.endswith("]]") or line.startswith("[[["):
+                raise FVKConfigError("Invalid array-table declaration at line {0}".format(number))
+            table_name = line[2:-2].strip()
+            if table_name != "suppressions":
+                raise FVKConfigError("Unsupported array table at line {0}: {1}".format(number, table_name))
+            entries = result.setdefault("suppressions", [])
+            if not isinstance(entries, list):
+                raise FVKConfigError("Array table conflicts with value at line {0}".format(number))
+            array_table = {}
+            entries.append(array_table)
+            section = ()
+            continue
         if line.startswith("["):
-            if not line.endswith("]") or line.startswith("[["):
+            array_table = None
+            if not line.endswith("]"):
                 raise FVKConfigError("Invalid table declaration at line {0}".format(number))
             section = tuple(part.strip() for part in line[1:-1].split("."))
             if section in seen_tables:
@@ -165,7 +182,7 @@ def parse_toml_fallback(text: str) -> Dict[str, Any]:
         key = key.strip()
         if not re.fullmatch(r"[A-Za-z0-9_-]+", key):
             raise FVKConfigError("Invalid key at line {0}".format(number))
-        target = result
+        target = array_table if array_table is not None else result
         for part in section:
             target = target.setdefault(part, {})
         if key in target:
@@ -174,9 +191,41 @@ def parse_toml_fallback(text: str) -> Dict[str, Any]:
     return result
 
 
-def _validate_config(raw: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+def _validate_config(raw: Dict[str, Any]) -> Dict[str, Any]:
     config = json.loads(json.dumps(DEFAULT_CONFIG))
+    raw_suppressions = raw.get("suppressions", [])
+    if not isinstance(raw_suppressions, list):
+        raise FVKConfigError("suppressions must be an array of tables")
+    validated_suppressions = []
+    seen_fingerprints = set()
+    suppression_keys = ("fingerprint", "reason", "owner", "expires")
+    required_suppression_keys = set(suppression_keys)
+    for index, item in enumerate(raw_suppressions, start=1):
+        if not isinstance(item, dict) or set(item) != required_suppression_keys:
+            raise FVKConfigError(
+                "suppressions entry {0} must contain exactly fingerprint, reason, owner and expires".format(index)
+            )
+        fingerprint = item["fingerprint"]
+        if not isinstance(fingerprint, str) or not re.fullmatch(r"[0-9a-f]{64}", fingerprint):
+            raise FVKConfigError("suppressions entry {0} fingerprint must be a lowercase SHA-256 hex digest".format(index))
+        if fingerprint in seen_fingerprints:
+            raise FVKConfigError("Duplicate suppression fingerprint: {0}".format(fingerprint[:12]))
+        seen_fingerprints.add(fingerprint)
+        for key in ("reason", "owner", "expires"):
+            if not isinstance(item[key], str) or not item[key].strip():
+                raise FVKConfigError("suppressions entry {0} {1} must be a non-empty string".format(index, key))
+        try:
+            expiry = date.fromisoformat(item["expires"])
+        except ValueError as exc:
+            raise FVKConfigError("suppressions entry {0} expires must use YYYY-MM-DD".format(index)) from exc
+        if expiry.isoformat() != item["expires"]:
+            raise FVKConfigError("suppressions entry {0} expires must use YYYY-MM-DD".format(index))
+        validated_suppressions.append({key: item[key].strip() for key in suppression_keys})
+    config["suppressions"] = validated_suppressions
+
     for section, values in raw.items():
+        if section == "suppressions":
+            continue
         if section not in _CONFIG_KEYS or not isinstance(values, dict):
             raise FVKConfigError("Unsupported configuration section: {0}".format(section))
         for key, value in values.items():
@@ -208,7 +257,7 @@ def _validate_config(raw: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
     return config
 
 
-def load_config(project_root: Path) -> Dict[str, Dict[str, Any]]:
+def load_config(project_root: Path) -> Dict[str, Any]:
     """Load and validate `.fvk.toml`; absent config uses safe built-in defaults."""
     config_path = project_root / ".fvk.toml"
     if not config_path.exists():
@@ -248,10 +297,16 @@ def initialize_project(project_root: Path) -> List[str]:
         "workers = 0\n"
         "parallel_threshold = 128\n"
         "max_file_size = 2000000\n"
-        'exclude_dirs = [".git", ".venv", "venv", "node_modules", ".fvk-cache", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", ".nox"]\n'
+        'exclude_dirs = [".git", ".mycodex", ".venv", "venv", "node_modules", ".fvk-cache", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", ".nox"]\n'
         'exclude_files = [".fvk-baseline.json"]\n\n'
         "[baseline]\n"
-        'path = ".fvk-baseline.json"\n',
+        'path = ".fvk-baseline.json"\n\n'
+        "# Exceptions are fingerprint-only and must have an owner, reason and expiry.\n"
+        "# [[suppressions]]\n"
+        '# fingerprint = "<64 lowercase SHA-256 hex characters>"\n'
+        '# reason = "Documented non-production fixture"\n'
+        '# owner = "team-name"\n'
+        '# expires = "2027-03-01"\n',
     )
     created.append(str(config_path.relative_to(root)))
 
@@ -267,7 +322,7 @@ def initialize_project(project_root: Path) -> List[str]:
     hook_config = root / ".pre-commit-config.yaml"
     hook_block = (
         "  - repo: https://github.com/DevSpecOps/forgottenvaultkeys\n"
-        "    rev: v1.0.0\n"
+        "    rev: v1.1.0\n"
         "    hooks:\n"
         "      - id: forgotten-vault-keys\n"
         "        args: [--quiet]\n"

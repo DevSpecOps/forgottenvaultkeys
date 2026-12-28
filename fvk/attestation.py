@@ -93,7 +93,11 @@ def _extract_ast_posture(project_root: Path) -> dict:
         else list(project_root.rglob("*.py"))
     )
     for py_file in py_files:
-        if any(part in IGNORED_DIRS for part in py_file.parts):
+        try:
+            relative_parts = py_file.relative_to(project_root).parts
+        except ValueError:
+            relative_parts = py_file.parts
+        if any(part in IGNORED_DIRS for part in relative_parts[:-1]):
             continue
         try:
             tree = ast.parse(py_file.read_text(encoding="utf-8", errors="ignore"))
@@ -130,9 +134,11 @@ def generate_attestation(
         else "FAIL_HYGIENE_VIOLATION"
     )
 
+    from fvk import __version__
+
     payload = {
         "schema": "fvk-attestation-v1",
-        "tool_version": "0.4.0",
+        "tool_version": __version__,
         "timestamp_utc": int(time.time()),
         "project": project_root.resolve().name,
         "status": status,

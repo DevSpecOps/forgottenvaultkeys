@@ -12,6 +12,7 @@ import shutil
 # Git metadata is read with a fixed argv list and shell=False.
 import subprocess  # nosec B404
 from pathlib import Path
+from typing import Optional
 
 from fvk.attestation import compute_merkle_root
 from fvk.scanner import scan_directory
@@ -19,8 +20,12 @@ from fvk.scanner import scan_directory
 TRAILER_RE = re.compile(r"FVK-Attested:\s*v[\d.]+\s+status=PASS\s+merkle=([a-f0-9]{64})")
 
 
-def build_commit_trailer(project_root: Path, version: str = "1.0.0") -> tuple[bool, str]:
+def build_commit_trailer(project_root: Path, version: Optional[str] = None) -> tuple[bool, str]:
     """Scan project tree and generate an FVK-Attested commit trailer if clean."""
+    if version is None:
+        from fvk import __version__
+
+        version = __version__
     findings = scan_directory(project_root)
     if findings:
         return False, f"Blocked: {len(findings)} security issue(s) detected."
@@ -30,7 +35,7 @@ def build_commit_trailer(project_root: Path, version: str = "1.0.0") -> tuple[bo
     return True, trailer
 
 
-def prepare_commit_msg(msg_file: Path, project_root: Path, version: str = "1.0.0") -> int:
+def prepare_commit_msg(msg_file: Path, project_root: Path, version: Optional[str] = None) -> int:
     """Git prepare-commit-msg hook handler: scans and appends FVK-Attested trailer."""
     ok, result = build_commit_trailer(project_root, version=version)
     if not ok:

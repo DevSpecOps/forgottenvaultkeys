@@ -15,7 +15,7 @@ import tempfile
 from collections import Counter
 from pathlib import Path
 
-IGNORED_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__", ".idea", ".vscode", "dist", "build", ".fvk-cache", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", ".nox"}
+IGNORED_DIRS = {".git", ".mycodex", ".venv", "venv", "node_modules", "__pycache__", ".idea", ".vscode", "dist", "build", ".fvk-cache", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", ".nox"}
 IGNORED_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".ico", ".pdf", ".zip", ".gz", ".tar", ".exe", ".bin", ".woff", ".woff2"}
 
 ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789"  # fvk:ignore reason="fixed Markov model alphabet"
