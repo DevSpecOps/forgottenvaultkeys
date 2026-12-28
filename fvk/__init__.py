@@ -1,9 +1,9 @@
 """
-ForgottenVaultKeys (fvk) v1.8.0 — Zero-dependency secret scanner, AI-agent
+ForgottenVaultKeys (fvk) v1.9.0 — Zero-dependency secret scanner, AI-agent
 security adapter, MCP stdio policy proxy, HMAC audit tooling, adaptive Markov
 false-positive suppressor, AST blast-radius analyzer and Merkle commit shield.
 """
-__version__ = "1.8.0"
+__version__ = "1.9.0"
 
 from fvk.adaptive_ml import load_local_markov_profile, train_local_markov_profile
 from fvk.agent_adapter import AgentGuardAdapter, AgentGuardBlockedError

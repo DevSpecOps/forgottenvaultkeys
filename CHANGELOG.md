@@ -2,6 +2,23 @@
 
 All notable changes to ForgottenVaultKeys are documented here.
 
+## [1.9.0] — 2026-12-29
+
+### Added
+
+- MCP 2026-07-28 request-lifecycle handling: client `notifications/cancelled` is correlated to active request IDs, safely forwards optional cancellation reasons, and suppresses late server progress/results after cancellation.
+- Configurable MCP idle and hard request deadlines (`--request-timeout`, default 300 seconds; `--max-request-timeout`, default 1,800 seconds). Accepted progress resets the idle deadline, while the hard deadline remains absolute; timeouts send upstream cancellation and return a local protocol error. Modern server cancellation is accepted only for active `subscriptions/listen` streams; legacy server-originated cancellation remains transparent.
+- Modern progress-token validation and correlation: progress tokens must be string/integer and unique while active; notifications must reference active requests and contain finite, non-negative, strictly increasing progress values. Tokens are opaque: only a one-way digest is retained in memory and raw values are excluded from content inspection and ledgers. Human-readable progress messages are inspected by Agent Guard before release.
+- Per-token progress rate limiting (10 forwarded notifications/second), bounded cancelled-request tombstones, and explicit exemption for long-lived `subscriptions/listen` streams.
+- Legacy 2025-11-25 progress remains transparent in both directions, and unknown cancellation notifications continue to be forwarded for compatibility with legacy server-originated requests.
+- End-to-end fake-server regression tests for cancellation, secret-safe cancellation reasons, late message suppression, idle/hard deadlines, progress reset/correlation/rate limiting, and long-lived subscriptions.
+
+### Security and compatibility notes
+
+- Cancellation is cooperative: FVK suppresses data arriving after cancellation/timeout but cannot undo side effects already performed by an upstream server. A timed-out `tools/call` returns a local ToolResult error; other requests return a JSON-RPC timeout error.
+- `subscriptions/listen` is a persistent stream and is not subject to ordinary request deadlines. Modern progress is direction-checked, correlated, inspected and rate-limited; legacy progress forwarding remains unchanged. Cancelled-ID tombstones are retained for 30 seconds; unknown late responses are suppressed.
+- Python >=3.9, zero runtime dependencies, legacy MCP `2025-11-25` handshake/result compatibility and the existing detector policy are preserved. Version 1.9.0 is an intermediate milestone and is not individually tagged or published.
+
 ## [1.8.0] — 2026-12-28
 
 ### Added

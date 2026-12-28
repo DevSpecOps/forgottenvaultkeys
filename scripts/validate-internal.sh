@@ -57,7 +57,7 @@ wheel = Path(sys.argv[1])
 with ZipFile(wheel) as archive:
     metadata_name = next(name for name in archive.namelist() if name.endswith(".dist-info/METADATA"))
     metadata = Parser().parsestr(archive.read(metadata_name).decode("utf-8"))
-    assert metadata.get("Version") == "1.8.0", metadata.get("Version")
+    assert metadata.get("Version") == "1.9.0", metadata.get("Version")
     assert metadata.get("Requires-Python") == ">=3.9", metadata.get("Requires-Python")
     assert not metadata.get_all("Requires-Dist", []), metadata.get_all("Requires-Dist", [])
     assert "fvk/agent_adapter.py" in archive.namelist()
@@ -82,6 +82,9 @@ for python_version in 3.9 3.13; do
   uv pip install --python "$environment/bin/python" --no-deps "$WHEEL"
   uv pip check --python "$environment/bin/python"
   "$environment/bin/fvk" --version
+  "$environment/bin/fvk" mcp-proxy --help > "$TMP_ROOT/mcp-proxy-help-$python_tag.txt"
+  grep -q -- '--request-timeout SECONDS' "$TMP_ROOT/mcp-proxy-help-$python_tag.txt"
+  grep -q -- '--max-request-timeout SECONDS' "$TMP_ROOT/mcp-proxy-help-$python_tag.txt"
   "$environment/bin/fvk" . --sarif "$TMP_ROOT/self-scan-$python_tag.sarif" --quiet
   test -s "$TMP_ROOT/self-scan-$python_tag.sarif"
 
@@ -111,7 +114,7 @@ from fvk.agent_guard import (
     verify_agent_audit_log,
 )
 
-assert fvk.__version__ == "1.8.0", fvk.__version__
+assert fvk.__version__ == "1.9.0", fvk.__version__
 with tempfile.TemporaryDirectory() as temp:
     root = Path(temp)
     guard = AgentGuardAdapter(project_root=root, agent_id="internal-gate", session_id="smoke")
@@ -167,7 +170,7 @@ with tempfile.TemporaryDirectory() as proxy_temp:
             "_meta": {
                 "io.modelcontextprotocol/protocolVersion": "2026-07-28",
                 "io.modelcontextprotocol/clientCapabilities": {},
-                "io.modelcontextprotocol/clientInfo": {"name": "FVK", "version": "1.8.0"},
+                "io.modelcontextprotocol/clientInfo": {"name": "FVK", "version": "1.9.0"},
             },
             "name": "read_file", "arguments": {"path": "README.md"},
         },
@@ -229,7 +232,7 @@ with tempfile.TemporaryDirectory() as mrtr_temp:
             "_meta": {
                 "io.modelcontextprotocol/protocolVersion": "2026-07-28",
                 "io.modelcontextprotocol/clientCapabilities": {},
-                "io.modelcontextprotocol/clientInfo": {"name": "FVK", "version": "1.8.0"},
+                "io.modelcontextprotocol/clientInfo": {"name": "FVK", "version": "1.9.0"},
             },
             "name": "read_file", "arguments": {},
             "inputResponses": {"elicitation-1": {"api_token": secret}},
@@ -271,7 +274,7 @@ with tempfile.TemporaryDirectory() as state_temp:
             "_meta": {
                 "io.modelcontextprotocol/protocolVersion": "2026-07-28",
                 "io.modelcontextprotocol/clientCapabilities": {},
-                "io.modelcontextprotocol/clientInfo": {"name": "FVK", "version": "1.8.0"},
+                "io.modelcontextprotocol/clientInfo": {"name": "FVK", "version": "1.9.0"},
             },
             "name": "read_file", "arguments": {}, "requestState": state,
         },
@@ -308,7 +311,7 @@ with tempfile.TemporaryDirectory() as content_temp:
     common_meta = {
         "io.modelcontextprotocol/protocolVersion": "2026-07-28",
         "io.modelcontextprotocol/clientCapabilities": {},
-        "io.modelcontextprotocol/clientInfo": {"name": "FVK-wheel-content-smoke", "version": "1.8.0"},
+        "io.modelcontextprotocol/clientInfo": {"name": "FVK-wheel-content-smoke", "version": "1.9.0"},
     }
     requests = [
         {"jsonrpc": "2.0", "id": 81, "method": "resources/read",

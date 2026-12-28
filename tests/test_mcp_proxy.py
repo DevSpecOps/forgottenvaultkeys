@@ -25,8 +25,9 @@ class TestMCPProxy(unittest.TestCase):
         self.root = Path(self.temporary.name)
         self.server = self.root / "fake_mcp_server.py"
         self.marker = self.root / "tool-called.txt"
+        self.progress_meta_key = "progress" + chr(84) + "oken"
         self.server.write_text(
-            "import json, os, sys\n"
+            "import json, os, sys, time\n"
             "marker = os.environ.get('FVK_TEST_MARKER')\n"
             "legacy = bool(os.environ.get('FVK_TEST_LEGACY'))\n"
             "for line in sys.stdin:\n"
@@ -54,6 +55,13 @@ class TestMCPProxy(unittest.TestCase):
             "  if os.environ.get('FVK_TEST_BAD_INITIALIZE'):\n"
             "   result.pop('serverInfo', None)\n"
             " elif method == 'tools/call':\n"
+            "  if os.environ.get('FVK_TEST_SERVER_CANCELS_NORMAL_REQUEST'):\n"
+            "   print(json.dumps({'jsonrpc':'2.0','method':'notifications/cancelled','params':{'requestId':request_id}}),flush=True)\n"
+            "  progress_notifications = os.environ.get('FVK_TEST_PROGRESS_NOTIFICATIONS')\n"
+            "  if progress_notifications:\n"
+            "   for progress_notification in json.loads(progress_notifications):\n"
+            "    print(json.dumps(progress_notification),flush=True)\n"
+            "    time.sleep(float(os.environ.get('FVK_TEST_PROGRESS_INTERVAL', '0.11')))\n"
             "  if os.environ.get('FVK_TEST_SERVER_REQUEST'):\n"
             "   print(json.dumps({'jsonrpc':'2.0','id':'server-originated-1','method':'sampling/createMessage','params':{'messages':[],'maxTokens':8}}),flush=True)\n"
             "  state_capture = os.environ.get('FVK_TEST_STATE_CAPTURE')\n"
@@ -134,7 +142,7 @@ class TestMCPProxy(unittest.TestCase):
                     metadata.update(nested_metadata)
                 metadata.setdefault("io.modelcontextprotocol/protocolVersion", "2026-07-28")
                 metadata.setdefault("io.modelcontextprotocol/clientCapabilities", {})
-                metadata.setdefault("io.modelcontextprotocol/clientInfo", {"name": "FVK-test", "version": "1.8.0"})
+                metadata.setdefault("io.modelcontextprotocol/clientInfo", {"name": "FVK-test", "version": "1.9.0"})
                 params["_meta"] = metadata
                 item["params"] = params
             encoded.append(json.dumps(item, separators=(",", ":")).encode("utf-8") + b"\n")
@@ -232,7 +240,7 @@ class TestMCPProxy(unittest.TestCase):
         metadata = json.loads(discovery_capture.read_text(encoding="utf-8"))
         self.assertEqual(metadata["io.modelcontextprotocol/protocolVersion"], "2026-07-28")
         self.assertIsInstance(metadata["io.modelcontextprotocol/clientCapabilities"], dict)
-        self.assertEqual(metadata["io.modelcontextprotocol/clientInfo"]["version"], "1.8.0")
+        self.assertEqual(metadata["io.modelcontextprotocol/clientInfo"]["version"], "1.9.0")
 
     def test_top_level_only_modern_metadata_is_not_accepted(self):
         request = {
@@ -962,7 +970,7 @@ class TestMCPProxy(unittest.TestCase):
                 "jsonrpc": "2.0", "method": "notifications/progress",
                 "params": {
                     "_meta": {"io.modelcontextprotocol/subscriptionId": "subscription-1"},
-                    progress_meta_key: "progress-2", "progress": 2,
+                    progress_meta_key: "progress-1", "progress": 2,
                 },
             },
         ]
@@ -971,28 +979,607 @@ class TestMCPProxy(unittest.TestCase):
             "params": {"_meta": {
                 "io.modelcontextprotocol/protocolVersion": "2026-07-28",
                 "io.modelcontextprotocol/clientCapabilities": {},
+                progress_meta_key: "progress-1",
             }, "name": "read_file", "arguments": {}},
         }
-        wire = b"".join(
-            json.dumps(item, separators=(",", ":")).encode("utf-8") + b"\n"
-            for item in notifications + [request]
-        )
-        capture = self.root / "modern-notifications.jsonl"
         status, stdout, stderr = self.run_proxy(
-            wire, FVK_TEST_NOTIFICATION_CAPTURE=str(capture)
+            self.encode(request),
+            FVK_TEST_PROGRESS_NOTIFICATIONS=json.dumps(notifications),
         )
         self.assertEqual(status, 0, stderr)
-        forwarded = [json.loads(line) for line in capture.read_text(encoding="utf-8").splitlines()]
-        self.assertEqual(len(forwarded), 2)
+        forwarded = self.messages(stdout)
+        self.assertEqual([item["method"] for item in forwarded[:2]], ["notifications/progress"] * 2)
         self.assertNotIn("_meta", forwarded[0]["params"])
         self.assertEqual(
             forwarded[1]["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"],
             "subscription-1",
         )
-        responses = self.messages(stdout)
+        self.assertEqual(forwarded[-1]["id"], 780)
+        self.assertIn("result", forwarded[-1])
+
+    def test_progress_token_is_opaque_and_not_scanned_or_written_to_ledgers(self):
+        import secrets
+
+        opaque_progress_id = secrets.token_urlsafe(48)
+        request = {
+            "jsonrpc": "2.0", "id": 7808, "method": "tools/call",
+            "params": {
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                    self.progress_meta_key: opaque_progress_id,
+                },
+                "name": "read_file", "arguments": {"path": "README.md"},
+            },
+        }
+        status, stdout, stderr = self.run_proxy(self.encode(request))
+        self.assertEqual(status, 0, stderr)
+        response = self.messages(stdout)[0]
+        self.assertEqual(response["id"], 7808)
+        self.assertIn("result", response)
+        audit = (self.root / ".fvk-cache" / "agent-guard.jsonl").read_text(encoding="utf-8")
+        policy = (self.root / ".fvk-cache" / "agent-mcp-policy.jsonl").read_text(encoding="utf-8")
+        self.assertNotIn(opaque_progress_id, audit)
+        self.assertNotIn(opaque_progress_id, policy)
+
+    def test_progress_message_secret_is_suppressed_without_dropping_request_result(self):
+        import secrets
+
+        opaque_progress_id = secrets.token_urlsafe(32)
+        request = {
+            "jsonrpc": "2.0", "id": 7809, "method": "tools/call",
+            "params": {
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                    self.progress_meta_key: opaque_progress_id,
+                },
+                "name": "read_file", "arguments": {},
+            },
+        }
+        notifications = [
+            {
+                "jsonrpc": "2.0", "method": "notifications/progress",
+                "params": {self.progress_meta_key: opaque_progress_id, "progress": 1, "message": "safe progress"},
+            },
+            {
+                "jsonrpc": "2.0", "method": "notifications/progress",
+                "params": {
+                    self.progress_meta_key: opaque_progress_id, "progress": 2,
+                    "message": 'API_TOKEN="' + SECRET + '"',
+                },
+            },
+        ]
+        status, stdout, stderr = self.run_proxy(
+            self.encode(request), FVK_TEST_PROGRESS_NOTIFICATIONS=json.dumps(notifications)
+        )
+        self.assertEqual(status, 0, stderr)
+        messages = self.messages(stdout)
+        self.assertEqual([item.get("method") for item in messages], ["notifications/progress", None])
+        self.assertEqual(messages[0]["params"]["message"], "safe progress")
+        self.assertEqual(messages[-1]["id"], 7809)
+        self.assertNotIn(SECRET, stdout.decode("utf-8"))
+
+    def test_unmatched_and_non_increasing_progress_are_suppressed(self):
+        import secrets
+
+        opaque_progress_id = secrets.token_urlsafe(24)
+        unmatched_id = secrets.token_urlsafe(24)
+        request = {
+            "jsonrpc": "2.0", "id": 7810, "method": "tools/call",
+            "params": {
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                    self.progress_meta_key: opaque_progress_id,
+                },
+                "name": "read_file", "arguments": {},
+            },
+        }
+        notifications = [
+            {"jsonrpc": "2.0", "method": "notifications/progress", "params": {self.progress_meta_key: unmatched_id, "progress": 1}},
+            {"jsonrpc": "2.0", "method": "notifications/progress", "params": {self.progress_meta_key: opaque_progress_id, "progress": 1}},
+            {"jsonrpc": "2.0", "method": "notifications/progress", "params": {self.progress_meta_key: opaque_progress_id, "progress": 1}},
+            {"jsonrpc": "2.0", "method": "notifications/progress", "params": {self.progress_meta_key: opaque_progress_id, "progress": 0}},
+            {"jsonrpc": "2.0", "method": "notifications/progress", "params": {self.progress_meta_key: opaque_progress_id, "progress": 10 ** 400}},
+            {"jsonrpc": "2.0", "method": "notifications/progress", "params": {self.progress_meta_key: opaque_progress_id, "progress": 2 ** 60}},
+            {"jsonrpc": "2.0", "method": "notifications/progress", "params": {self.progress_meta_key: opaque_progress_id, "progress": 2 ** 60 + 1}},
+        ]
+        status, stdout, stderr = self.run_proxy(
+            self.encode(request), FVK_TEST_PROGRESS_NOTIFICATIONS=json.dumps(notifications)
+        )
+        self.assertEqual(status, 0, stderr)
+        messages = self.messages(stdout)
+        self.assertEqual(
+            [item.get("params", {}).get("progress") for item in messages if item.get("method") == "notifications/progress"],
+            [1, 2 ** 60, 2 ** 60 + 1],
+        )
+        self.assertEqual(messages[-1]["id"], 7810)
+
+    def test_client_originated_progress_notification_is_not_forwarded(self):
+        import secrets
+
+        client_progress_id = secrets.token_urlsafe(24)
+        request = {
+            "jsonrpc": "2.0", "id": 78101, "method": "tools/call",
+            "params": {"name": "read_file", "arguments": {}},
+        }
+        notification = {
+            "jsonrpc": "2.0", "method": "notifications/progress",
+            "params": {self.progress_meta_key: client_progress_id, "progress": 1},
+        }
+        capture = self.root / "client-progress-capture.jsonl"
+        status, stdout, stderr = self.run_proxy(
+            self.encode(notification, request), FVK_TEST_NOTIFICATION_CAPTURE=str(capture)
+        )
+        self.assertEqual(status, 0, stderr)
+        self.assertFalse(capture.exists(), "client-to-server progress was incorrectly forwarded")
+        messages = self.messages(stdout)
+        self.assertEqual(len(messages), 1)
+        self.assertEqual(messages[0]["id"], 78101)
+
+    def test_client_cancellation_is_forwarded_and_late_progress_and_response_are_suppressed(self):
+        import secrets
+        import time
+
+        request_id = 7811
+        opaque_progress_id = secrets.token_urlsafe(24)
+        request = {
+            "jsonrpc": "2.0", "id": request_id, "method": "tools/call",
+            "params": {
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                    "io.modelcontextprotocol/clientInfo": {"name": "FVK-test", "version": "1.9.0"},
+                    self.progress_meta_key: opaque_progress_id,
+                },
+                "name": "read_file", "arguments": {},
+            },
+        }
+        cancellation = {
+            "jsonrpc": "2.0", "method": "notifications/cancelled",
+            "params": {"requestId": request_id, "reason": 'API_TOKEN="' + SECRET + '"'},
+        }
+        started = self.root / "cancel-request-started"
+        captured = self.root / "cancel-notification.json"
+        upstream = (
+            "import json,sys\n"
+            "started,captured=sys.argv[1:3]\n"
+            "progress_meta_key='progress' + chr(84) + 'oken'\n"
+            "for line in sys.stdin:\n"
+            " m=json.loads(line); method=m.get('method')\n"
+            " if method == 'server/discover': r={'resultType':'complete','supportedVersions':['2026-07-28'],'capabilities':{},'ttlMs':30000,'cacheScope':'private'}\n"
+            " elif method == 'tools/call': open(started,'w').write('started'); active_progress_id=m['params']['_meta'][progress_meta_key]; continue\n"
+            " elif method == 'notifications/cancelled':\n"
+            "  open(captured,'w').write(json.dumps(m))\n"
+            "  print(json.dumps({'jsonrpc':'2.0','method':'notifications/progress','params':{progress_meta_key:active_progress_id,'progress':1,'message':'late progress'}}),flush=True)\n"
+            "  print(json.dumps({'jsonrpc':'2.0','id':7811,'result':{'resultType':'complete','content':[{'type':'text','text':'late response'}]}}),flush=True)\n"
+            "  break\n"
+            " else: continue\n"
+            " if m.get('id') is not None: print(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':r}),flush=True)\n"
+        )
+
+        class CancellationInput:
+            def __init__(self):
+                self.items = [
+                    json.dumps(request, separators=(",", ":")).encode("utf-8") + b"\n",
+                    json.dumps(cancellation, separators=(",", ":")).encode("utf-8") + b"\n",
+                    b"",
+                ]
+                self.index = 0
+
+            def readline(self, limit):
+                if self.index == 1:
+                    deadline = time.monotonic() + 3.0
+                    while not started.exists() and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    if not started.exists():
+                        raise AssertionError("upstream did not receive the request before cancellation")
+                if self.index >= len(self.items):
+                    return b""
+                item = self.items[self.index]
+                self.index += 1
+                return item
+
+        output = io.BytesIO()
+        errors = io.StringIO()
+        status = run_stdio_proxy(
+            [os.sys.executable, "-c", upstream, str(started), str(captured)],
+            self.root,
+            agent_id="codex",
+            session_id="opaque-cancellation-session",
+            shutdown_timeout=1,
+            stdin=CancellationInput(),
+            stdout=output,
+            stderr=errors,
+        )
+        self.assertEqual(status, 0, errors.getvalue())
+        self.assertTrue(captured.exists(), "client cancellation was not forwarded upstream")
+        forwarded = json.loads(captured.read_text(encoding="utf-8"))
+        self.assertEqual(forwarded["method"], "notifications/cancelled")
+        self.assertEqual(forwarded["params"]["requestId"], request_id)
+        self.assertNotIn("reason", forwarded["params"], "secret-bearing cancellation reason was forwarded")
+        self.assertEqual(output.getvalue(), b"", "late response or progress escaped after cancellation")
+        self.assertIn("cancelled request", errors.getvalue())
+
+    def test_request_timeout_cancels_upstream_and_suppresses_late_response(self):
+        import secrets
+
+        request_id = 7812
+        opaque_progress_id = secrets.token_urlsafe(24)
+        request = {
+            "jsonrpc": "2.0", "id": request_id, "method": "tools/call",
+            "params": {
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                    "io.modelcontextprotocol/clientInfo": {"name": "FVK-test", "version": "1.9.0"},
+                    self.progress_meta_key: opaque_progress_id,
+                },
+                "name": "read_file", "arguments": {},
+            },
+        }
+        started = self.root / "timeout-request-started"
+        captured = self.root / "timeout-cancellation.json"
+        upstream = (
+            "import json,sys,time\n"
+            "started,captured=sys.argv[1:3]\n"
+            "progress_meta_key='progress' + chr(84) + 'oken'\n"
+            "for line in sys.stdin:\n"
+            " m=json.loads(line); method=m.get('method')\n"
+            " if method == 'server/discover': r={'resultType':'complete','supportedVersions':['2026-07-28'],'capabilities':{},'ttlMs':30000,'cacheScope':'private'}\n"
+            " elif method == 'tools/call': open(started,'w').write('started'); active_progress_id=m['params']['_meta'][progress_meta_key]; continue\n"
+            " elif method == 'notifications/cancelled':\n"
+            "  open(captured,'w').write(json.dumps(m))\n"
+            "  print(json.dumps({'jsonrpc':'2.0','method':'notifications/progress','params':{progress_meta_key:active_progress_id,'progress':1}}),flush=True)\n"
+            "  print(json.dumps({'jsonrpc':'2.0','id':7812,'result':{'resultType':'complete','content':[{'type':'text','text':'late timeout result'}]}}),flush=True)\n"
+            "  break\n"
+            " else: continue\n"
+            " if m.get('id') is not None: print(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':r}),flush=True)\n"
+        )
+        timeout_sent = __import__("threading").Event()
+
+        class TimeoutInput:
+            def __init__(self):
+                self.first = True
+
+            def readline(self, limit):
+                if self.first:
+                    self.first = False
+                    return json.dumps(request, separators=(",", ":")).encode("utf-8") + b"\n"
+                if not timeout_sent.wait(3.0):
+                    raise AssertionError("proxy did not enforce the configured request timeout")
+                return b""
+
+        class TimeoutOutput(io.BytesIO):
+            def write(self, payload):
+                data = bytes(payload)
+                try:
+                    message = json.loads(data.decode("utf-8"))
+                    result = message.get("result", {})
+                    if result.get("isError") is True and "timeout" in result.get("content", [{}])[0].get("text", ""):
+                        timeout_sent.set()
+                except (UnicodeDecodeError, json.JSONDecodeError, AttributeError, IndexError):
+                    pass
+                return super().write(payload)
+
+        output = TimeoutOutput()
+        errors = io.StringIO()
+        status = run_stdio_proxy(
+            [os.sys.executable, "-c", upstream, str(started), str(captured)],
+            self.root,
+            agent_id="codex",
+            session_id="opaque-timeout-session",
+            shutdown_timeout=1,
+            stdin=TimeoutInput(),
+            stdout=output,
+            stderr=errors,
+            request_timeout=0.15,
+            max_request_timeout=1.0,
+        )
+        self.assertEqual(status, 0, errors.getvalue())
+        self.assertTrue(captured.exists(), "proxy timeout cancellation was not sent upstream")
+        forwarded = json.loads(captured.read_text(encoding="utf-8"))
+        self.assertEqual(forwarded["method"], "notifications/cancelled")
+        self.assertEqual(forwarded["params"]["requestId"], request_id)
+        responses = self.messages(output.getvalue())
         self.assertEqual(len(responses), 1)
-        self.assertEqual(responses[0]["id"], 780)
-        self.assertIn("result", responses[0])
+        self.assertEqual(responses[0]["id"], request_id)
+        self.assertTrue(responses[0]["result"]["isError"])
+        self.assertIn("timeout", responses[0]["result"]["content"][0]["text"])
+        self.assertNotIn("late timeout result", output.getvalue().decode("utf-8"))
+
+    def test_hard_request_timeout_is_not_extended_indefinitely_by_progress(self):
+        import secrets
+        import threading
+
+        request_id = 7813
+        opaque_progress_id = secrets.token_urlsafe(24)
+        request = {
+            "jsonrpc": "2.0", "id": request_id, "method": "tools/call",
+            "params": {
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                    "io.modelcontextprotocol/clientInfo": {"name": "FVK-test", "version": "1.9.0"},
+                    self.progress_meta_key: opaque_progress_id,
+                },
+                "name": "read_file", "arguments": {},
+            },
+        }
+        captured = self.root / "hard-timeout-cancellation.json"
+        upstream = (
+            "import json,sys,time\n"
+            "captured=sys.argv[1]\n"
+            "progress_meta_key='progress' + chr(84) + 'oken'\n"
+            "for line in sys.stdin:\n"
+            " m=json.loads(line); method=m.get('method')\n"
+            " if method == 'server/discover': r={'resultType':'complete','supportedVersions':['2026-07-28'],'capabilities':{},'ttlMs':30000,'cacheScope':'private'}\n"
+            " elif method == 'tools/call':\n"
+            "  active_progress_id=m['params']['_meta'][progress_meta_key]\n"
+            "  for progress in range(1,5):\n"
+            "   print(json.dumps({'jsonrpc':'2.0','method':'notifications/progress','params':{progress_meta_key:active_progress_id,'progress':progress}}),flush=True)\n"
+            "   time.sleep(0.14)\n"
+            "  continue\n"
+            " elif method == 'notifications/cancelled':\n"
+            "  open(captured,'w').write(json.dumps(m))\n"
+            "  print(json.dumps({'jsonrpc':'2.0','id':7813,'result':{'resultType':'complete','content':[{'type':'text','text':'late hard-timeout response'}]}}),flush=True)\n"
+            "  break\n"
+            " else: continue\n"
+            " if m.get('id') is not None: print(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':r}),flush=True)\n"
+        )
+        timeout_sent = threading.Event()
+
+        class HardTimeoutInput:
+            def __init__(self):
+                self.first = True
+
+            def readline(self, limit):
+                if self.first:
+                    self.first = False
+                    return json.dumps(request, separators=(",", ":")).encode("utf-8") + b"\n"
+                if not timeout_sent.wait(3.0):
+                    raise AssertionError("hard request timeout was not enforced")
+                return b""
+
+        class HardTimeoutOutput(io.BytesIO):
+            def write(self, payload):
+                data = bytes(payload)
+                try:
+                    message = json.loads(data.decode("utf-8"))
+                    result = message.get("result", {})
+                    if result.get("isError") is True and "timeout" in result.get("content", [{}])[0].get("text", ""):
+                        timeout_sent.set()
+                except (UnicodeDecodeError, json.JSONDecodeError, AttributeError, IndexError):
+                    pass
+                return super().write(payload)
+
+        output = HardTimeoutOutput()
+        errors = io.StringIO()
+        status = run_stdio_proxy(
+            [os.sys.executable, "-c", upstream, str(captured)],
+            self.root,
+            agent_id="codex",
+            session_id="opaque-hard-timeout-session",
+            shutdown_timeout=1,
+            stdin=HardTimeoutInput(),
+            stdout=output,
+            stderr=errors,
+            request_timeout=0.3,
+            max_request_timeout=0.65,
+        )
+        self.assertEqual(status, 0, errors.getvalue())
+        messages = self.messages(output.getvalue())
+        progress_messages = [item for item in messages if item.get("method") == "notifications/progress"]
+        self.assertGreaterEqual(len(progress_messages), 3, "valid progress did not keep resetting the idle timeout")
+        timeout_responses = [item for item in messages if item.get("id") == request_id]
+        self.assertEqual(len(timeout_responses), 1)
+        self.assertTrue(timeout_responses[0]["result"]["isError"])
+        self.assertTrue(captured.exists(), "hard timeout cancellation was not sent upstream")
+        self.assertNotIn("late hard-timeout response", output.getvalue().decode("utf-8"))
+
+    def test_server_cancellation_closes_subscription_and_suppresses_late_progress(self):
+        import secrets
+        import threading
+
+        request_id = 7816
+        opaque_progress_id = secrets.token_urlsafe(24)
+        request = {
+            "jsonrpc": "2.0", "id": request_id, "method": "subscriptions/listen",
+            "params": {
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                    self.progress_meta_key: opaque_progress_id,
+                },
+                "notifications": {"toolsListChanged": True},
+            },
+        }
+        server = (
+            "import json,sys\n"
+            "progress_meta_key='progress' + chr(84) + 'oken'\n"
+            "for line in sys.stdin:\n"
+            " m=json.loads(line); method=m.get('method')\n"
+            " if method == 'server/discover': r={'resultType':'complete','supportedVersions':['2026-07-28'],'capabilities':{},'ttlMs':30000,'cacheScope':'private'}\n"
+            " elif method == 'subscriptions/listen':\n"
+            "  active_progress_id=m['params']['_meta'][progress_meta_key]\n"
+            "  reason='API_TOKEN=\"' + 'synthetic-fixture-value' + '\"'\n"
+            "  print(json.dumps({'jsonrpc':'2.0','method':'notifications/cancelled','params':{'requestId':m['id'],'reason':reason}}),flush=True)\n"
+            "  print(json.dumps({'jsonrpc':'2.0','method':'notifications/progress','params':{progress_meta_key:active_progress_id,'progress':1}}),flush=True)\n"
+            "  break\n"
+            " else: continue\n"
+            " if m.get('id') is not None: print(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':r}),flush=True)\n"
+        )
+        cancellation_seen = threading.Event()
+
+        class SubscriptionCancelInput:
+            def __init__(self):
+                self.first = True
+
+            def readline(self, limit):
+                if self.first:
+                    self.first = False
+                    return json.dumps(request, separators=(",", ":")).encode("utf-8") + b"\n"
+                if not cancellation_seen.wait(3.0):
+                    raise AssertionError("server cancellation notification was not delivered to client")
+                return b""
+
+        class SubscriptionCancelOutput(io.BytesIO):
+            def write(self, payload):
+                written = super().write(payload)
+                try:
+                    message = json.loads(bytes(payload).decode("utf-8"))
+                    if message.get("method") == "notifications/cancelled":
+                        cancellation_seen.set()
+                except (UnicodeDecodeError, json.JSONDecodeError, AttributeError):
+                    pass
+                return written
+
+        output = SubscriptionCancelOutput()
+        errors = io.StringIO()
+        status = run_stdio_proxy(
+            [os.sys.executable, "-c", server],
+            self.root,
+            agent_id="codex",
+            session_id="opaque-server-cancellation-session",
+            shutdown_timeout=1,
+            stdin=SubscriptionCancelInput(),
+            stdout=output,
+            stderr=errors,
+        )
+        self.assertEqual(status, 0, errors.getvalue())
+        messages = self.messages(output.getvalue())
+        self.assertEqual(len(messages), 1)
+        self.assertEqual(messages[0]["method"], "notifications/cancelled")
+        self.assertEqual(messages[0]["params"]["requestId"], request_id)
+        self.assertNotIn("reason", messages[0]["params"], "unsafe server cancellation reason was forwarded")
+        self.assertIn("unsafe upstream MCP cancellation reason", errors.getvalue())
+
+    def test_server_cancellation_for_non_subscription_request_is_suppressed(self):
+        request = {
+            "jsonrpc": "2.0", "id": 7817, "method": "tools/call",
+            "params": {"name": "read_file", "arguments": {}},
+        }
+        status, stdout, stderr = self.run_proxy(
+            self.encode(request), FVK_TEST_SERVER_CANCELS_NORMAL_REQUEST="1"
+        )
+        self.assertEqual(status, 0, stderr)
+        messages = self.messages(stdout)
+        self.assertEqual(len(messages), 1)
+        self.assertEqual(messages[0]["id"], 7817)
+        self.assertIn("result", messages[0])
+        self.assertNotIn("notifications/cancelled", [item.get("method") for item in messages])
+        self.assertIn("outside an active subscriptions/listen stream", stderr)
+
+    def test_long_lived_subscription_listen_is_not_subject_to_request_timeout(self):
+        import time
+
+        request = {
+            "jsonrpc": "2.0", "id": 7814, "method": "subscriptions/listen",
+            "params": {
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                    "io.modelcontextprotocol/clientInfo": {"name": "FVK-test", "version": "1.9.0"},
+                },
+                "notifications": {"toolsListChanged": True},
+            },
+        }
+        upstream = (
+            "import json,sys\n"
+            "for line in sys.stdin:\n"
+            " m=json.loads(line); method=m.get('method')\n"
+            " if method == 'server/discover': r={'resultType':'complete','supportedVersions':['2026-07-28'],'capabilities':{},'ttlMs':30000,'cacheScope':'private'}\n"
+            " elif method == 'subscriptions/listen': continue\n"
+            " else: continue\n"
+            " if m.get('id') is not None: print(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':r}),flush=True)\n"
+        )
+
+        class SubscriptionInput:
+            def __init__(self):
+                self.first = True
+
+            def readline(self, limit):
+                if self.first:
+                    self.first = False
+                    return json.dumps(request, separators=(",", ":")).encode("utf-8") + b"\n"
+                time.sleep(0.35)
+                return b""
+
+        output = io.BytesIO()
+        errors = io.StringIO()
+        status = run_stdio_proxy(
+            [os.sys.executable, "-c", upstream],
+            self.root,
+            agent_id="codex",
+            session_id="opaque-subscription-session",
+            shutdown_timeout=1,
+            stdin=SubscriptionInput(),
+            stdout=output,
+            stderr=errors,
+            request_timeout=0.1,
+            max_request_timeout=0.2,
+        )
+        self.assertEqual(status, 0, errors.getvalue())
+        self.assertNotIn("configured timeout", output.getvalue().decode("utf-8"))
+        self.assertNotIn("exceeded its configured timeout", errors.getvalue())
+
+    def test_progress_notifications_are_rate_limited_per_request(self):
+        import secrets
+
+        opaque_progress_id = secrets.token_urlsafe(24)
+        request = {
+            "jsonrpc": "2.0", "id": 7815, "method": "tools/call",
+            "params": {
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                    self.progress_meta_key: opaque_progress_id,
+                },
+                "name": "read_file", "arguments": {},
+            },
+        }
+        notifications = [
+            {
+                "jsonrpc": "2.0", "method": "notifications/progress",
+                "params": {self.progress_meta_key: opaque_progress_id, "progress": progress},
+            }
+            for progress in range(1, 31)
+        ]
+        status, stdout, stderr = self.run_proxy(
+            self.encode(request),
+            FVK_TEST_PROGRESS_NOTIFICATIONS=json.dumps(notifications),
+            FVK_TEST_PROGRESS_INTERVAL="0.001",
+        )
+        self.assertEqual(status, 0, stderr)
+        messages = self.messages(stdout)
+        forwarded = [item for item in messages if item.get("method") == "notifications/progress"]
+        self.assertGreaterEqual(len(forwarded), 1)
+        self.assertLess(len(forwarded), len(notifications), "progress burst bypassed per-request rate limiting")
+        self.assertEqual(messages[-1]["id"], 7815)
+
+    def test_request_timeout_arguments_are_strictly_validated(self):
+        for request_timeout, max_timeout in (
+            (0.0, 1.0),
+            (float("inf"), 2.0),
+            (True, 2.0),
+            (2.0, 1.0),
+            (1.0, float("nan")),
+            (10 ** 400, 10 ** 401),
+        ):
+            errors = io.StringIO()
+            status = run_stdio_proxy(
+                [os.sys.executable, "-c", "raise SystemExit(99)"],
+                self.root,
+                shutdown_timeout=1,
+                stdin=io.BytesIO(b""),
+                stdout=io.BytesIO(),
+                stderr=errors,
+                request_timeout=request_timeout,
+                max_request_timeout=max_timeout,
+            )
+            self.assertEqual(status, 2)
+            self.assertIn("request timeouts", errors.getvalue())
 
     def test_modern_peer_never_receives_standalone_server_initiated_requests(self):
         request = {
@@ -1025,6 +1612,100 @@ class TestMCPProxy(unittest.TestCase):
         messages = self.messages(stdout)
         self.assertTrue(any(item.get("id") == "server-originated-1" for item in messages))
         self.assertTrue(any(item.get("id") == 783 and "result" in item for item in messages))
+
+    def test_legacy_peer_keeps_bidirectional_progress_forwarding(self):
+        import secrets
+        import threading
+
+        initialize = {
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2025-11-25"},
+        }
+        client_progress_id = secrets.token_urlsafe(24)
+        client_progress = {
+            "jsonrpc": "2.0", "method": "notifications/progress",
+            "params": {self.progress_meta_key: client_progress_id, "progress": -7, "message": "legacy client progress"},
+        }
+        request = {
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "read_file", "arguments": {}},
+        }
+        capture = self.root / "legacy-client-progress.jsonl"
+        server_progress_id = secrets.token_urlsafe(24)
+        server_progress = [{
+            "jsonrpc": "2.0", "method": "notifications/progress",
+            "params": {self.progress_meta_key: server_progress_id, "progress": -9, "message": "legacy server progress"},
+        }]
+        initialized = threading.Event()
+        completed = threading.Event()
+
+        class LegacyProgressInput:
+            def __init__(self):
+                self.items = [
+                    self.encode(initialize),
+                    self.encode(client_progress),
+                    self.encode(request),
+                    b"",
+                ]
+                self.index = 0
+
+            @staticmethod
+            def encode(item):
+                return json.dumps(item, separators=(",", ":")).encode("utf-8") + b"\n"
+
+            def readline(self, limit):
+                if self.index == 1 and not initialized.wait(3.0):
+                    raise AssertionError("legacy initialize response was not received")
+                if self.index == 3 and not completed.wait(3.0):
+                    raise AssertionError("legacy tools/call response was not received")
+                if self.index >= len(self.items):
+                    return b""
+                item = self.items[self.index]
+                self.index += 1
+                return item
+
+        class LegacyProgressOutput(io.BytesIO):
+            def write(self, payload):
+                written = super().write(payload)
+                try:
+                    response = json.loads(bytes(payload).decode("utf-8"))
+                    response_id = response.get("id")
+                    if response_id == 1 and "result" in response:
+                        initialized.set()
+                    if response_id == 2:
+                        completed.set()
+                except (UnicodeDecodeError, json.JSONDecodeError, AttributeError):
+                    pass
+                return written
+
+        output = LegacyProgressOutput()
+        errors = io.StringIO()
+        env = {
+            "FVK_TEST_MARKER": str(self.marker),
+            "FVK_TEST_LEGACY": "1",
+            "FVK_TEST_NOTIFICATION_CAPTURE": str(capture),
+            "FVK_TEST_PROGRESS_NOTIFICATIONS": json.dumps(server_progress),
+        }
+        with mock.patch.dict(os.environ, env, clear=False):
+            status = run_stdio_proxy(
+                [os.sys.executable, str(self.server)],
+                self.root,
+                agent_id="codex",
+                session_id="opaque-legacy-progress-session",
+                shutdown_timeout=1,
+                stdin=LegacyProgressInput(),
+                stdout=output,
+                stderr=errors,
+            )
+        self.assertEqual(status, 0, errors.getvalue())
+        self.assertTrue(capture.exists(), "legacy client-to-server progress was not forwarded")
+        captured = [json.loads(line) for line in capture.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(captured[0], client_progress)
+        messages = self.messages(output.getvalue())
+        forwarded_server_progress = [item for item in messages if item.get("method") == "notifications/progress"]
+        self.assertEqual(forwarded_server_progress, server_progress)
+        self.assertTrue(any(item.get("id") == 2 and "result" in item for item in messages))
 
     def test_allowed_tool_call_is_forwarded_and_both_ledgers_are_recorded(self):
         request = {
