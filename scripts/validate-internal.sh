@@ -57,13 +57,14 @@ wheel = Path(sys.argv[1])
 with ZipFile(wheel) as archive:
     metadata_name = next(name for name in archive.namelist() if name.endswith(".dist-info/METADATA"))
     metadata = Parser().parsestr(archive.read(metadata_name).decode("utf-8"))
-    assert metadata.get("Version") == "1.9.0", metadata.get("Version")
+    assert metadata.get("Version") == "1.10.0", metadata.get("Version")
     assert metadata.get("Requires-Python") == ">=3.9", metadata.get("Requires-Python")
     assert not metadata.get_all("Requires-Dist", []), metadata.get_all("Requires-Dist", [])
     assert "fvk/agent_adapter.py" in archive.namelist()
     assert "fvk/agent_guard.py" in archive.namelist()
     assert "fvk/agent_policy.py" in archive.namelist()
     assert "fvk/mcp_proxy.py" in archive.namelist()
+    assert "fvk/policy_engine.py" in archive.namelist()
     assert "fvk/schemas/fvk.agent-mcp-policy.event.v1.schema.json" in archive.namelist()
     assert "fvk/schemas/fvk.agent-mcp-policy.anchor.v1.schema.json" in archive.namelist()
     assert "fvk/schemas/fvk.agent-mcp-policy.checkpoint.v1.schema.json" in archive.namelist()
@@ -101,6 +102,7 @@ from pathlib import Path
 import fvk
 from fvk import (
     AgentGuardAdapter,
+    ProfilePolicyEngine,
     archive_mcp_policy_log,
     run_stdio_proxy,
     verify_mcp_policy_archive_chain,
@@ -114,7 +116,20 @@ from fvk.agent_guard import (
     verify_agent_audit_log,
 )
 
-assert fvk.__version__ == "1.9.0", fvk.__version__
+assert fvk.__version__ == "1.10.0", fvk.__version__
+profile_engine = ProfilePolicyEngine({
+    "agents": ["wheel-smoke"],
+    "allow_tools": ["read_*"],
+    "deny_tools": ["read_private_*"],
+    "allow_resources": ["file:///workspace/*"],
+    "deny_resources": [],
+    "allow_prompts": ["review_*"],
+    "deny_prompts": [],
+})
+assert profile_engine.evaluate_agent("wheel-smoke").allowed
+assert profile_engine.evaluate_tool("read_file").reason == "profile_allow"
+assert profile_engine.evaluate_tool("read_private_key").reason == "profile_denylist"
+assert profile_engine.evaluate_tool("delete_file").reason == "profile_not_allowlisted"
 with tempfile.TemporaryDirectory() as temp:
     root = Path(temp)
     guard = AgentGuardAdapter(project_root=root, agent_id="internal-gate", session_id="smoke")
@@ -170,7 +185,7 @@ with tempfile.TemporaryDirectory() as proxy_temp:
             "_meta": {
                 "io.modelcontextprotocol/protocolVersion": "2026-07-28",
                 "io.modelcontextprotocol/clientCapabilities": {},
-                "io.modelcontextprotocol/clientInfo": {"name": "FVK", "version": "1.9.0"},
+                "io.modelcontextprotocol/clientInfo": {"name": "FVK", "version": "1.10.0"},
             },
             "name": "read_file", "arguments": {"path": "README.md"},
         },
@@ -232,7 +247,7 @@ with tempfile.TemporaryDirectory() as mrtr_temp:
             "_meta": {
                 "io.modelcontextprotocol/protocolVersion": "2026-07-28",
                 "io.modelcontextprotocol/clientCapabilities": {},
-                "io.modelcontextprotocol/clientInfo": {"name": "FVK", "version": "1.9.0"},
+                "io.modelcontextprotocol/clientInfo": {"name": "FVK", "version": "1.10.0"},
             },
             "name": "read_file", "arguments": {},
             "inputResponses": {"elicitation-1": {"api_token": secret}},
@@ -274,7 +289,7 @@ with tempfile.TemporaryDirectory() as state_temp:
             "_meta": {
                 "io.modelcontextprotocol/protocolVersion": "2026-07-28",
                 "io.modelcontextprotocol/clientCapabilities": {},
-                "io.modelcontextprotocol/clientInfo": {"name": "FVK", "version": "1.9.0"},
+                "io.modelcontextprotocol/clientInfo": {"name": "FVK", "version": "1.10.0"},
             },
             "name": "read_file", "arguments": {}, "requestState": state,
         },
@@ -311,7 +326,7 @@ with tempfile.TemporaryDirectory() as content_temp:
     common_meta = {
         "io.modelcontextprotocol/protocolVersion": "2026-07-28",
         "io.modelcontextprotocol/clientCapabilities": {},
-        "io.modelcontextprotocol/clientInfo": {"name": "FVK-wheel-content-smoke", "version": "1.9.0"},
+        "io.modelcontextprotocol/clientInfo": {"name": "FVK-wheel-content-smoke", "version": "1.10.0"},
     }
     requests = [
         {"jsonrpc": "2.0", "id": 81, "method": "resources/read",

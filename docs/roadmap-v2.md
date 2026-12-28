@@ -4,7 +4,7 @@ This roadmap decomposes [RFC 0001](rfcs/0001-agent-security-gateway-v2.md) into 
 
 | Milestone | Proposed product increment | User value and exit evidence |
 |---|---|---|
-| **1.10.0 — Policy Engine Core** | Extract current policy evaluation from the stdio proxy into a pure transport-neutral module; preserve v1 profile semantics behind explicit compatibility fixtures. | One independently testable decision engine; stdio regression parity; no change to default v1 runtime behavior in this milestone. |
+| **1.10.0 — Policy Engine Core** | Extracted v1 agent/profile and tool/resource/prompt matching into a pure transport-neutral module; stdio decisions now use the shared engine. | Public `ProfilePolicyEngine` / `PolicyEvaluation` API; focused golden tests; existing MCP/ledger regression parity; no v2 capability behavior introduced. |
 | **1.11.0 — Policy-as-Code Tooling** | Add versioned policy schema, `validate`, `test`, `explain` and deterministic JSON reports; define a bounded argument-constraint grammar. | Operators can test policy decisions before deployment and understand exactly why an action is allowed/denied. |
 | **1.12.0 — Trusted Policy Store** | Operator-controlled policy path, safe loader, policy digest/pinning, permission/symlink checks and strict-mode preflight. | Policy in the agent's writable workspace is no longer treated as a strict trust root; deployment checks expose degraded trust. |
 | **1.13.0 — Capability Leases** | Introduce task-scoped expiring grants, argument constraints, use/rate budgets, revocation and attenuation-only delegation. | Agents receive bounded authority rather than a reusable broad role; expiry and child-agent restrictions are testable. |

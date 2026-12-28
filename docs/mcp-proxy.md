@@ -1,6 +1,6 @@
-# MCP stdio proxy and policy profiles (v1.9)
+# MCP stdio proxy and policy profiles (v1.10)
 
-ForgottenVaultKeys v1.5 introduced an SDK-free Model Context Protocol (MCP) stdio bridge. v1.7 extended that bridge beyond `tools/call` to guard resource reads and prompt retrieval, filter tool/resource/prompt catalogues, and scan additional content-bearing results and upstream logging notifications. v1.8 aligns modern per-request metadata with MCP 2026-07-28 and adds strict multi-round-trip request/response (MRTR) handling. v1.9 adds modern request cancellation, progress correlation and inspection, bounded request lifetimes, and backward-compatible legacy progress forwarding. The bridge uses only the Python standard library and adds no runtime dependency.
+ForgottenVaultKeys v1.5 introduced an SDK-free Model Context Protocol (MCP) stdio bridge. v1.7 extended that bridge beyond `tools/call` to guard resource reads and prompt retrieval, filter tool/resource/prompt catalogues, and scan additional content-bearing results and upstream logging notifications. v1.8 aligns modern per-request metadata with MCP 2026-07-28 and adds strict multi-round-trip request/response (MRTR) handling. v1.9 adds modern request cancellation, progress correlation and inspection, bounded request lifetimes, and backward-compatible legacy progress forwarding. v1.10 extracts v1 profile matching into the transport-neutral `ProfilePolicyEngine` used by the stdio bridge. The bridge uses only the Python standard library and adds no runtime dependency.
 
 ## Run an upstream stdio server through FVK
 
@@ -39,6 +39,37 @@ The `--request-timeout` setting is an inactivity deadline, not a limit on the nu
 For MCP 2026-07-28, every modern request (including `server/discover`) carries the required `io.modelcontextprotocol/protocolVersion` and `io.modelcontextprotocol/clientCapabilities` inside `params._meta`; optional `clientInfo` is carried there as well. FVK does not treat a top-level JSON-RPC `_meta` as modern protocol metadata. Notifications use the separate, optional `NotificationMetaObject` in `params._meta` (for example, `io.modelcontextprotocol/subscriptionId`); they are not required to carry request protocol-version or capability fields. MRTR `inputResponses` are structurally validated as a keyed object map and then scanned as untrusted content at the relevant tool/resource/prompt request boundary. `requestState`, when present, must be a string, but its contents are never inspected, rewritten or logged: clients must return it unchanged. The client capability map is captured per request and is used to validate the server's `inputRequests`. Empty `elicitation` capability objects imply form-mode support; URL mode needs its explicit `url` capability. Deprecated `sampling/createMessage` and `roots/list` remain accepted only when the corresponding per-request capability is explicitly declared. Sampling `tools`/`toolChoice` require `sampling.tools`, and non-`none` `includeContext` requires `sampling.context`. Form elicitation is limited to the protocol's primitive and enum schema subset, without nested object properties. At startup, FVK sends `server/discover` to the upstream process before accepting client messages. A valid discovery result selects a supported modern version; a recognized modern unsupported-version response selects only versions explicitly listed by the server; any other discovery error or timeout selects the legacy compatibility path. FVK never sends a modern per-request-metadata message to a legacy-only upstream. Modern clients must provide protocol version and client capabilities in `params._meta` on every request; optional client identity is carried there as `clientInfo`. Legacy clients must complete a valid `initialize` handshake before any other request. Mixing modern and legacy client modes within one connection is rejected. Modern ToolResult/CacheableResult discriminators and legacy InitializeResult fields are validated before data is returned.
 
 Current protocol revisions that advertise `io.modelcontextprotocol/protocolVersion` in `params._meta` use the complete ToolResult discriminator. Older clients that use the legacy `initialize` handshake receive the legacy ToolResult shape. FVK does not change successful upstream response bodies.
+
+## Shared v1 policy engine
+
+`fvk.policy_engine.ProfilePolicyEngine` is a pure, transport-neutral evaluator for the existing v1 profile model. The MCP stdio bridge delegates agent/profile matching and tool, resource, prompt, catalogue and embedded-resource decisions to this core. The engine returns an immutable `PolicyEvaluation` containing `decision`, `reason`, and the first `matched_pattern`; existing ledger reason strings remain unchanged.
+
+The engine does not load `.fvk.toml`, validate the complete configuration schema, parse MCP messages, inspect payloads or write audit records. Those responsibilities remain in the configuration, Agent Guard, transport and ledger layers. This separation is intentional: later transports can call the same evaluator without copying glob-policy code. It does not yet implement v2 capability leases, argument constraints, human approval or deny-by-default v2 policy.
+
+The public Python API is available from `fvk`:
+
+```python
+from fvk import ProfilePolicyEngine
+
+profile = {
+    "agents": ["codex"],
+    "allow_tools": ["read_*"],
+    "deny_tools": ["read_private_*"],
+    "allow_resources": ["file:///workspace/*"],
+    "deny_resources": [],
+    "allow_prompts": ["review_*"],
+    "deny_prompts": [],
+}
+engine = ProfilePolicyEngine(profile)
+
+decision = engine.evaluate_tool("read_file")
+assert decision.allowed
+assert decision.reason == "profile_allow"
+```
+
+The constructor snapshots pattern lists, so later mutation of the original configuration mapping does not change an existing evaluator. It defensively checks the shape of the pattern lists; the full policy syntax and allowed pattern character set are still validated by `fvk.config.load_config`.
+
+See [Policy Engine Core](policy-engine.md) for the API, invariants and test coverage.
 
 ## Policy profiles
 
