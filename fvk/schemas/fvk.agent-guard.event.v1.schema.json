@@ -31,7 +31,7 @@
     "event_type": {"const": "agent_payload_inspected"},
     "agent_id": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:/@+-]*$"},
     "session_id": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:/@+-]*$"},
-    "stage": {"enum": ["input_context", "tool_arguments", "tool_result", "command_output"]},
+    "stage": {"enum": ["input_context", "tool_arguments", "tool_result", "command_output", "mcp_request", "mcp_response"]},
     "mode": {"enum": ["block", "warn", "audit"]},
     "decision": {"enum": ["allow", "warn", "block"]},
     "finding_count": {"type": "integer", "minimum": 0},

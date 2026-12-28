@@ -22,7 +22,7 @@ from fvk.config import FVKConfigError, load_config
 from fvk.scanner import scan_content
 
 EVENT_SCHEMA = "fvk.agent-guard.event.v1"
-SUPPORTED_STAGES = ("input_context", "tool_arguments", "tool_result", "command_output")
+SUPPORTED_STAGES = ("input_context", "tool_arguments", "tool_result", "command_output", "mcp_request", "mcp_response")
 MAX_AUDIT_LOG_BYTES = 16 * 1024 * 1024
 LOCK_WAIT_SECONDS = 60.0
 LOCK_INCOMPLETE_GRACE_SECONDS = 10.0

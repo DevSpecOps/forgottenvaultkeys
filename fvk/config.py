@@ -42,9 +42,15 @@ DEFAULT_CONFIG: Dict[str, Any] = {
                 "agents": ["*"],
                 "allow_tools": ["*"],
                 "deny_tools": [],
+                "allow_resources": ["*"],
+                "deny_resources": [],
+                "allow_prompts": ["*"],
+                "deny_prompts": [],
                 "mode": None,
                 "tool_arguments_mode": None,
                 "tool_result_mode": None,
+                "mcp_request_mode": None,
+                "mcp_response_mode": None,
                 "max_payload_bytes": None,
             }
         },
@@ -257,9 +263,15 @@ def _validate_config(raw: Dict[str, Any]) -> Dict[str, Any]:
                     "agents": ["*"],
                     "allow_tools": ["*"],
                     "deny_tools": [],
+                    "allow_resources": ["*"],
+                    "deny_resources": [],
+                    "allow_prompts": ["*"],
+                    "deny_prompts": [],
                     "mode": None,
                     "tool_arguments_mode": None,
                     "tool_result_mode": None,
+                    "mcp_request_mode": None,
+                    "mcp_response_mode": None,
                     "max_payload_bytes": None,
                 }
                 for profile_name, profile_values in value.items():
@@ -316,14 +328,17 @@ def _validate_config(raw: Dict[str, Any]) -> Dict[str, Any]:
     if not isinstance(profiles, dict) or not 1 <= len(profiles) <= 64:
         raise FVKConfigError("agent_guard.profiles must contain between 1 and 64 profiles")
     pattern_re = re.compile(r"^[A-Za-z0-9_*?.:/@+-]{1,128}$")
+    mcp_target_pattern_re = re.compile(r"^[A-Za-z0-9_*?.:/@+%#=&;,_~{}-]{1,512}$")
     for profile_name, profile in profiles.items():
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", profile_name):
             raise FVKConfigError("Invalid agent_guard profile name")
         if not isinstance(profile, dict):
             raise FVKConfigError("agent_guard.profiles.{0} must be a table".format(profile_name))
         allowed_profile_keys = {
-            "agents", "allow_tools", "deny_tools", "mode",
-            "tool_arguments_mode", "tool_result_mode", "max_payload_bytes",
+            "agents", "allow_tools", "deny_tools", "allow_resources", "deny_resources",
+            "allow_prompts", "deny_prompts", "mode",
+            "tool_arguments_mode", "tool_result_mode", "mcp_request_mode", "mcp_response_mode",
+            "max_payload_bytes",
         }
         unknown_profile_keys = set(profile) - allowed_profile_keys
         if unknown_profile_keys:
@@ -340,9 +355,21 @@ def _validate_config(raw: Dict[str, Any]) -> Dict[str, Any]:
                 )
             if len(patterns) != len(set(patterns)):
                 raise FVKConfigError("agent_guard.profiles.{0}.{1} contains duplicates".format(profile_name, field))
+        for field in ("allow_resources", "deny_resources", "allow_prompts", "deny_prompts"):
+            patterns = profile.get(field)
+            if not isinstance(patterns, list) or not all(
+                isinstance(item, str) and mcp_target_pattern_re.fullmatch(item) for item in patterns
+            ):
+                raise FVKConfigError(
+                    "agent_guard.profiles.{0}.{1} must be an array of non-empty ASCII MCP target patterns".format(
+                        profile_name, field
+                    )
+                )
+            if len(patterns) != len(set(patterns)):
+                raise FVKConfigError("agent_guard.profiles.{0}.{1} contains duplicates".format(profile_name, field))
         if not profile["agents"]:
             raise FVKConfigError("agent_guard.profiles.{0}.agents must not be empty".format(profile_name))
-        for field in ("mode", "tool_arguments_mode", "tool_result_mode"):
+        for field in ("mode", "tool_arguments_mode", "tool_result_mode", "mcp_request_mode", "mcp_response_mode"):
             mode = profile.get(field)
             if mode is not None and (not isinstance(mode, str) or mode not in {"block", "warn", "audit"}):
                 raise FVKConfigError(
@@ -443,7 +470,7 @@ def initialize_project(project_root: Path) -> List[str]:
         "max_payload_bytes = 1000000\n"
         "# Optional: an existing absolute directory outside the project for automatic MCP policy ledger rotation.\n"
         "# policy_archive_dir = \"/secure/audit/mcp-policy\"\n\n"
-        "# MCP stdio proxy policy profiles (optional). Tool argument and result checks always run.\n"
+        "# MCP stdio proxy policy profiles (optional). Tool argument/result and MCP request/response modes.\n"
         "# default_profile = \"default\"\n"
         "# [agent_guard.profiles.default]\n"
         '# agents = ["*"]\n'
@@ -451,6 +478,12 @@ def initialize_project(project_root: Path) -> List[str]:
         '# deny_tools = []\n'
         '# tool_arguments_mode = "block" # block | warn | audit; omitted inherits global mode\n'
         '# tool_result_mode = "block" # block | warn | audit; omitted inherits global mode\n'
+        '# allow_resources = ["*"] # URI glob patterns; deny_resources has precedence\n'
+        '# deny_resources = []\n'
+        '# allow_prompts = ["*"] # prompt-name glob patterns; deny_prompts has precedence\n'
+        '# deny_prompts = []\n'
+        '# mcp_request_mode = "block" # block | warn | audit\n'
+        '# mcp_response_mode = "block" # block | warn | audit\n'
         "# max_payload_bytes = 1000000 # cannot exceed the global Agent Guard limit\n",
     )
     created.append(str(config_path.relative_to(root)))

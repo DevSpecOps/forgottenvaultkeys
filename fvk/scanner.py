@@ -1,5 +1,5 @@
 """
-ForgottenVaultKeys (fvk) v1.6.0 — Zero-dependency secret scanner, ML bigram
+ForgottenVaultKeys (fvk) v1.7.0 — Zero-dependency secret scanner, ML bigram
 false-positive suppressor, AST blast-radius analyzer, runtime vault injector,
 and cryptographic commit shield.
 """
@@ -956,7 +956,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         guard_commands = guard_parser.add_subparsers(dest="guard_command")
         inspect_parser = guard_commands.add_parser("inspect", help="Inspect UTF-8 content supplied on stdin.")
         inspect_parser.add_argument("--stage", required=True, choices=(
-            "input_context", "tool_arguments", "tool_result", "command_output"
+            "input_context", "tool_arguments", "tool_result", "command_output", "mcp_request", "mcp_response"
         ))
         inspect_parser.add_argument("--agent", default="generic")
         inspect_parser.add_argument("--session")

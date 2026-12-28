@@ -2,6 +2,24 @@
 
 All notable changes to ForgottenVaultKeys are documented here.
 
+## [1.7.0] — 2026-12-28
+
+### Added
+
+- MCP policy profile allow/deny globs for resource URIs and prompt names, with deny precedence and compatibility defaults that preserve access for existing v1.5/v1.6 profiles.
+- `mcp_request` and `mcp_response` Agent Guard stages, including per-profile `mcp_request_mode` and `mcp_response_mode` overrides. The existing Agent Guard event fields remain unchanged; the stage enum is extended additively.
+- Inspection of `resources/read` and `prompts/get` parameters before forwarding, plus recursive scanning of resource/prompt responses, embedded resources and nested `InputRequiredResult` content.
+- Content inspection of tool/resource/template/prompt catalogues and completion results; tool/resource/prompt catalogue entries denied by the selected profile are filtered before release.
+- Scanning and suppression of unsafe upstream `notifications/message` logging notifications.
+- Modern/legacy content-result shape validation, request/response audit-failure logging, multi-block secret detection, embedded-resource URI enforcement and installed-wheel MCP resource/prompt smoke coverage.
+
+### Security and compatibility notes
+
+- Raw resource URIs, prompt names, prompt arguments and response payloads are never stored in the MCP policy ledger. Resource/prompt target identifiers are hashed before the existing policy-ledger HMAC is applied.
+- Existing profiles that omit resource/prompt keys default to allow-all; operators can opt into restrictions with `allow_resources`, `deny_resources`, `allow_prompts` and `deny_prompts`. An empty allow list denies every corresponding target.
+- `mcp_request_mode` and `mcp_response_mode` default to the profile/global mode. `warn` and `audit` are explicit inspection downgrades; resource/prompt profile allow/deny decisions remain enforced.
+- v1.6 policy archive/checkpoint lifecycle and `fvk.agent-mcp-policy.event.v1` record shape remain compatible. Python >=3.9 and zero runtime dependencies are preserved. Version 1.7.0 remains an intermediate milestone and is not individually tagged or published.
+
 ## [1.6.0] — 2026-12-28
 
 ### Added

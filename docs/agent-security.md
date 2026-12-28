@@ -15,7 +15,7 @@ case "$status" in
 esac
 ```
 
-Supported stage labels are `input_context`, `tool_arguments`, `tool_result` and `command_output`. Agent and session labels are restricted to short ASCII identifiers; prefer random/opaque session IDs. The default policy is `block`. `warn` records a warning but returns success; `audit` records findings while allowing the flow. Both are explicit policy downgrades.
+The core stage labels are `input_context`, `tool_arguments`, `tool_result` and `command_output`. The MCP stdio bridge also records `mcp_request` and `mcp_response` events for resource/prompt boundaries, catalogue content and upstream logging notifications. Agent and session labels are restricted to short ASCII identifiers; prefer random/opaque session IDs. The default policy is `block`. `warn` records a warning but returns success; `audit` records findings while allowing the flow. Both are explicit policy downgrades.
 
 ## Event schema
 
@@ -27,7 +27,7 @@ Each JSONL record uses schema `fvk.agent-guard.event.v1`; the portable JSON Sche
 - `payload_hmac_sha256`: HMAC-SHA256 of the exact UTF-8 payload under the local key. This is not a plain hash and does not expose the payload.
 - `previous_event_hmac_sha256` and `event_hmac_sha256`: an ordered authentication chain over canonical JSON records.
 
-The payload itself, finding snippets, full fingerprints and arbitrary adapter metadata are intentionally excluded from the audit record. The HMAC permits same-installation correlation of repeated payloads, so treat the log and key as security-sensitive data.
+The payload itself, finding snippets, full fingerprints and arbitrary adapter metadata are intentionally excluded from the audit record. The stage enum also includes `mcp_request` and `mcp_response` for the MCP stdio bridge; these additions do not change the event fields or HMAC construction. The HMAC permits same-installation correlation of repeated payloads, so treat the log and key as security-sensitive data.
 
 ## Local state and verification
 
@@ -35,7 +35,7 @@ FVK stores `agent-guard.key`, `agent-guard.jsonl` and its temporary lock directo
 
 ## Threat model
 
-**In scope:** accidental or policy-relevant secret exposure across the four documented agent stages; preserving a local record of decisions without storing sensitive prompt or tool content; detecting offline edits to the event log while the local key remains protected.
+**In scope:** accidental or policy-relevant secret exposure across model/tool stages and the MCP proxy resource/prompt request/response stages; preserving a local record of decisions without storing sensitive prompt or tool content; detecting offline edits to the event log while the local key remains protected.
 
 **Out of scope:** prompt injection, malicious tool behavior, code execution containment, host compromise, denial of service, and complete detection of every credential format. Detection inherits FVK's regular-expression, JWT and base entropy/Markov coverage. Agent Guard deliberately disables repository-trained adaptive Markov profiles so a user-trained false-positive suppressor cannot hide an untrusted agent secret. No detector result is a proof that content is safe.
 
