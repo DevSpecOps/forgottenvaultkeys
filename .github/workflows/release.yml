@@ -27,6 +27,10 @@ jobs:
         run: |
           tag_version="${GITHUB_REF_NAME#v}"
           package_version="$(python -c "import fvk; print(fvk.__version__)")"
+          if [[ ! "$tag_version" =~ ^[1-9][0-9]*\.0\.0$ ]]; then
+            echo "::error::Only X.0.0 major releases may be published; got v$tag_version."
+            exit 1
+          fi
           test "$tag_version" = "$package_version"
       - name: Run tests on the minimum supported Python
         run: python -m pytest -q
