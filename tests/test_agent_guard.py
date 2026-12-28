@@ -4,8 +4,9 @@ import contextlib
 import io
 import itertools
 import json
-import multiprocessing
 import os
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -21,15 +22,6 @@ from fvk.scanner import main, scan_content, scan_file
 
 SYNTHETIC_SECRET = "x9K2mP8vQ4zL7wR1nB6jT3yF5hD0cG8s"  # fvk:ignore reason="synthetic detector fixture reused by isolated tests"
 
-
-def _write_agent_event_from_process(root: str, index: int) -> None:
-    inspect_agent_payload(
-        "harmless independent process event {0}".format(index),
-        stage="tool_result",
-        agent_id="multiprocess-test",
-        session_id="process-{0}".format(index),
-        project_root=Path(root),
-    )
 
 
 class TestInMemoryScanning(unittest.TestCase):
@@ -299,21 +291,46 @@ class TestAgentGuardPolicyAndLedger(unittest.TestCase):
         self.assertFalse(verify_agent_audit_log(self.root)["valid"])
 
     def test_separate_processes_preserve_a_valid_audit_chain(self):
-        context = multiprocessing.get_context("spawn")
+        writer = self.root / "agent_guard_writer.py"
+        writer.write_text(
+            "import sys\n"
+            "from pathlib import Path\n"
+            "from fvk.agent_guard import inspect_agent_payload\n"
+            "index = int(sys.argv[2])\n"
+            "inspect_agent_payload(\n"
+            "    'harmless independent process event {0}'.format(index),\n"
+            "    stage='tool_result',\n"
+            "    agent_id='multiprocess-test',\n"
+            "    session_id='process-{0}'.format(index),\n"
+            "    project_root=Path(sys.argv[1]),\n"
+            ")\n",
+            encoding="utf-8",
+        )
+        project_root = Path(__file__).resolve().parent.parent
+        env = os.environ.copy()
+        current_pythonpath = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = os.pathsep.join(
+            item for item in (str(project_root), current_pythonpath) if item
+        )
         processes = [
-            context.Process(target=_write_agent_event_from_process, args=(str(self.root), index))
+            subprocess.Popen(
+                [sys.executable, str(writer), str(self.root), str(index)],
+                cwd=str(self.root),
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
             for index in range(4)
         ]
         for process in processes:
-            process.start()
-        for process in processes:
-            process.join(20)
-        for process in processes:
-            if process.is_alive():
-                process.terminate()
-                process.join()
-                self.fail("Agent Guard process writer did not finish")
-            self.assertEqual(process.exitcode, 0)
+            try:
+                stdout, stderr = process.communicate(timeout=20)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.communicate()
+                self.fail("Agent Guard subprocess writer did not finish")
+            self.assertEqual(process.returncode, 0, "stdout={0} stderr={1}".format(stdout, stderr))
         report = verify_agent_audit_log(self.root)
         self.assertTrue(report["valid"], report)
         self.assertEqual(report["events"], len(processes))
