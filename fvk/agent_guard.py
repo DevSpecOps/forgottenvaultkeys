@@ -26,6 +26,8 @@ SUPPORTED_STAGES = ("input_context", "tool_arguments", "tool_result", "command_o
 MAX_AUDIT_LOG_BYTES = 16 * 1024 * 1024
 LOCK_WAIT_SECONDS = 60.0
 LOCK_INCOMPLETE_GRACE_SECONDS = 10.0
+LOCK_OWNER_UNLINK_RETRY_SECONDS = 2.0
+LOCK_OWNER_UNLINK_POLL_SECONDS = 0.01
 _ZERO_HMAC = "0" * 64
 _LABEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/@+-]{0,63}\Z")
 _PROCESS_LOCK = threading.RLock()
@@ -166,6 +168,22 @@ def _read_lock_owner(owner_path: Path) -> Optional[Dict[str, Any]]:
     return {"pid": pid, "token": token}
 
 
+def _unlink_lock_owner(owner_path: Path) -> None:
+    """Remove a lock marker, tolerating brief Windows reader-handle sharing violations."""
+    deadline = time.monotonic() + LOCK_OWNER_UNLINK_RETRY_SECONDS
+    while True:
+        try:
+            owner_path.unlink()
+            return
+        except PermissionError as exc:
+            # Competing Windows processes read owner.json while waiting for the
+            # atomic-mkdir lock. Windows may briefly reject unlink while one of
+            # those read handles is still closing; retry only that exact error.
+            if getattr(exc, "winerror", None) != 32 or time.monotonic() >= deadline:
+                raise
+            time.sleep(LOCK_OWNER_UNLINK_POLL_SECONDS)
+
+
 def _try_remove_stale_lock(lock_path: Path, owner_path: Path) -> bool:
     """Remove a lock only when its owner PID is confirmed dead or its marker is abandoned."""
     try:
@@ -182,7 +200,7 @@ def _try_remove_stale_lock(lock_path: Path, owner_path: Path) -> bool:
             alive = _pid_is_alive(owner["pid"])
             if alive is not False:
                 return False
-            owner_path.unlink()
+            _unlink_lock_owner(owner_path)
             lock_path.rmdir()
             return True
         age = max(0.0, time.time() - metadata.st_mtime)
@@ -231,7 +249,7 @@ def _exclusive_lock(lock_path: Path) -> Iterator[None]:
             except Exception:
                 try:
                     if owner_path.exists() and not owner_path.is_symlink():
-                        owner_path.unlink()
+                        _unlink_lock_owner(owner_path)
                     lock_path.rmdir()
                 except OSError:
                     pass
@@ -260,7 +278,7 @@ def _exclusive_lock(lock_path: Path) -> Iterator[None]:
         if lock_owner is None or lock_owner.get("pid") != os.getpid() or lock_owner.get("token") != token:
             raise AgentGuardError("Agent Guard lock ownership changed before release")
         try:
-            owner_path.unlink()
+            _unlink_lock_owner(owner_path)
             lock_path.rmdir()
         except OSError as exc:
             raise AgentGuardError("Cannot safely release the Agent Guard audit lock: {0}".format(exc)) from exc
