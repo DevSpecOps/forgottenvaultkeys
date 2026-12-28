@@ -1,0 +1,86 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/DevSpecOps/forgottenvaultkeys/blob/main/fvk/schemas/fvk.agent-mcp-policy.checkpoint.v1.schema.json",
+  "title": "ForgottenVaultKeys MCP Policy Segment Checkpoint v1",
+  "description": "Signed external snapshot binding an archived or active MCP policy JSONL segment to its HMAC chain boundary and exact bytes.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "schema_version",
+    "created_at_utc",
+    "event_count",
+    "segment_start_event_count",
+    "segment_start_event_id",
+    "segment_start_event_hmac_sha256",
+    "segment_event_count",
+    "last_event_id",
+    "last_event_hmac_sha256",
+    "ledger_size_bytes",
+    "ledger_sha256",
+    "key_verifier",
+    "checkpoint_hmac_sha256"
+  ],
+  "properties": {
+    "schema": {
+      "const": "fvk.agent-mcp-policy.checkpoint.v1"
+    },
+    "schema_version": {
+      "const": 1
+    },
+    "created_at_utc": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "event_count": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "segment_start_event_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "segment_start_event_id": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[0-9a-f]{32}$"
+    },
+    "segment_start_event_hmac_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "segment_event_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "last_event_id": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[0-9a-f]{32}$"
+    },
+    "last_event_hmac_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "ledger_size_bytes": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "ledger_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "key_verifier": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "checkpoint_hmac_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  }
+}

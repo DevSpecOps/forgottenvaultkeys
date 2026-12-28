@@ -1,5 +1,5 @@
 """
-ForgottenVaultKeys (fvk) v1.5.0 — Zero-dependency secret scanner, ML bigram
+ForgottenVaultKeys (fvk) v1.6.0 — Zero-dependency secret scanner, ML bigram
 false-positive suppressor, AST blast-radius analyzer, runtime vault injector,
 and cryptographic commit shield.
 """
@@ -941,8 +941,12 @@ def main(argv: Optional[List[str]] = None) -> None:
             verify_agent_audit_log,
         )
         from fvk.agent_policy import (
+            archive_mcp_policy_log,
+            create_mcp_policy_checkpoint,
             export_agent_guard_audit,
             summarize_agent_guard_audit,
+            verify_mcp_policy_archive_chain,
+            verify_mcp_policy_checkpoint,
             verify_mcp_tool_policy_log,
         )
 
@@ -977,6 +981,36 @@ def main(argv: Optional[List[str]] = None) -> None:
         verify_checkpoint_parser.add_argument("--ledger", help="Archived JSONL segment; omit to verify the live ledger")
         verify_checkpoint_parser.add_argument("--root", default=".")
         verify_checkpoint_parser.add_argument("--json", action="store_true")
+        policy_checkpoint_parser = guard_commands.add_parser(
+            "policy-checkpoint", help="Export a signed checkpoint for the MCP policy decision segment."
+        )
+        policy_checkpoint_parser.add_argument("--out", required=True)
+        policy_checkpoint_parser.add_argument("--root", default=".")
+        policy_checkpoint_parser.add_argument("--force", action="store_true")
+        policy_checkpoint_parser.add_argument("--json", action="store_true")
+        policy_archive_parser = guard_commands.add_parser(
+            "policy-archive", help="Archive and rotate the active MCP policy decision segment."
+        )
+        policy_archive_parser.add_argument("--out", required=True)
+        policy_archive_parser.add_argument("--checkpoint", required=True)
+        policy_archive_parser.add_argument("--root", default=".")
+        policy_archive_parser.add_argument("--json", action="store_true")
+        policy_verify_checkpoint_parser = guard_commands.add_parser(
+            "policy-verify-checkpoint", help="Verify an MCP policy checkpoint against the live or archived segment."
+        )
+        policy_verify_checkpoint_parser.add_argument("--checkpoint", required=True)
+        policy_verify_checkpoint_parser.add_argument("--ledger", help="Archived JSONL segment; omit to verify the active ledger")
+        policy_verify_checkpoint_parser.add_argument("--root", default=".")
+        policy_verify_checkpoint_parser.add_argument("--json", action="store_true")
+        policy_verify_chain_parser = guard_commands.add_parser(
+            "policy-verify-chain", help="Verify ordered MCP policy archives, checkpoints and the active continuation."
+        )
+        policy_verify_chain_parser.add_argument(
+            "--segment", nargs=2, action="append", metavar=("ARCHIVE", "CHECKPOINT"), required=True,
+            help="Archived JSONL and its signed checkpoint; repeat in chronological order.",
+        )
+        policy_verify_chain_parser.add_argument("--root", default=".")
+        policy_verify_chain_parser.add_argument("--json", action="store_true")
         report_parser = guard_commands.add_parser("report", help="Summarize verified audit decisions without payloads or tool names.")
         report_parser.add_argument("--root", default=".")
         report_parser.add_argument("--json", action="store_true")
@@ -984,11 +1018,15 @@ def main(argv: Optional[List[str]] = None) -> None:
         export_parser.add_argument("--root", default=".")
         export_parser.add_argument("--out", required=True, help="Agent Guard event ledger destination")
         export_parser.add_argument("--policy-out", help="Optional MCP policy-decision ledger destination")
+        export_parser.add_argument("--policy-checkpoint-out", help="Optional explicit MCP policy checkpoint destination; defaults to <policy-out>.checkpoint.json")
         export_parser.add_argument("--force", action="store_true", help="Atomically replace existing output files")
         export_parser.add_argument("--json", action="store_true", help="Write a JSON export summary")
         guard_args = guard_parser.parse_args(arguments[1:])
         if guard_args.guard_command is None:
-            guard_parser.error("choose a command: inspect, verify, report, export, checkpoint, archive or verify-checkpoint")
+            guard_parser.error(
+                "choose a command: inspect, verify, report, export, checkpoint, archive, verify-checkpoint, "
+                "policy-checkpoint, policy-archive, policy-verify-checkpoint or policy-verify-chain"
+            )
         root = Path(guard_args.root).resolve()
         try:
             if guard_args.guard_command == "inspect":
@@ -1040,6 +1078,9 @@ def main(argv: Optional[List[str]] = None) -> None:
                     Path(guard_args.out),
                     Path(guard_args.policy_out) if guard_args.policy_out else None,
                     overwrite=guard_args.force,
+                    policy_checkpoint_output=(
+                        Path(guard_args.policy_checkpoint_out) if guard_args.policy_checkpoint_out else None
+                    ),
                 )
             elif guard_args.guard_command == "checkpoint":
                 report = create_agent_audit_checkpoint(root, Path(guard_args.out), overwrite=guard_args.force)
@@ -1047,8 +1088,23 @@ def main(argv: Optional[List[str]] = None) -> None:
                 report = archive_agent_audit_log(
                     root, Path(guard_args.out), Path(guard_args.checkpoint), overwrite=guard_args.force
                 )
-            else:
+            elif guard_args.guard_command == "verify-checkpoint":
                 report = verify_agent_audit_checkpoint(
+                    root,
+                    Path(guard_args.checkpoint),
+                    Path(guard_args.ledger) if guard_args.ledger else None,
+                )
+            elif guard_args.guard_command == "policy-checkpoint":
+                report = create_mcp_policy_checkpoint(root, Path(guard_args.out), overwrite=guard_args.force)
+            elif guard_args.guard_command == "policy-archive":
+                report = archive_mcp_policy_log(root, Path(guard_args.out), Path(guard_args.checkpoint))
+            elif guard_args.guard_command == "policy-verify-chain":
+                report = verify_mcp_policy_archive_chain(
+                    root,
+                    tuple((Path(archive), Path(checkpoint)) for archive, checkpoint in guard_args.segment),
+                )
+            else:
+                report = verify_mcp_policy_checkpoint(
                     root,
                     Path(guard_args.checkpoint),
                     Path(guard_args.ledger) if guard_args.ledger else None,

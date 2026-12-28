@@ -35,6 +35,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "agent_guard": {
         "mode": "block",
         "max_payload_bytes": 1_000_000,
+        "policy_archive_dir": None,
         "default_profile": "default",
         "profiles": {
             "default": {
@@ -62,7 +63,7 @@ _CONFIG_KEYS = {
         "exclude_files",
     },
     "baseline": {"path"},
-    "agent_guard": {"mode", "max_payload_bytes", "default_profile", "profiles"},
+    "agent_guard": {"mode", "max_payload_bytes", "policy_archive_dir", "default_profile", "profiles"},
 }
 
 
@@ -302,6 +303,12 @@ def _validate_config(raw: Dict[str, Any]) -> Dict[str, Any]:
     if isinstance(payload_limit, bool) or not isinstance(payload_limit, int) or not 1 <= payload_limit <= 10_000_000:
         raise FVKConfigError("agent_guard.max_payload_bytes must be an integer between 1 and 10000000")
 
+    archive_dir = agent_guard.get("policy_archive_dir")
+    if archive_dir is not None:
+        if not isinstance(archive_dir, str) or not archive_dir.strip() or not Path(archive_dir).expanduser().is_absolute():
+            raise FVKConfigError("agent_guard.policy_archive_dir must be an absolute path to an existing external directory")
+        agent_guard["policy_archive_dir"] = archive_dir.strip()
+
     default_profile = agent_guard.get("default_profile", "default")
     if not isinstance(default_profile, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", default_profile):
         raise FVKConfigError("agent_guard.default_profile must be a valid profile name")
@@ -375,7 +382,25 @@ def load_config(project_root: Path) -> Dict[str, Any]:
         raise FVKConfigError("Cannot parse {0}: {1}".format(config_path, exc)) from exc
     if not isinstance(raw, dict):
         raise FVKConfigError("The configuration root must be a TOML table")
-    return _validate_config(raw)
+    config = _validate_config(raw)
+    archive_dir = config["agent_guard"].get("policy_archive_dir")
+    if archive_dir is not None:
+        requested = Path(archive_dir).expanduser()
+        if requested.is_symlink():
+            raise FVKConfigError("agent_guard.policy_archive_dir must not be a symlink")
+        try:
+            resolved = requested.resolve(strict=True)
+        except OSError as exc:
+            raise FVKConfigError(
+                "agent_guard.policy_archive_dir must be an existing directory: {0}".format(exc)
+            ) from exc
+        root = project_root.resolve()
+        if not resolved.is_dir() or resolved == root or root in resolved.parents:
+            raise FVKConfigError(
+                "agent_guard.policy_archive_dir must be an existing directory outside the project root"
+            )
+        config["agent_guard"]["policy_archive_dir"] = str(resolved)
+    return config
 
 
 def _write_text_lf(path: Path, content: str) -> None:
@@ -415,7 +440,9 @@ def initialize_project(project_root: Path) -> List[str]:
         '# expires = "2027-03-01"\n\n'
         "[agent_guard]\n"
         'mode = "block" # block, warn, or audit\n'
-        "max_payload_bytes = 1000000\n\n"
+        "max_payload_bytes = 1000000\n"
+        "# Optional: an existing absolute directory outside the project for automatic MCP policy ledger rotation.\n"
+        "# policy_archive_dir = \"/secure/audit/mcp-policy\"\n\n"
         "# MCP stdio proxy policy profiles (optional). Tool argument and result checks always run.\n"
         "# default_profile = \"default\"\n"
         "# [agent_guard.profiles.default]\n"
