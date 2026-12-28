@@ -4,15 +4,26 @@ ForgottenVaultKeys groups public releases around validated major checkpoints. In
 
 ## Intermediate versions
 
-Versions such as 1.2.0 through 1.10.0 may be merged into main after the internal validation gate passes. They are not tagged, published to PyPI or announced as GitHub Releases. Multiple intermediate changes accumulate until the next major release candidate, for example 2.0.0.
+Versions such as 1.2.0 through 1.11.0 may be merged into main after the internal validation gate passes. They are not tagged, published to PyPI or announced as GitHub Releases. Multiple intermediate changes accumulate until the next major release candidate, for example 2.0.0.
 
 Run the internal gate from a clean checkout:
 
     bash scripts/validate-internal.sh
 
-The gate runs the complete test suite on Python 3.9, 3.11 and 3.13; Ruff, mypy, Bandit, compileall and actionlint; source/wheel builds; Twine and wheel-content checks; clean no-dependency wheel installs on Python 3.9 and 3.13; FVK self-scan/SARIF; synchronous/asynchronous Agent Guard adapter and HMAC checkpoint/archive smoke tests; and an installed-wheel MCP stdio discovery, tools/call, resources/read, prompts/get, content filtering, policy-ledger checkpoint/archive/chain-verification and legacy compatibility smoke tests.
+The gate runs the complete test suite on Python 3.9, 3.11 and 3.13; Ruff, mypy, Bandit, compileall and actionlint; source/wheel builds; Twine and wheel-content checks; clean no-dependency wheel installs on Python 3.9 and 3.13; FVK self-scan/SARIF; synchronous/asynchronous Agent Guard adapter and HMAC checkpoint/archive smoke tests; and installed-wheel MCP stdio discovery, tools/call, resources/read, prompts/get, content filtering, policy-ledger checkpoint/archive/chain-verification, Policy-as-Code validate/test/explain and legacy compatibility smoke tests.
 
 The internal gate is not a claim that every OS/CPU combination has been tested. Keep local validation comprehensive, report the exact OS/architecture/Python environments used, and do not weaken source tests or security checks. The complete hosted OS/architecture matrix is reserved for major release candidates.
+
+## Version numbering before 2.0.0
+
+Use the existing `MAJOR.MINOR.PATCH` line; do not restart at `0.X.0`. The repository is already on the `1.x` compatibility line, and `2.0.0` is reserved for the supported Agent Security Gateway major transition.
+
+- Each substantive internal product milestone advances the minor component: `1.10.0`, `1.11.0`, `1.12.0`, and so on. The minor component is an integer, not a decimal fraction (`1.9.0` is followed by `1.10.0`).
+- `1.19.0` is the current planned final integration/RC-readiness milestone before `2.0.0`; it is a roadmap target, not a hard maximum. If engineering evidence reveals another independently valuable feature or required compatibility/security work, continue with `1.20.0`, `1.21.0`, etc. Do not force unfinished scope into `1.19.0` just to preserve a number.
+- Keep patch versions (`1.11.1`, etc.) for necessary corrections to an already merged internal milestone when a separate correction is warranted. Do not create empty patch/minor bumps; if work can safely be included in the next planned milestone, do so.
+- Intermediate `1.X.0` milestones are merged and fully validated internally but are not individually tagged, published to PyPI or announced as GitHub Releases. Only a fully validated `X.0.0` major checkpoint is public.
+
+This convention keeps the public compatibility line understandable while allowing as many meaningful internal increments as the actual engineering work requires.
 
 ## Pre-major forward-compatibility and protocol audit
 
@@ -51,4 +62,4 @@ An ordinary intermediate PR may produce a GitHub Actions run with the release-sc
 
 ## Current development line
 
-The latest public package/GitHub release remains `v1.1.0`. Versions 1.2.0 through 1.10.0 are internal development milestones and remain unpublished. The next intended public release checkpoint is 2.0.0, subject to the major-release PR and full CI gate above. Public GitHub Action and pre-commit examples should continue to use `v1.1.0` until `v2.0.0` is published.
+The latest public package/GitHub release remains `v1.1.0`. Versions 1.2.0 through 1.11.0 are internal development milestones and remain unpublished. The next intended public release checkpoint is 2.0.0, subject to the major-release PR and full CI gate above. Public GitHub Action and pre-commit examples should continue to use `v1.1.0` until `v2.0.0` is published.

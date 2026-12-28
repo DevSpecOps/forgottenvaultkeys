@@ -57,7 +57,7 @@ wheel = Path(sys.argv[1])
 with ZipFile(wheel) as archive:
     metadata_name = next(name for name in archive.namelist() if name.endswith(".dist-info/METADATA"))
     metadata = Parser().parsestr(archive.read(metadata_name).decode("utf-8"))
-    assert metadata.get("Version") == "1.10.0", metadata.get("Version")
+    assert metadata.get("Version") == "1.11.0", metadata.get("Version")
     assert metadata.get("Requires-Python") == ">=3.9", metadata.get("Requires-Python")
     assert not metadata.get_all("Requires-Dist", []), metadata.get_all("Requires-Dist", [])
     assert "fvk/agent_adapter.py" in archive.namelist()
@@ -65,6 +65,9 @@ with ZipFile(wheel) as archive:
     assert "fvk/agent_policy.py" in archive.namelist()
     assert "fvk/mcp_proxy.py" in archive.namelist()
     assert "fvk/policy_engine.py" in archive.namelist()
+    assert "fvk/policy_tooling.py" in archive.namelist()
+    assert "fvk/schemas/fvk.agent-guard.profiles.v1.schema.json" in archive.namelist()
+    assert "fvk/schemas/fvk.policy-tests.v1.schema.json" in archive.namelist()
     assert "fvk/schemas/fvk.agent-mcp-policy.event.v1.schema.json" in archive.namelist()
     assert "fvk/schemas/fvk.agent-mcp-policy.anchor.v1.schema.json" in archive.namelist()
     assert "fvk/schemas/fvk.agent-mcp-policy.checkpoint.v1.schema.json" in archive.namelist()
@@ -95,6 +98,7 @@ import io
 import json
 import os
 import secrets
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -110,13 +114,14 @@ from fvk import (
     verify_mcp_tool_policy_log,
 )
 from fvk.agent_policy import record_mcp_tool_policy_decision
+from fvk.policy_tooling import explain_policy, test_policy, validate_policy
 from fvk.agent_guard import (
     archive_agent_audit_log,
     verify_agent_audit_checkpoint,
     verify_agent_audit_log,
 )
 
-assert fvk.__version__ == "1.10.0", fvk.__version__
+assert fvk.__version__ == "1.11.0", fvk.__version__
 profile_engine = ProfilePolicyEngine({
     "agents": ["wheel-smoke"],
     "allow_tools": ["read_*"],
@@ -130,6 +135,56 @@ assert profile_engine.evaluate_agent("wheel-smoke").allowed
 assert profile_engine.evaluate_tool("read_file").reason == "profile_allow"
 assert profile_engine.evaluate_tool("read_private_key").reason == "profile_denylist"
 assert profile_engine.evaluate_tool("delete_file").reason == "profile_not_allowlisted"
+profile_schema_path = Path(fvk.__file__).parent / "schemas" / "fvk.agent-guard.profiles.v1.schema.json"
+tests_schema_path = Path(fvk.__file__).parent / "schemas" / "fvk.policy-tests.v1.schema.json"
+profile_schema = json.loads(profile_schema_path.read_text(encoding="utf-8"))
+tests_schema = json.loads(tests_schema_path.read_text(encoding="utf-8"))
+assert profile_schema["properties"]["schema"]["const"] == "fvk.agent-guard.profiles.v1"
+assert tests_schema["properties"]["schema"]["const"] == "fvk.policy-tests.v1"
+with tempfile.TemporaryDirectory() as policy_temp:
+    policy_root = Path(policy_temp)
+    (policy_root / ".fvk.toml").write_text(
+        '[agent_guard]\nmode = "block"\ndefault_profile = "wheel_policy"\n'
+        '[agent_guard.profiles.wheel_policy]\nagents = ["wheel-smoke"]\n'
+        'allow_tools = ["read_*"]\ndeny_tools = ["read_private_*"]\n'
+        'allow_resources = ["file:///workspace/*"]\ndeny_resources = []\n'
+        'allow_prompts = ["review_*"]\ndeny_prompts = []\n',
+        encoding="utf-8",
+    )
+    validation = validate_policy(policy_root)
+    assert validation["valid"] and validation["policy"]["schema"] == "fvk.agent-guard.profiles.v1"
+    suite_path = policy_root / "policy-tests.json"
+    suite_path.write_text(json.dumps({
+        "schema": "fvk.policy-tests.v1", "schema_version": 1,
+        "tests": [
+            {"id": "allow-read", "profile": "wheel_policy", "kind": "tool", "target": "read_file",
+             "expect": {"decision": "allow", "reason": "profile_allow", "matched_pattern": "read_*"}},
+            {"id": "deny-private", "profile": "wheel_policy", "kind": "tool", "target": "read_private_key",
+             "expect": {"decision": "deny", "reason": "profile_denylist", "matched_pattern": "read_private_*"}},
+        ],
+    }), encoding="utf-8")
+    policy_tests = test_policy(policy_root, suite_path)
+    assert policy_tests["valid"] and policy_tests["passed"] == 2, policy_tests
+    explanation = explain_policy(policy_root, None, "tool", "read_file", agent_id="wheel-smoke")
+    assert explanation["decision"] == "allow" and explanation["matched_pattern"] == "read_*"
+    cli_path = Path(sys.executable).parent / ("fvk.exe" if os.name == "nt" else "fvk")
+    cli_validate = subprocess.run(
+        [str(cli_path), "policy", "validate", str(policy_root), "--json"],
+        check=True, capture_output=True, text=True,
+    )
+    assert json.loads(cli_validate.stdout)["valid"]
+    cli_test = subprocess.run(
+        [str(cli_path), "policy", "test", "--root", str(policy_root), "--tests", str(suite_path), "--json"],
+        check=True, capture_output=True, text=True,
+    )
+    assert json.loads(cli_test.stdout)["passed"] == 2
+    cli_explain = subprocess.run(
+        [str(cli_path), "policy", "explain", "--root", str(policy_root), "--kind", "tool",
+         "--target", "read_file", "--agent", "wheel-smoke", "--json"],
+        check=True, capture_output=True, text=True,
+    )
+    assert json.loads(cli_explain.stdout)["decision"] == "allow"
+print("Installed-wheel Policy-as-Code validate/test/explain + CLI smoke: PASS")
 with tempfile.TemporaryDirectory() as temp:
     root = Path(temp)
     guard = AgentGuardAdapter(project_root=root, agent_id="internal-gate", session_id="smoke")
@@ -185,7 +240,7 @@ with tempfile.TemporaryDirectory() as proxy_temp:
             "_meta": {
                 "io.modelcontextprotocol/protocolVersion": "2026-07-28",
                 "io.modelcontextprotocol/clientCapabilities": {},
-                "io.modelcontextprotocol/clientInfo": {"name": "FVK", "version": "1.10.0"},
+                "io.modelcontextprotocol/clientInfo": {"name": "FVK", "version": "1.11.0"},
             },
             "name": "read_file", "arguments": {"path": "README.md"},
         },
@@ -247,7 +302,7 @@ with tempfile.TemporaryDirectory() as mrtr_temp:
             "_meta": {
                 "io.modelcontextprotocol/protocolVersion": "2026-07-28",
                 "io.modelcontextprotocol/clientCapabilities": {},
-                "io.modelcontextprotocol/clientInfo": {"name": "FVK", "version": "1.10.0"},
+                "io.modelcontextprotocol/clientInfo": {"name": "FVK", "version": "1.11.0"},
             },
             "name": "read_file", "arguments": {},
             "inputResponses": {"elicitation-1": {"api_token": secret}},
@@ -289,7 +344,7 @@ with tempfile.TemporaryDirectory() as state_temp:
             "_meta": {
                 "io.modelcontextprotocol/protocolVersion": "2026-07-28",
                 "io.modelcontextprotocol/clientCapabilities": {},
-                "io.modelcontextprotocol/clientInfo": {"name": "FVK", "version": "1.10.0"},
+                "io.modelcontextprotocol/clientInfo": {"name": "FVK", "version": "1.11.0"},
             },
             "name": "read_file", "arguments": {}, "requestState": state,
         },
@@ -326,7 +381,7 @@ with tempfile.TemporaryDirectory() as content_temp:
     common_meta = {
         "io.modelcontextprotocol/protocolVersion": "2026-07-28",
         "io.modelcontextprotocol/clientCapabilities": {},
-        "io.modelcontextprotocol/clientInfo": {"name": "FVK-wheel-content-smoke", "version": "1.10.0"},
+        "io.modelcontextprotocol/clientInfo": {"name": "FVK-wheel-content-smoke", "version": "1.11.0"},
     }
     requests = [
         {"jsonrpc": "2.0", "id": 81, "method": "resources/read",

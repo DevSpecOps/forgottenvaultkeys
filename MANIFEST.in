@@ -1,4 +1,4 @@
 include CHANGELOG.md README.md THEORY.md LICENSE action.yml .pre-commit-hooks.yaml .fvk.toml
 recursive-include scripts *.py
 recursive-include tests *.py
-recursive-include docs *.md *.json
+recursive-include docs *.md *.json *.toml

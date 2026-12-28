@@ -1,5 +1,5 @@
 """
-ForgottenVaultKeys (fvk) v1.10.0 — Zero-dependency secret scanner, ML bigram
+ForgottenVaultKeys (fvk) v1.11.0 — Zero-dependency secret scanner, ML bigram
 false-positive suppressor, AST blast-radius analyzer, runtime vault injector,
 and cryptographic commit shield.
 """
@@ -1140,51 +1140,151 @@ def main(argv: Optional[List[str]] = None) -> None:
 
     if subcmd == "policy":
         from fvk.policy import audit_suppressions
+        from fvk.policy_tooling import (
+            PolicyToolingError,
+            explain_policy,
+            policy_error_report,
+            render_policy_json,
+            test_policy,
+            validate_policy,
+        )
 
-        policy_parser = argparse.ArgumentParser(prog="fvk policy", description="Audit FVK suppression governance.")
+        policy_parser = argparse.ArgumentParser(
+            prog="fvk policy",
+            description="Validate, test and explain Agent Guard policy profiles.",
+        )
         policy_commands = policy_parser.add_subparsers(dest="policy_command")
-        audit_parser = policy_commands.add_parser("audit", help="Report expired, expiring and stale suppressions.")
+
+        audit_parser = policy_commands.add_parser("audit", help="Report expired, expiring and stale secret suppressions.")
         audit_parser.add_argument("path", nargs="?", default=".")
         audit_parser.add_argument("--warning-days", type=int, default=30)
         audit_parser.add_argument("--strict", action="store_true", help="Fail on expiring or stale suppressions too")
         audit_parser.add_argument("--json", action="store_true", help="Write a machine-readable audit report")
+
+        validate_parser = policy_commands.add_parser(
+            "validate", help="Validate .fvk.toml and the selected v1 profile model."
+        )
+        validate_parser.add_argument("path", nargs="?", default=".", help="Project root or .fvk.toml path")
+        validate_parser.add_argument("--profile", help="Validate and report one named profile; all profiles are always syntax-checked")
+        validate_parser.add_argument("--json", action="store_true", help="Write a deterministic validation report")
+
+        test_parser = policy_commands.add_parser(
+            "test", help="Run a versioned JSON policy test suite without executing or forwarding targets."
+        )
+        test_parser.add_argument("--root", default=".", help="Project root containing .fvk.toml")
+        test_parser.add_argument("--tests", required=True, help="Path to an fvk.policy-tests.v1 JSON suite")
+        test_parser.add_argument("--json", action="store_true", help="Write a deterministic test report")
+
+        explain_parser = policy_commands.add_parser(
+            "explain", help="Explain one v1 profile decision and the matched rule."
+        )
+        explain_parser.add_argument("--root", default=".", help="Project root containing .fvk.toml")
+        explain_parser.add_argument("--profile", help="Named profile; defaults to agent_guard.default_profile")
+        explain_parser.add_argument("--kind", required=True, choices=("agent", "tool", "resource", "prompt"))
+        explain_parser.add_argument("--target", required=True, help="Agent ID, tool name, resource URI or prompt name")
+        explain_parser.add_argument("--agent", help="Also evaluate this agent ID against the selected profile")
+        explain_parser.add_argument("--json", action="store_true", help="Write a deterministic explanation report")
+
         policy_args = policy_parser.parse_args(arguments[1:])
-        if policy_args.policy_command != "audit":
-            policy_parser.error("choose a policy command: audit")
-        target = Path(policy_args.path).resolve()
-        project_root = target if target.is_dir() else target.parent
-        try:
-            config = load_config(project_root)
-            scan_config = config["scan"]
-            findings = scan_directory(
-                target,
-                entropy_threshold=float(scan_config["entropy_threshold"]),
-                ll_threshold=float(scan_config["ll_threshold"]),
-                config=config,
-            )
-            report = audit_suppressions(
-                findings,
-                config.get("suppressions", []),
-                warning_days=policy_args.warning_days,
-                strict=policy_args.strict,
-            )
-        except (FVKConfigError, OSError, RuntimeError, ValueError) as exc:
-            print("[FVK ERROR] {0}".format(exc), file=sys.stderr)
-            sys.exit(2)
-        if policy_args.json:
-            print(json.dumps(report, indent=2, sort_keys=True))
-        else:
-            summary = report["summary"]
-            print("[FVK POLICY] active={active} expiring={expiring} expired={expired} stale={stale}".format(**summary))
-            for entry in report["suppressions"]:
-                print(
-                    "[{status}] {id} owner={owner} expires={expires} occurrences={current_occurrences}: {reason}".format(
-                        **entry
-                    )
+        if policy_args.policy_command is None:
+            policy_parser.error("choose a command: audit, validate, test or explain")
+
+        if policy_args.policy_command == "audit":
+            target = Path(policy_args.path).resolve()
+            project_root = target if target.is_dir() else target.parent
+            try:
+                config = load_config(project_root)
+                scan_config = config["scan"]
+                findings = scan_directory(
+                    target,
+                    entropy_threshold=float(scan_config["entropy_threshold"]),
+                    ll_threshold=float(scan_config["ll_threshold"]),
+                    config=config,
                 )
-            if not report["suppressions"]:
-                print("[OK] No policy suppressions are configured.")
-        sys.exit(report["exit_code"])
+                report = audit_suppressions(
+                    findings,
+                    config.get("suppressions", []),
+                    warning_days=policy_args.warning_days,
+                    strict=policy_args.strict,
+                )
+            except (FVKConfigError, OSError, RuntimeError, ValueError) as exc:
+                print("[FVK ERROR] {0}".format(exc), file=sys.stderr)
+                sys.exit(2)
+            if policy_args.json:
+                print(json.dumps(report, indent=2, sort_keys=True))
+            else:
+                summary = report["summary"]
+                print("[FVK POLICY AUDIT] active={active} expiring={expiring} expired={expired} stale={stale}".format(**summary))
+                for entry in report["suppressions"]:
+                    print(
+                        "[{status}] {id} owner={owner} expires={expires} occurrences={current_occurrences}: {reason}".format(
+                            **entry
+                        )
+                    )
+                if not report["suppressions"]:
+                    print("[OK] No policy suppressions are configured.")
+            sys.exit(report["exit_code"])
+
+        json_output = policy_args.json
+        try:
+            if policy_args.policy_command == "validate":
+                target = Path(policy_args.path).expanduser().resolve()
+                if target.is_file():
+                    if target.name != ".fvk.toml":
+                        raise PolicyToolingError("policy validate accepts a project directory or its .fvk.toml file")
+                    project_root = target.parent
+                elif target.is_dir():
+                    project_root = target
+                else:
+                    raise PolicyToolingError("policy project path does not exist")
+                report = validate_policy(project_root, profile_name=policy_args.profile)
+                exit_code = 0
+            elif policy_args.policy_command == "test":
+                report = test_policy(Path(policy_args.root), Path(policy_args.tests))
+                exit_code = 0 if report["valid"] else 1
+            else:
+                report = explain_policy(
+                    Path(policy_args.root),
+                    policy_args.profile,
+                    policy_args.kind,
+                    policy_args.target,
+                    agent_id=policy_args.agent,
+                )
+                exit_code = 0 if report["decision"] == "allow" else 1
+        except (PolicyToolingError, FVKConfigError, OSError, RuntimeError, ValueError) as exc:
+            if json_output:
+                print(render_policy_json(policy_error_report(exc)))
+            else:
+                print("[FVK POLICY ERROR] {0}".format(exc), file=sys.stderr)
+            sys.exit(2)
+
+        if json_output:
+            print(render_policy_json(report), end="")
+        elif policy_args.policy_command == "validate":
+            print(
+                "[FVK POLICY] valid: {validated_profile_count}/{profile_count} profile(s); "
+                "default={default_profile}; source={source}".format(**report)
+            )
+            for profile in report["profiles"]:
+                print("  - {name}: {pattern_counts}".format(**profile))
+            for warning in report["warnings"]:
+                print("  [WARNING] {profile}.{field} uses {mode} mode".format(**warning))
+        elif policy_args.policy_command == "test":
+            print("[FVK POLICY TEST] {passed}/{total} passed; {failed} failed".format(**report))
+            for result in report["results"]:
+                if result["status"] == "failed":
+                    print(
+                        "  [FAIL] {id}: expected {expected}; got {actual}".format(**result)
+                    )
+        else:
+            print(
+                "[FVK POLICY EXPLAIN] {decision}: profile={profile} kind={kind} "
+                "reason={reason} matched={matched_pattern}".format(**report)
+            )
+            if report["agent_context"] is not None:
+                print("  Agent profile selection: {0}".format(report["agent_context"]))
+            print("  {0}".format(report["note"]))
+        sys.exit(exit_code)
 
     if subcmd == "explain":
         from fvk.explain import explain_finding, explain_why_not
@@ -1509,7 +1609,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         description="ForgottenVaultKeys {0} — zero-dependency secret scanner and developer security toolkit.".format(__version__),
         epilog=(
             "Commands: init [path], baseline [path], explain <finding-id> [path], "
-            "explain --why-not <file> [--root <project>], policy audit [path], "
+            "explain --why-not <file> [--root <project>], policy audit|validate|test|explain, "
             "agent-guard inspect --stage <stage> (stdin), agent-guard verify, "
             "train [path], attest [path], verify <attestation>, drift <baseline> <candidate>, "
             "shield, canary, crypto-audit [path], mcp-proxy [options] -- <server argv>."

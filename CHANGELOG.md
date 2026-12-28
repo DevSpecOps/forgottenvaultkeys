@@ -2,6 +2,23 @@
 
 All notable changes to ForgottenVaultKeys are documented here.
 
+## [1.11.0] — 2026-12-29
+
+### Added
+
+- Operator commands `fvk policy validate`, `fvk policy test` and `fvk policy explain`, all backed by the shared `ProfilePolicyEngine` and the existing `.fvk.toml` source of truth.
+- Versioned JSON Schema contracts for the normalized v1 profile projection (`fvk.agent-guard.profiles.v1`) and bounded test suites (`fvk.policy-tests.v1`).
+- Deterministic JSON validation, policy-test, explanation and error reports suitable for CI; normalized policy output can be validated against the shipped profile schema.
+- Declarative fixtures for agent, tool, resource and prompt decisions, including exact expected decision, reason code and matched pattern. Test targets are never executed or sent to MCP servers, and raw target identifiers are omitted from test reports.
+- Policy-as-Code operator guide and runnable sample project/test suite.
+
+### Security and compatibility notes
+
+- `.fvk.toml` remains the only active runtime policy source. The versioned profile schema describes its normalized projection; this milestone does not introduce a competing runtime policy format.
+- Test suites reject unknown fields, duplicate JSON keys/IDs, unsupported schema versions, non-finite numbers, invalid reason/decision combinations, unknown profiles, symlink files, files over 1 MiB and suites over 1,000 cases.
+- v1 case-sensitive glob matching, deny precedence, empty-allowlist denial, MCP wire behavior and persisted audit schemas are unchanged. `agent_id` remains a v1 profile-selection label, not a trusted identity assertion.
+- Python >=3.9, zero runtime dependencies. Version 1.11.0 is an internal milestone and is not individually tagged or published.
+
 ## [1.10.0] — 2026-12-29
 
 ### Added

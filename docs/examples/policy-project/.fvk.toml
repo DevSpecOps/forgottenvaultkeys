@@ -1,0 +1,13 @@
+[agent_guard]
+mode = "block"
+max_payload_bytes = 1000000
+default_profile = "read_only"
+
+[agent_guard.profiles.read_only]
+agents = ["codex", "reviewer-*"]
+allow_tools = ["read_*", "search_*"]
+deny_tools = ["read_private_*", "*delete*"]
+allow_resources = ["file:///workspace/*"]
+deny_resources = ["*secret*"]
+allow_prompts = ["review_*", "summarize_*"]
+deny_prompts = ["*_admin"]

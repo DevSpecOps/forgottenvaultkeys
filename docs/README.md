@@ -3,7 +3,7 @@
 ## Product direction
 
 - [ForgottenVaultKeys 2.0.0 Agent Security Gateway RFC](rfcs/0001-agent-security-gateway-v2.md) — proposed product promise, architecture, threat model, security invariants, migration and major-release acceptance contract.
-- [v2.0.0 staged roadmap](roadmap-v2.md) — substantive candidate milestones from 1.10.0 through 1.19.0 and the 2.0.0 release checkpoint.
+- [v2.0.0 staged roadmap](roadmap-v2.md) — planned internal milestones 1.10.0–1.19.0 (extensible if needed) and the 2.0.0 release checkpoint.
 
 ## Architecture decisions for v2
 
@@ -20,6 +20,7 @@
 - [Agent Runtime Adapters](agent-adapters.md)
 - [Agent Audit Integrity](agent-audit-integrity.md)
 - [Policy Engine Core](policy-engine.md) — pure transport-neutral v1 profile decision core and its compatibility guarantees.
+- [Policy-as-Code Tooling](policy-as-code.md) — validate active configuration, test policy decisions and explain matched rules with versioned JSON contracts.
 - [MCP stdio proxy](mcp-proxy.md)
 - [Policy ledger lifecycle](policy-ledger-lifecycle.md)
 - [Release and CI policy](release-policy.md)
