@@ -2,6 +2,23 @@
 
 All notable changes to ForgottenVaultKeys are documented here.
 
+## [1.3.0] — 2026-12-28
+
+### Added
+
+- Framework-neutral `AgentGuardAdapter` Python API for enforcing the four v1.2 trust-boundary stages without importing or depending on an agent framework.
+- `guard_tool()` wrappers for synchronous and asynchronous Python functions; tool arguments are inspected before invocation and results before they are returned to the agent caller.
+- `AgentGuardBlockedError` with stage and safe finding metadata only; blocked content is never included in exception text.
+- Deterministic structured-payload flattening that preserves original string contents verbatim, retains object keys/list indexes as context, and rejects unsupported, circular, oversized or excessively nested payloads fail-closed.
+- Adapter lifecycle guide, serialization contract, integration placement guidance and sync/async usage examples.
+
+### Security and compatibility notes
+
+- The adapter reuses the v1.2 scanner, policy and HMAC audit implementation; the `fvk.agent-guard.event.v1` schema is unchanged.
+- Default block policy prevents a guarded tool from being invoked when its arguments contain findings, and prevents blocked results or secret-bearing tool exceptions from propagating to the caller. Safe tool exceptions are inspected and then re-raised unchanged. Blocked/error exceptions are raised outside the original exception handler so their `__context__` and `__cause__` do not retain the original sensitive exception object. Tool side effects that occur before a blocked result is produced cannot be rolled back by the adapter.
+- Streaming generators, opaque SDK objects and non-JSON-compatible payloads are rejected by the wrapper. Convert framework objects explicitly to complete UTF-8/JSON-compatible content before inspection; never omit potentially sensitive fields.
+- Runtime dependencies remain empty; minimum supported Python remains 3.9.
+
 ## [1.2.0] — 2026-12-28
 
 ### Added

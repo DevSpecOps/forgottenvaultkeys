@@ -334,7 +334,7 @@ def initialize_project(project_root: Path) -> List[str]:
     hook_config = root / ".pre-commit-config.yaml"
     hook_block = (
         "  - repo: https://github.com/DevSpecOps/forgottenvaultkeys\n"
-        "    rev: v1.2.0\n"
+        "    rev: v1.3.0\n"
         "    hooks:\n"
         "      - id: forgotten-vault-keys\n"
         "        args: [--quiet]\n"

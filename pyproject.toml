@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "forgottenvaultkeys"
-version = "1.2.0"
-description = "Zero-dependency secret scanning and local AI-agent security guard for Python 3.9+"
+version = "1.3.0"
+description = "Zero-dependency secret scanning and framework-neutral AI-agent security adapters for Python 3.9+"
 readme = "README.md"
 requires-python = ">=3.9"
 license = "MIT"
@@ -28,6 +28,7 @@ keywords = [
     "explainable-security",
     "ai-agent-security",
     "agent-guard",
+    "agent-adapter",
     "jsonl-audit",
 ]
 classifiers = [
