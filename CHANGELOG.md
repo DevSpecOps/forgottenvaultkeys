@@ -2,6 +2,24 @@
 
 All notable changes to ForgottenVaultKeys are documented here.
 
+## [1.4.0] — 2026-12-28
+
+### Added
+
+- Bounded synchronous and asynchronous generator protection in `AgentGuardAdapter`; complete UTF-8 text/byte streams are buffered and inspected before the first chunk is released, including detection across chunk boundaries.
+- Fail-closed stream limits using `agent_guard.max_payload_bytes` and a 100,000-chunk ceiling; mixed chunk types, invalid UTF-8, unsupported objects and inspection/audit errors release no chunks.
+- Signed external Agent Guard audit checkpoints that preserve event counts, segment boundaries and terminal HMACs without storing payload content; checkpoint verification detects valid-tail truncation below the saved checkpoint.
+- Signed segment anchors and crash-recoverable audit archive/rotation; the existing `fvk.agent-guard.event.v1` JSONL event schema remains unchanged.
+- CLI commands `fvk agent-guard checkpoint`, `archive` and `verify-checkpoint`, plus public Python APIs for checkpoint creation, verification and archive rotation.
+- A reproducible synthetic append/verify benchmark at multiple ledger sizes and detailed streaming/audit-integrity documentation.
+
+### Security and compatibility notes
+
+- Stream handling is intentionally buffer-before-release, not low-latency token streaming. A complete stream must fit within configured byte and chunk limits; tool side effects that occurred while producing it cannot be rolled back.
+- Checkpoints must be stored independently of `.fvk-cache`, ideally off-host or immutable. Checkpoints are authenticated by the local Agent Guard key; preserve the key securely with the archive set. Same-OS-user compromise can still expose or forge local state.
+- Archive rotation verifies its archive/checkpoint pair and retains a private recovery copy until the next rotation. If an interrupted transaction cannot authenticate the external pair, it restores the prior active log from the recovery copy or fails closed.
+- Runtime dependencies remain empty; minimum supported Python remains 3.9. Intermediate version 1.4.0 is not individually tagged or published under the major-checkpoint release policy.
+
 ## [1.3.0] — 2026-12-28
 
 ### Added

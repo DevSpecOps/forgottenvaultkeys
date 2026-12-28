@@ -163,9 +163,9 @@ fvk explain --why-not path/to/settings.py --root . --json
 
 Coverage explanations distinguish configured exclusions, known binary extensions, NUL bytes, invalid UTF-8, size limits, inline ignores, baseline matches and active policy suppressions. A clean result means only that the configured detectors did not report a finding; **it is not proof that a file or repository contains no secrets**. Statistical evidence includes entropy, normalized entropy, Markov likelihood and context indicators, but never includes the candidate payload. Confidence labels are qualitative triage signals, not calibrated probabilities or an accuracy guarantee. SHA-256 fingerprints remain security metadata and may be vulnerable to offline guessing when derived from weak values.
 
-## Local AI-agent security guard and runtime adapters (v1.3)
+## Local AI-agent security guard and runtime adapters (v1.4)
 
-FVK Agent Guard inspects untrusted agent content before it is passed to an agent or tool. It accepts UTF-8 text on stdin, scans it in memory with the existing FVK detectors, makes an `allow`, `warn` or `block` decision, and appends a tamper-evident event to a local JSONL ledger. The v1.3 Python adapter layer provides framework-neutral boundary enforcement and synchronous/asynchronous tool wrappers without importing an agent framework.
+FVK Agent Guard inspects untrusted agent content before it is passed to an agent or tool. It accepts UTF-8 text on stdin, scans it in memory with the existing FVK detectors, makes an `allow`, `warn` or `block` decision, and appends a tamper-evident event to a local JSONL ledger. The framework-neutral Python adapter introduced in v1.3 provides boundary enforcement and synchronous/asynchronous tool wrappers; v1.4 extends it with bounded stream inspection, signed audit checkpoints, and crash-recoverable ledger rotation.
 
 ```bash
 # Inspect incoming prompt/context before the model receives it.
@@ -192,7 +192,7 @@ max_payload_bytes = 1000000
 
 The event schema is versioned as `fvk.agent-guard.event.v1`. The JSONL record stores stage, agent/session labels, decision, rule IDs, short finding IDs and a keyed HMAC of the inspected payload. It never stores the raw prompt, tool arguments or tool output. Records are chained by HMAC and can be checked with `fvk agent-guard verify`. The local 32-byte key is created in `.fvk-cache/agent-guard.key` with restrictive POSIX permissions; the log and temporary atomic lock directory are also kept in `.fvk-cache/`, which is Git-ignored. The cache is local to the host/user profile, not a shared or remote audit service.
 
-### Framework-neutral Python adapter (v1.3)
+### Framework-neutral Python adapter (v1.3 API, extended in v1.4)
 
 ```python
 from pathlib import Path
@@ -210,7 +210,7 @@ result = search_docs("deployment guide")  # arguments and result are audited
 guard.enforce("command_output", command_output)
 ```
 
-`guard_tool` supports synchronous functions, asynchronous functions and bound instance methods. It binds and checks named arguments (including defaults) before execution, and inspects both returned values and exception output before they reach the caller. `AgentGuardBlockedError` contains only the stage and safe finding metadata; policy, serialization or audit errors fail closed. Structured data is flattened deterministically while preserving string contents verbatim, avoiding JSON-escape transformations that could change detector input. Only UTF-8 text/bytes and nested JSON-compatible values are supported. Streaming generators are not supported by the wrapper. See [Agent Guard Runtime Adapters](docs/agent-adapters.md) for placement rules, async examples, serialization limits and trust-boundary requirements.
+`guard_tool` supports synchronous functions, asynchronous functions and bound instance methods. It binds and checks named arguments (including defaults) before execution, and inspects returned values and exception output before they reach the caller. Version 1.4 adds synchronous and asynchronous text/byte generator handling: the complete bounded stream is buffered and inspected before the first chunk is released, so secrets split across chunk boundaries are detected. This is intentionally not low-latency token streaming. Audit checkpoints, ledger archival and crash-recoverable rotation are documented in [Agent Guard Streaming and Audit Integrity](docs/agent-audit-integrity.md). `AgentGuardBlockedError` contains only the stage and safe finding metadata; policy, serialization or audit errors fail closed. Structured data is flattened deterministically while preserving string contents verbatim. See [Agent Guard Runtime Adapters](docs/agent-adapters.md) for lifecycle and serialization details.
 
 ### Trust boundary and limitations
 
@@ -218,7 +218,7 @@ Agent Guard is a secret-leak detection gate, not a prompt-injection classifier, 
 
 The audit ledger detects modified events and internal gaps while its local HMAC key remains protected. The surviving key makes deletion or truncation-to-empty of the log detectable, but a local hash chain cannot detect truncation of a valid tail or deletion of both the log and key without an independently stored checkpoint. Appends re-verify the current ledger, so append cost increases with ledger length. A process or attacker running as the same OS user may be able to read that key, modify the guard, or bypass the adapter; use OS isolation and least privilege for adversarial agent execution. Back up the JSONL log and key together when preserving verifiability. If the key is lost, the existing log cannot be verified; do not silently replace a missing key. Keep session labels opaque and avoid embedding user-identifying values.
 
-See [Agent Security and Event Protocol](docs/agent-security.md) for the [versioned JSON Schema](fvk/schemas/fvk.agent-guard.event.v1.schema.json), threat model, adapter contract and measured local overhead. The 25-payload microbenchmark measured about 11.7 ms per full guard inspection on the MacBook Pro i9-backed container; see [benchmark results](docs/benchmarks/fvk-agent-guard-hyperfine.json).
+See [Agent Guard Streaming and Audit Integrity](docs/agent-audit-integrity.md) and [Agent Security and Event Protocol](docs/agent-security.md) for the [versioned JSON Schema](fvk/schemas/fvk.agent-guard.event.v1.schema.json), threat model, adapter contract and measured local overhead. The 25-payload microbenchmark measured about 11.7 ms per full guard inspection on the MacBook Pro i9-backed container; see [benchmark results](docs/benchmarks/fvk-agent-guard-hyperfine.json).
 
 ## Incremental Git scanning
 
@@ -247,7 +247,7 @@ SARIF uses version `2.1.0` and repository-relative artifact paths. Finding snipp
 
 ## GitHub Action
 
-After the `v1.3.0` tag is published, add this workflow to a consuming repository:
+The latest public action reference remains `v1.1.0`; intermediate versions `v1.2.0`–`v1.5.0` are internal milestones and are not published as separate tags. The public action reference advances at the next major checkpoint (`v2.0.0`).
 
 ```yaml
 name: Secret Scan
@@ -263,7 +263,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: DevSpecOps/forgottenvaultkeys@v1.3.0
+      - uses: DevSpecOps/forgottenvaultkeys@v1.1.0
         with:
           scan-path: .
           sarif-file: fvk-results.sarif
@@ -279,7 +279,7 @@ The composite action installs the checked-out package with `pip install --no-dep
 ```yaml
 repos:
   - repo: https://github.com/DevSpecOps/forgottenvaultkeys
-    rev: v1.3.0
+    rev: v1.1.0
     hooks:
       - id: forgotten-vault-keys
 ```

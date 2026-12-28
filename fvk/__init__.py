@@ -1,13 +1,20 @@
 """
-ForgottenVaultKeys (fvk) v1.3.0 — Zero-dependency secret scanner, adaptive
+ForgottenVaultKeys (fvk) v1.4.0 — Zero-dependency secret scanner, adaptive
 Markov false-positive suppressor, AST blast-radius analyzer, runtime vault
 injector, cryptographic canary generator, and Merkle commit shield.
 """
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 
 from fvk.adaptive_ml import load_local_markov_profile, train_local_markov_profile
 from fvk.agent_adapter import AgentGuardAdapter, AgentGuardBlockedError
-from fvk.agent_guard import AgentGuardError, inspect_agent_payload, verify_agent_audit_log
+from fvk.agent_guard import (
+    AgentGuardError,
+    archive_agent_audit_log,
+    create_agent_audit_checkpoint,
+    inspect_agent_payload,
+    verify_agent_audit_checkpoint,
+    verify_agent_audit_log,
+)
 from fvk.attestation import (
     compute_merkle_root,
     detect_semantic_drift,
@@ -43,6 +50,9 @@ __all__ = [
     "AgentGuardError",
     "inspect_agent_payload",
     "verify_agent_audit_log",
+    "create_agent_audit_checkpoint",
+    "verify_agent_audit_checkpoint",
+    "archive_agent_audit_log",
     "apply_remediation",
     "audit_local_machine",
     "build_commit_trailer",

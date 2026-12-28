@@ -17,7 +17,10 @@ from fvk.agent_guard import (
     LOCK_WAIT_SECONDS,
     AgentGuardError,
     _unlink_lock_owner,
+    archive_agent_audit_log,
+    create_agent_audit_checkpoint,
     inspect_agent_payload,
+    verify_agent_audit_checkpoint,
     verify_agent_audit_log,
 )
 from fvk.config import FVKConfigError, load_config
@@ -558,6 +561,211 @@ class TestAgentGuardPolicyAndLedger(unittest.TestCase):
                 load_config(self.root)
 
 
+    def test_signed_checkpoint_detects_valid_tail_truncation(self):
+        self.inspect("checkpoint event one", stage="tool_result")
+        self.inspect("checkpoint event two", stage="tool_result")
+        checkpoint = self.root.parent / (self.root.name + "-checkpoint.json")
+        created = create_agent_audit_checkpoint(self.root, checkpoint)
+        self.assertTrue(created["valid"], created)
+        self.assertTrue(verify_agent_audit_checkpoint(self.root, checkpoint)["valid"])
+        log_path = self.root / ".fvk-cache" / "agent-guard.jsonl"
+        lines = log_path.read_bytes().splitlines()
+        log_path.write_bytes(lines[0] + b"\n")
+        verified = verify_agent_audit_checkpoint(self.root, checkpoint)
+        self.assertFalse(verified["valid"], verified)
+        checkpoint.unlink()
+
+    def test_checkpoint_remains_valid_after_new_events_are_appended(self):
+        self.inspect("first checkpointed event", stage="tool_result")
+        checkpoint = self.root.parent / (self.root.name + "-live-checkpoint.json")
+        create_agent_audit_checkpoint(self.root, checkpoint)
+        self.inspect("event after checkpoint", stage="tool_result")
+        verified = verify_agent_audit_checkpoint(self.root, checkpoint)
+        self.assertTrue(verified["valid"], verified)
+        checkpoint.unlink()
+
+    def test_archive_rotation_preserves_chain_continuity(self):
+        self.inspect("archived event one", stage="tool_result")
+        self.inspect("archived event two", stage="tool_result")
+        archive = self.root.parent / (self.root.name + "-agent-guard.jsonl")
+        checkpoint = self.root.parent / (self.root.name + "-archive-checkpoint.json")
+        rotated = archive_agent_audit_log(self.root, archive, checkpoint)
+        self.assertEqual(rotated["archived_events"], 2)
+        live = verify_agent_audit_log(self.root)
+        self.assertTrue(live["valid"], live)
+        self.assertEqual(live["events"], 2)
+        self.assertEqual(live["active_segment_events"], 0)
+        archived = verify_agent_audit_checkpoint(self.root, checkpoint, archive)
+        self.assertTrue(archived["valid"], archived)
+        self.inspect("event after archive rotation", stage="tool_result")
+        live_after = verify_agent_audit_log(self.root)
+        self.assertTrue(live_after["valid"], live_after)
+        self.assertEqual(live_after["events"], 3)
+        self.assertEqual(live_after["archived_events"], 2)
+        archive.unlink()
+        checkpoint.unlink()
+
+    def test_checkpoint_and_archive_must_be_outside_private_cache(self):
+        self.inspect("event to checkpoint", stage="tool_result")
+        cache = self.root / ".fvk-cache"
+        with self.assertRaises(AgentGuardError):
+            create_agent_audit_checkpoint(self.root, cache / "checkpoint.json")
+        with self.assertRaises(AgentGuardError):
+            archive_agent_audit_log(self.root, cache / "archive.jsonl", self.root / "external.json")
+
+
+
+    def test_archive_rotation_recovers_after_interrupted_anchor_install(self):
+        from unittest import mock
+
+        import fvk.agent_guard as agent_guard_module
+
+        self.inspect("event before interrupted rotation", stage="tool_result")
+        archive = self.root.parent / (self.root.name + "-crash-archive.jsonl")
+        checkpoint = self.root.parent / (self.root.name + "-crash-checkpoint.json")
+        with mock.patch.object(agent_guard_module, "_write_anchor", side_effect=OSError("simulated crash")):
+            with self.assertRaises(OSError):
+                archive_agent_audit_log(self.root, archive, checkpoint)
+        self.assertTrue((self.root / ".fvk-cache" / "agent-guard.rotation.json").is_file())
+        recovered = verify_agent_audit_log(self.root)
+        self.assertTrue(recovered["valid"], recovered)
+        self.assertEqual(recovered["events"], 1)
+        self.assertFalse((self.root / ".fvk-cache" / "agent-guard.rotation.json").exists())
+        archived = verify_agent_audit_checkpoint(self.root, checkpoint, archive)
+        self.assertTrue(archived["valid"], archived)
+        self.inspect("event after recovered rotation", stage="tool_result")
+        self.assertEqual(verify_agent_audit_log(self.root)["events"], 2)
+        archive.unlink()
+        checkpoint.unlink()
+
+    def test_signed_checkpoint_tampering_is_rejected(self):
+        self.inspect("event for signature tamper test", stage="tool_result")
+        checkpoint = self.root.parent / (self.root.name + "-tampered-checkpoint.json")
+        create_agent_audit_checkpoint(self.root, checkpoint)
+        raw = json.loads(checkpoint.read_text(encoding="utf-8"))
+        raw["event_count"] = 500
+        checkpoint.write_text(json.dumps(raw), encoding="utf-8")
+        verified = verify_agent_audit_checkpoint(self.root, checkpoint)
+        self.assertFalse(verified["valid"], verified)
+        checkpoint.unlink()
+
+
+
+    def test_interrupted_rotation_rolls_back_if_external_archive_disappears(self):
+        from unittest import mock
+
+        import fvk.agent_guard as agent_guard_module
+
+        self.inspect("event preserved by rollback", stage="tool_result")
+        archive = self.root.parent / (self.root.name + "-missing-archive.jsonl")
+        checkpoint = self.root.parent / (self.root.name + "-missing-archive-checkpoint.json")
+        with mock.patch.object(agent_guard_module, "_write_anchor", side_effect=OSError("simulated crash")):
+            with self.assertRaises(OSError):
+                archive_agent_audit_log(self.root, archive, checkpoint)
+        self.assertTrue((self.root / ".fvk-cache" / "agent-guard.rotation.jsonl").is_file())
+        archive.unlink()
+        recovered = verify_agent_audit_log(self.root)
+        self.assertTrue(recovered["valid"], recovered)
+        self.assertEqual(recovered["events"], 1)
+        self.assertEqual(recovered["active_segment_events"], 1)
+        log = (self.root / ".fvk-cache" / "agent-guard.jsonl").read_text(encoding="utf-8")
+        self.assertIn("agent_payload_inspected", log)
+        self.assertFalse((self.root / ".fvk-cache" / "agent-guard.rotation.json").exists())
+        self.assertFalse((self.root / ".fvk-cache" / "agent-guard.rotation.jsonl").exists())
+        checkpoint.unlink()
+
+    def test_archive_rejects_symlink_destinations(self):
+        from unittest import mock
+
+        self.inspect("event for symlink destination", stage="tool_result")
+        target = self.root.parent / (self.root.name + "-symlink-target.jsonl")
+        link = self.root.parent / (self.root.name + "-symlink-archive.jsonl")
+        checkpoint = self.root.parent / (self.root.name + "-symlink-checkpoint.json")
+        target.write_text("do not replace", encoding="utf-8")
+        original_is_symlink = Path.is_symlink
+
+        def simulated_symlink(path):
+            return path == link or original_is_symlink(path)
+
+        with mock.patch.object(Path, "is_symlink", simulated_symlink):
+            with self.assertRaises(AgentGuardError):
+                archive_agent_audit_log(self.root, link, checkpoint, overwrite=True)
+        self.assertEqual(target.read_text(encoding="utf-8"), "do not replace")
+        target.unlink()
+
+
+
+    def test_live_checkpoint_detects_raw_jsonl_reformatting(self):
+        self.inspect("checkpoint byte-for-byte event", stage="tool_result")
+        checkpoint = self.root.parent / (self.root.name + "-byte-checkpoint.json")
+        create_agent_audit_checkpoint(self.root, checkpoint)
+        log_path = self.root / ".fvk-cache" / "agent-guard.jsonl"
+        raw = log_path.read_bytes()
+        # JSON remains semantically identical; the signed snapshot still binds exact bytes.
+        log_path.write_bytes(raw.replace(b'":"', b'": "', 1))
+        self.assertTrue(verify_agent_audit_log(self.root)["valid"])
+        verified = verify_agent_audit_checkpoint(self.root, checkpoint)
+        self.assertFalse(verified["valid"], verified)
+        checkpoint.unlink()
+
+    def test_interrupted_rotation_recovers_when_active_log_was_removed(self):
+        from unittest import mock
+
+        import fvk.agent_guard as agent_guard_module
+
+        self.inspect("event before missing active file", stage="tool_result")
+        archive = self.root.parent / (self.root.name + "-missing-active-archive.jsonl")
+        checkpoint = self.root.parent / (self.root.name + "-missing-active-checkpoint.json")
+        with mock.patch.object(agent_guard_module, "_write_anchor", side_effect=OSError("simulated crash")):
+            with self.assertRaises(OSError):
+                archive_agent_audit_log(self.root, archive, checkpoint)
+        log_path = self.root / ".fvk-cache" / "agent-guard.jsonl"
+        log_path.unlink()
+        recovered = verify_agent_audit_log(self.root)
+        self.assertTrue(recovered["valid"], recovered)
+        self.assertEqual(recovered["events"], 1)
+        self.assertEqual(recovered["active_segment_events"], 0)
+        self.assertTrue(log_path.is_file())
+        self.assertEqual(log_path.read_bytes(), b"")
+        self.assertFalse((self.root / ".fvk-cache" / "agent-guard.rotation.json").exists())
+        self.assertTrue(verify_agent_audit_checkpoint(self.root, checkpoint, archive)["valid"])
+        archive.unlink()
+        checkpoint.unlink()
+
+
+
+    def test_force_archive_replacement_restores_the_previous_pair_on_write_failure(self):
+        import fvk.agent_guard as agent_guard_module
+
+        self.inspect("event for atomic force replacement", stage="tool_result")
+        archive = self.root.parent / (self.root.name + "-force-archive.jsonl")
+        checkpoint = self.root.parent / (self.root.name + "-force-checkpoint.json")
+        archive.write_bytes(b"previous archive contents")
+        checkpoint.write_bytes(b"previous checkpoint contents")
+        original_archive = archive.read_bytes()
+        original_checkpoint = checkpoint.read_bytes()
+        original_write = agent_guard_module._atomic_private_write
+        failed = [False]
+
+        def fail_checkpoint_once(path, raw, overwrite):
+            if path == checkpoint and not failed[0]:
+                original_write(path, raw, overwrite)
+                failed[0] = True
+                raise OSError("simulated checkpoint fsync failure")
+            return original_write(path, raw, overwrite)
+
+        with mock.patch.object(agent_guard_module, "_atomic_private_write", side_effect=fail_checkpoint_once):
+            with self.assertRaises(OSError):
+                archive_agent_audit_log(self.root, archive, checkpoint, overwrite=True)
+
+        self.assertEqual(archive.read_bytes(), original_archive)
+        self.assertEqual(checkpoint.read_bytes(), original_checkpoint)
+        self.assertTrue(verify_agent_audit_log(self.root)["valid"])
+        archive.unlink()
+        checkpoint.unlink()
+
+
+
 class TestAgentGuardCLI(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
@@ -604,6 +812,53 @@ class TestAgentGuardCLI(unittest.TestCase):
                 main(["agent-guard", "verify", "--root", str(self.root), "--json"])
         self.assertEqual(status.exception.code, 1)
         self.assertFalse(json.loads(output.getvalue())["valid"])
+
+
+    def test_checkpoint_and_verify_checkpoint_cli(self):
+        inspect_agent_payload("cli checkpoint event", "tool_result", project_root=self.root)
+        checkpoint = self.root.parent / (self.root.name + "-cli-checkpoint.json")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            with self.assertRaises(SystemExit) as status:
+                main(["agent-guard", "checkpoint", "--root", str(self.root), "--out", str(checkpoint)])
+        self.assertEqual(status.exception.code, 0)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            with self.assertRaises(SystemExit) as status:
+                main([
+                    "agent-guard", "verify-checkpoint", "--root", str(self.root),
+                    "--checkpoint", str(checkpoint), "--json",
+                ])
+        self.assertEqual(status.exception.code, 0)
+        self.assertTrue(json.loads(output.getvalue())["valid"])
+        checkpoint.unlink()
+
+
+
+    def test_archive_and_verify_archived_ledger_cli(self):
+        inspect_agent_payload("archive through CLI", "tool_result", project_root=self.root)
+        archive = self.root.parent / (self.root.name + "-cli-archive.jsonl")
+        checkpoint = self.root.parent / (self.root.name + "-cli-archive-checkpoint.json")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            with self.assertRaises(SystemExit) as status:
+                main([
+                    "agent-guard", "archive", "--root", str(self.root),
+                    "--out", str(archive), "--checkpoint", str(checkpoint),
+                ])
+        self.assertEqual(status.exception.code, 0)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            with self.assertRaises(SystemExit) as status:
+                main([
+                    "agent-guard", "verify-checkpoint", "--root", str(self.root),
+                    "--checkpoint", str(checkpoint), "--ledger", str(archive), "--json",
+                ])
+        self.assertEqual(status.exception.code, 0)
+        self.assertTrue(json.loads(output.getvalue())["valid"])
+        archive.unlink()
+        checkpoint.unlink()
+
 
 
 if __name__ == "__main__":

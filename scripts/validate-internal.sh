@@ -15,6 +15,7 @@ for command_name in "${required[@]}"; do
 done
 
 TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/fvk-internal.XXXXXX")"
+export TMP_ROOT
 cleanup() {
   rm -rf "$TMP_ROOT"
 }
@@ -75,12 +76,17 @@ for python_version in 3.9 3.13; do
 
   "$environment/bin/python" - <<'PY'
 import asyncio
+import os
 import tempfile
 from pathlib import Path
 
 import fvk
 from fvk import AgentGuardAdapter
-from fvk.agent_guard import verify_agent_audit_log
+from fvk.agent_guard import (
+    archive_agent_audit_log,
+    verify_agent_audit_checkpoint,
+    verify_agent_audit_log,
+)
 
 assert fvk.__version__
 with tempfile.TemporaryDirectory() as temp:
@@ -97,12 +103,38 @@ with tempfile.TemporaryDirectory() as temp:
         return {"result": query}
 
     assert asyncio.run(guard.guard_tool(async_tool)("record")) == {"result": "record"}
+
+    def sync_stream():
+        yield "stream-one"
+        yield "stream-two"
+
+    assert list(guard.guard_tool(sync_stream)()) == ["stream-one", "stream-two"]
+
+    async def async_stream():
+        yield "async-stream-one"
+        yield "async-stream-two"
+
+    async def collect_async_stream():
+        return [item async for item in guard.guard_tool(async_stream)()]
+
+    assert asyncio.run(collect_async_stream()) == ["async-stream-one", "async-stream-two"]
     report = verify_agent_audit_log(root)
-    assert report["valid"] and report["events"] == 5, report
-    ledger = (root / ".fvk-cache" / "agent-guard.jsonl").read_text(encoding="utf-8")
-    for raw_value in ("internal validation prompt", "guide", "record"):
+    assert report["valid"] and report["events"] == 9, report
+
+    tmp_root = Path(os.environ["TMP_ROOT"])
+    archive = tmp_root / ("audit-" + str(os.getpid()) + ".jsonl")
+    checkpoint = tmp_root / ("audit-" + str(os.getpid()) + ".checkpoint.json")
+    rotated = archive_agent_audit_log(root, archive, checkpoint)
+    assert rotated["valid"] and rotated["total_events"] == 9, rotated
+    assert verify_agent_audit_checkpoint(root, checkpoint, archive)["valid"]
+    after_rotation = verify_agent_audit_log(root)
+    assert after_rotation["valid"] and after_rotation["events"] == 9, after_rotation
+    ledger = archive.read_text(encoding="utf-8")
+    for raw_value in (
+        "internal validation prompt", "guide", "record", "stream-one", "async-stream-one"
+    ):
         assert raw_value not in ledger
-print("Installed-wheel sync/async Agent Guard smoke: PASS")
+print("Installed-wheel sync/async stream + HMAC checkpoint/archive smoke: PASS")
 PY
 done
 

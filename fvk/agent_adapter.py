@@ -9,9 +9,10 @@ import traceback
 import uuid
 from functools import wraps
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, AsyncIterator, Callable, Dict, Iterator, Optional, Tuple
 
 from fvk.agent_guard import AgentGuardError, _safe_label, inspect_agent_payload
+from fvk.config import load_config
 
 
 def _discard_exception(error: BaseException) -> None:
@@ -184,6 +185,21 @@ def _tool_exception_text(error: Exception) -> Optional[str]:
         return None
 
 
+_MAX_STREAM_CHUNKS = 100_000
+
+
+def _neutral_stream_error() -> AgentGuardError:
+    return AgentGuardError("Agent Guard could not safely inspect the complete tool stream; no chunks were released")
+
+
+def _replay_async_chunks(chunks: Tuple[Any, ...]) -> AsyncIterator[Any]:
+    async def replay() -> AsyncIterator[Any]:
+        for chunk in chunks:
+            yield chunk
+
+    return replay()
+
+
 class AgentGuardAdapter:
     """Enforce the v1.2 Agent Guard contract at a Python agent/tool lifecycle.
 
@@ -260,6 +276,372 @@ class AgentGuardAdapter:
         rendered = ""
         return report
 
+    def _stream_limit(self) -> int:
+        try:
+            config = load_config(self.project_root)
+            return int(config["agent_guard"]["max_payload_bytes"])
+        except Exception as error:
+            _discard_exception(error)
+            del error
+            raise AgentGuardError("Agent Guard stream limits could not be loaded; refusing the stream") from None
+
+    def _stream_report(self, text: str, stage: str) -> Dict[str, Any]:
+        report = self._try_inspect(stage, text)
+        text = ""
+        if report is None:
+            raise _neutral_stream_error()
+        if report["blocked"]:
+            raise AgentGuardBlockedError(report)
+        return report
+
+    def _raise_stream_tool_exception(self, error: Exception) -> None:
+        report = self._inspect_tool_exception(error)
+        if report is None:
+            _discard_exception(error)
+            del error
+            raise _neutral_stream_error()
+        if report["blocked"]:
+            _discard_exception(error)
+            del error
+            raise AgentGuardBlockedError(report)
+        raise error.with_traceback(error.__traceback__)
+
+    def _buffer_sync_stream(self, stream: Any, stage: str = "tool_result") -> Tuple[Any, ...]:
+        """Consume a stream and close a paused generator on every fail-closed exit."""
+        generator = stream if inspect.isgenerator(stream) else None
+        try:
+            return self._consume_sync_stream(stream, stage)
+        except BaseException:
+            if generator is not None:
+                try:
+                    generator.close()
+                except BaseException:
+                    pass
+            generator = None
+            stream = None
+            raise
+        finally:
+            generator = None
+            stream = None
+
+    def _consume_sync_stream(self, stream: Any, stage: str = "tool_result") -> Tuple[Any, ...]:
+        """Consume a text/bytes generator completely and inspect before returning any chunk."""
+        limit = self._stream_limit()
+        chunks: list[Any] = []
+        text_parts: list[str] = []
+        byte_parts: list[bytes] = []
+        stream_kind: Optional[str] = None
+        total_bytes = 0
+        try:
+            iterator = iter(stream)
+        except Exception as error:
+            pending_error = [error]
+            del error
+            self._raise_stream_tool_exception(pending_error.pop())
+        stream_error: Optional[Exception] = None
+        for _ in range(_MAX_STREAM_CHUNKS + 1):
+            try:
+                chunk = next(iterator)
+            except StopIteration:
+                break
+            except Exception as error:
+                stream_error = error
+                break
+            if type(chunk) is str:
+                if stream_kind == "bytes":
+                    chunks.clear()
+                    text_parts.clear()
+                    byte_parts.clear()
+                    chunk = None
+                    raise AgentGuardError("A guarded stream must not mix text and byte chunks")
+                stream_kind = "text"
+                try:
+                    encoded_size = len(chunk.encode("utf-8"))
+                except UnicodeEncodeError as error:
+                    chunks.clear()
+                    text_parts.clear()
+                    byte_parts.clear()
+                    _discard_exception(error)
+                    del error
+                    chunk = None
+                    raise AgentGuardError("Guarded stream contains invalid Unicode text") from None
+                total_bytes += encoded_size
+                text_parts.append(chunk)
+            elif type(chunk) is bytes:
+                if stream_kind == "text":
+                    chunks.clear()
+                    text_parts.clear()
+                    byte_parts.clear()
+                    chunk = None
+                    raise AgentGuardError("A guarded stream must not mix text and byte chunks")
+                stream_kind = "bytes"
+                total_bytes += len(chunk)
+                byte_parts.append(chunk)
+            else:
+                chunks.clear()
+                text_parts.clear()
+                byte_parts.clear()
+                chunk = None
+                raise AgentGuardError("Guarded streams must yield only UTF-8 text or bytes")
+            if total_bytes > limit:
+                chunks.clear()
+                text_parts.clear()
+                byte_parts.clear()
+                chunk = None
+                raise AgentGuardError("Guarded stream exceeds agent_guard.max_payload_bytes")
+            chunks.append(chunk)
+        else:
+            chunks.clear()
+            text_parts.clear()
+            byte_parts.clear()
+            chunk = None
+            raise AgentGuardError("Guarded stream exceeds the 100000-chunk safety limit")
+        if stream_error is not None:
+            pending_error = [stream_error]
+            stream_error = None
+            if stream_kind == "bytes":
+                partial_bytes = b"".join(byte_parts)
+                try:
+                    partial_text = partial_bytes.decode("utf-8")
+                except UnicodeDecodeError as error:
+                    chunks.clear()
+                    text_parts.clear()
+                    byte_parts.clear()
+                    pending_error.clear()
+                    _discard_exception(error)
+                    del error
+                    partial_bytes = b""
+                    chunk = None
+                    iterator = None
+                    stream = None
+                    raise AgentGuardError("Guarded byte stream ended with invalid UTF-8") from None
+                partial_bytes = b""
+            else:
+                partial_text = "".join(text_parts)
+            chunks.clear()
+            text_parts.clear()
+            byte_parts.clear()
+            chunk = None
+            iterator = None
+            stream = None
+            try:
+                if partial_text:
+                    self._stream_report(partial_text, stage)
+            except Exception:
+                pending_error.clear()
+                partial_text = ""
+                raise
+            partial_text = ""
+            self._raise_stream_tool_exception(pending_error.pop())
+
+        if stream_kind == "bytes":
+            combined = b"".join(byte_parts)
+            try:
+                text = combined.decode("utf-8")
+                combined = b""
+            except UnicodeDecodeError as error:
+                chunks.clear()
+                text_parts.clear()
+                byte_parts.clear()
+                _discard_exception(error)
+                del error
+                combined = b""
+                raise AgentGuardError("Guarded byte stream is not valid UTF-8") from None
+        else:
+            text = "".join(text_parts)
+        text_parts.clear()
+        byte_parts.clear()
+        try:
+            if text:
+                self._stream_report(text, stage)
+        except Exception:
+            chunks.clear()
+            text = ""
+            chunk = None
+            stream = None
+            iterator = None
+            raise
+        text = ""
+        return tuple(chunks)
+
+    async def _buffer_async_stream(self, stream: Any, stage: str = "tool_result") -> Tuple[Any, ...]:
+        """Consume an async stream and close a paused async generator on failure."""
+        generator = stream if inspect.isasyncgen(stream) else None
+        try:
+            return await self._consume_async_stream(stream, stage)
+        except BaseException:
+            if generator is not None:
+                try:
+                    await generator.aclose()
+                except BaseException:
+                    pass
+            generator = None
+            stream = None
+            raise
+        finally:
+            generator = None
+            stream = None
+
+    async def _consume_async_stream(self, stream: Any, stage: str = "tool_result") -> Tuple[Any, ...]:
+        """Consume an async text/bytes generator completely and inspect before release."""
+        limit = self._stream_limit()
+        chunks: list[Any] = []
+        text_parts: list[str] = []
+        byte_parts: list[bytes] = []
+        stream_kind: Optional[str] = None
+        total_bytes = 0
+        try:
+            iterator = stream.__aiter__()
+        except Exception as error:
+            pending_error = [error]
+            del error
+            self._raise_stream_tool_exception(pending_error.pop())
+        stream_error: Optional[Exception] = None
+        for _ in range(_MAX_STREAM_CHUNKS + 1):
+            try:
+                chunk = await iterator.__anext__()
+            except StopAsyncIteration:
+                break
+            except Exception as error:
+                stream_error = error
+                break
+            if type(chunk) is str:
+                if stream_kind == "bytes":
+                    chunks.clear()
+                    text_parts.clear()
+                    byte_parts.clear()
+                    chunk = None
+                    raise AgentGuardError("A guarded stream must not mix text and byte chunks")
+                stream_kind = "text"
+                try:
+                    encoded_size = len(chunk.encode("utf-8"))
+                except UnicodeEncodeError as error:
+                    chunks.clear()
+                    text_parts.clear()
+                    byte_parts.clear()
+                    _discard_exception(error)
+                    del error
+                    chunk = None
+                    raise AgentGuardError("Guarded stream contains invalid Unicode text") from None
+                total_bytes += encoded_size
+                text_parts.append(chunk)
+            elif type(chunk) is bytes:
+                if stream_kind == "text":
+                    chunks.clear()
+                    text_parts.clear()
+                    byte_parts.clear()
+                    chunk = None
+                    raise AgentGuardError("A guarded stream must not mix text and byte chunks")
+                stream_kind = "bytes"
+                total_bytes += len(chunk)
+                byte_parts.append(chunk)
+            else:
+                chunks.clear()
+                text_parts.clear()
+                byte_parts.clear()
+                chunk = None
+                raise AgentGuardError("Guarded streams must yield only UTF-8 text or bytes")
+            if total_bytes > limit:
+                chunks.clear()
+                text_parts.clear()
+                byte_parts.clear()
+                chunk = None
+                raise AgentGuardError("Guarded stream exceeds agent_guard.max_payload_bytes")
+            chunks.append(chunk)
+        else:
+            chunks.clear()
+            text_parts.clear()
+            byte_parts.clear()
+            chunk = None
+            raise AgentGuardError("Guarded stream exceeds the 100000-chunk safety limit")
+        if stream_error is not None:
+            pending_error = [stream_error]
+            stream_error = None
+            if stream_kind == "bytes":
+                partial_bytes = b"".join(byte_parts)
+                try:
+                    partial_text = partial_bytes.decode("utf-8")
+                except UnicodeDecodeError as error:
+                    chunks.clear()
+                    text_parts.clear()
+                    byte_parts.clear()
+                    pending_error.clear()
+                    _discard_exception(error)
+                    del error
+                    partial_bytes = b""
+                    chunk = None
+                    iterator = None
+                    stream = None
+                    raise AgentGuardError("Guarded byte stream ended with invalid UTF-8") from None
+                partial_bytes = b""
+            else:
+                partial_text = "".join(text_parts)
+            chunks.clear()
+            text_parts.clear()
+            byte_parts.clear()
+            chunk = None
+            iterator = None
+            stream = None
+            try:
+                if partial_text:
+                    self._stream_report(partial_text, stage)
+            except Exception:
+                pending_error.clear()
+                partial_text = ""
+                raise
+            partial_text = ""
+            self._raise_stream_tool_exception(pending_error.pop())
+
+        if stream_kind == "bytes":
+            combined = b"".join(byte_parts)
+            try:
+                text = combined.decode("utf-8")
+                combined = b""
+            except UnicodeDecodeError as error:
+                chunks.clear()
+                text_parts.clear()
+                byte_parts.clear()
+                _discard_exception(error)
+                del error
+                combined = b""
+                raise AgentGuardError("Guarded byte stream is not valid UTF-8") from None
+        else:
+            text = "".join(text_parts)
+        text_parts.clear()
+        byte_parts.clear()
+        try:
+            if text:
+                self._stream_report(text, stage)
+        except Exception:
+            chunks.clear()
+            text = ""
+            chunk = None
+            stream = None
+            iterator = None
+            raise
+        text = ""
+        return tuple(chunks)
+
+    def guard_stream(self, chunks: Any, stage: str = "tool_result") -> Iterator[Any]:
+        """Return a replayable iterator only after the complete text/bytes stream is safe."""
+        try:
+            buffered = self._buffer_sync_stream(chunks, stage)
+        except Exception:
+            chunks = None
+            raise
+        chunks = None
+        return iter(buffered)
+
+    async def aguard_stream(self, chunks: Any, stage: str = "tool_result") -> AsyncIterator[Any]:
+        """Return an async iterator only after the complete async stream is safe."""
+        try:
+            buffered = await self._buffer_async_stream(chunks, stage)
+        except Exception:
+            chunks = None
+            raise
+        chunks = None
+        return _replay_async_chunks(buffered)
+
     def guard_tool(self, tool: Callable[..., Any]) -> Callable[..., Any]:
         """Wrap a sync or async tool, checking arguments before and result after execution.
 
@@ -270,6 +652,37 @@ class AgentGuardAdapter:
         """
         if not (inspect.isfunction(tool) or inspect.ismethod(tool)):
             raise AgentGuardError("guard_tool expects a Python function or bound method")
+
+        if inspect.isasyncgenfunction(tool):
+
+            @wraps(tool)
+            async def guarded_async_generator(*args: Any, **kwargs: Any) -> AsyncIterator[Any]:
+                bound_arguments = _try_tool_arguments(tool, args, kwargs)
+                if bound_arguments is None:
+                    args = ()
+                    kwargs = {}
+                    raise AgentGuardError("Could not bind complete tool arguments; tool was not invoked")
+                argument_report = self._try_inspect("tool_arguments", bound_arguments)
+                bound_arguments = None
+                if argument_report is None or argument_report["blocked"]:
+                    args = ()
+                    kwargs = {}
+                    if argument_report is None:
+                        raise AgentGuardError("Agent Guard could not inspect tool arguments; tool was not invoked")
+                    raise AgentGuardBlockedError(argument_report)
+                stream = tool(*args, **kwargs)
+                try:
+                    buffered = await self._buffer_async_stream(stream, "tool_result")
+                except Exception:
+                    stream = None
+                    args = ()
+                    kwargs = {}
+                    raise
+                stream = None
+                for chunk in buffered:
+                    yield chunk
+
+            return guarded_async_generator
 
         if inspect.iscoroutinefunction(tool):
 
@@ -306,6 +719,26 @@ class AgentGuardAdapter:
                         raise AgentGuardBlockedError(exception_report)
                     raise tool_error.with_traceback(tool_error.__traceback__)
 
+                if inspect.isasyncgen(result):
+                    try:
+                        buffered = await self._buffer_async_stream(result, "tool_result")
+                    except Exception:
+                        result = None
+                        args = ()
+                        kwargs = {}
+                        raise
+                    result = None
+                    return _replay_async_chunks(buffered)
+                if inspect.isgenerator(result):
+                    try:
+                        buffered = self._buffer_sync_stream(result, "tool_result")
+                    except Exception:
+                        result = None
+                        args = ()
+                        kwargs = {}
+                        raise
+                    result = None
+                    return iter(buffered)
                 result_report = self._try_inspect("tool_result", result)
                 if result_report is None or result_report["blocked"]:
                     result = None
@@ -351,6 +784,23 @@ class AgentGuardAdapter:
                     raise AgentGuardBlockedError(exception_report)
                 raise tool_error.with_traceback(tool_error.__traceback__)
 
+            if inspect.isgenerator(result):
+                try:
+                    buffered = self._buffer_sync_stream(result, "tool_result")
+                except Exception:
+                    result = None
+                    args = ()
+                    kwargs = {}
+                    raise
+                result = None
+                return iter(buffered)
+            if inspect.isasyncgen(result):
+                result = None
+                args = ()
+                kwargs = {}
+                raise AgentGuardError(
+                    "Synchronous guarded tool returned an async generator; declare the tool async def"
+                )
             if inspect.isawaitable(result):
                 if inspect.iscoroutine(result):
                     result.close()
