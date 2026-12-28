@@ -60,6 +60,9 @@ with ZipFile(wheel) as archive:
     assert not metadata.get_all("Requires-Dist", []), metadata.get_all("Requires-Dist", [])
     assert "fvk/agent_adapter.py" in archive.namelist()
     assert "fvk/agent_guard.py" in archive.namelist()
+    assert "fvk/agent_policy.py" in archive.namelist()
+    assert "fvk/mcp_proxy.py" in archive.namelist()
+    assert "fvk/schemas/fvk.agent-mcp-policy.event.v1.schema.json" in archive.namelist()
     print("Wheel metadata:", metadata.get("Version"), "Python", metadata.get("Requires-Python"), "runtime dependencies: []")
 PY
 
@@ -76,12 +79,15 @@ for python_version in 3.9 3.13; do
 
   "$environment/bin/python" - <<'PY'
 import asyncio
+import io
+import json
 import os
+import sys
 import tempfile
 from pathlib import Path
 
 import fvk
-from fvk import AgentGuardAdapter
+from fvk import AgentGuardAdapter, run_stdio_proxy, verify_mcp_tool_policy_log
 from fvk.agent_guard import (
     archive_agent_audit_log,
     verify_agent_audit_checkpoint,
@@ -134,6 +140,50 @@ with tempfile.TemporaryDirectory() as temp:
         "internal validation prompt", "guide", "record", "stream-one", "async-stream-one"
     ):
         assert raw_value not in ledger
+
+
+with tempfile.TemporaryDirectory() as proxy_temp:
+    proxy_root = Path(proxy_temp)
+    request = {
+        "jsonrpc": "2.0", "id": 71, "method": "tools/call",
+        "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {"name": "FVK", "version": "1.5.0"},
+        },
+        "params": {"name": "read_file", "arguments": {"path": "README.md"}},
+    }
+    upstream = (
+        "import json,sys\n"
+        "for line in sys.stdin:\n"
+        " message=json.loads(line)\n"
+        " if message.get('method') == 'server/discover':\n"
+        "  result={'resultType':'complete','supportedVersions':['2026-07-28'],'capabilities':{},'ttlMs':30000,'cacheScope':'private'}\n"
+        " elif message.get('method') == 'tools/call':\n"
+        "  result={'resultType':'complete','content':[{'type':'text','text':'safe'}],'isError':False}\n"
+        " else:\n"
+        "  result={'resultType':'complete'}\n"
+        " if message.get('id') is not None:\n"
+        "  print(json.dumps({'jsonrpc':'2.0','id':message['id'],'result':result}),flush=True)\n"
+    )
+    wire = json.dumps(request, separators=(",", ":")).encode("utf-8") + b"\n"
+    proxy_output = io.BytesIO()
+    proxy_status = run_stdio_proxy(
+        [sys.executable, "-c", upstream],
+        proxy_root,
+        agent_id="wheel-smoke",
+        session_id="opaque-wheel-session",
+        stdin=io.BytesIO(wire),
+        stdout=proxy_output,
+        stderr=io.StringIO(),
+    )
+    assert proxy_status == 0, proxy_status
+    proxy_response = json.loads(proxy_output.getvalue().decode("utf-8").splitlines()[0])
+    assert proxy_response["id"] == 71
+    assert proxy_response["result"]["content"][0]["text"] == "safe"
+    policy_report = verify_mcp_tool_policy_log(proxy_root)
+    assert policy_report["valid"] and policy_report["allow"] == 1, policy_report
+    print("Installed-wheel MCP stdio proxy + policy audit smoke: PASS")
 print("Installed-wheel sync/async stream + HMAC checkpoint/archive smoke: PASS")
 PY
 done

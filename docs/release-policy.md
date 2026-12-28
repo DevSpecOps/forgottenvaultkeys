@@ -10,7 +10,7 @@ Run the internal gate from a clean checkout:
 
     bash scripts/validate-internal.sh
 
-The gate runs the complete test suite on Python 3.9, 3.11 and 3.13; Ruff, mypy, Bandit, compileall and actionlint; source/wheel builds; Twine and wheel-content checks; clean no-dependency wheel installs on Python 3.9 and 3.13; FVK self-scan/SARIF; and synchronous/asynchronous Agent Guard adapter and HMAC-ledger smoke tests.
+The gate runs the complete test suite on Python 3.9, 3.11 and 3.13; Ruff, mypy, Bandit, compileall and actionlint; source/wheel builds; Twine and wheel-content checks; clean no-dependency wheel installs on Python 3.9 and 3.13; FVK self-scan/SARIF; synchronous/asynchronous Agent Guard adapter and HMAC checkpoint/archive smoke tests; and an installed-wheel MCP stdio discovery, tools/call and policy-ledger smoke test.
 
 The internal gate is not a claim that every OS/CPU combination has been tested. Keep local validation comprehensive, report the exact OS/architecture/Python environments used, and do not weaken source tests or security checks. The complete hosted OS/architecture matrix is reserved for major release candidates.
 
@@ -29,4 +29,4 @@ An ordinary intermediate PR may produce a GitHub Actions run with the release-sc
 
 ## Current development line
 
-The latest public package/GitHub release remains `v1.1.0`. Versions 1.2.0, 1.3.0 and 1.4.0 are internal development milestones and remain unpublished; 1.5.0 is the next planned internal milestone. The next intended public release checkpoint is 2.0.0, subject to the major-release PR and full CI gate above. Public GitHub Action and pre-commit examples should continue to use `v1.1.0` until `v2.0.0` is published.
+The latest public package/GitHub release remains `v1.1.0`. Versions 1.2.0, 1.3.0, 1.4.0 and 1.5.0 are internal development milestones and remain unpublished. The next intended public release checkpoint is 2.0.0, subject to the major-release PR and full CI gate above. Public GitHub Action and pre-commit examples should continue to use `v1.1.0` until `v2.0.0` is published.

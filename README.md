@@ -5,7 +5,7 @@
 [![Python](https://img.shields.io/pypi/pyversions/forgottenvaultkeys)](https://pypi.org/project/forgottenvaultkeys/)
 [![License](https://img.shields.io/pypi/l/forgottenvaultkeys)](LICENSE)
 
-**A zero-runtime-dependency secret scanner, explainable findings engine, policy governance toolkit and local AI-agent security guard for Python 3.9+.**
+**A zero-runtime-dependency secret scanner, explainable findings engine, policy governance toolkit, AI-agent security guard and MCP stdio policy proxy for Python 3.9+.**
 
 ForgottenVaultKeys scans source trees, staged Git changes and Git history; detects hardcoded credentials and high-entropy values; provides local policy governance, explainable finding evidence, secret-free finding baselines, SARIF output, pre-commit integration, a ready-to-use GitHub Action and a local HMAC-audited gate for AI-agent payloads.
 
@@ -219,6 +219,19 @@ Agent Guard is a secret-leak detection gate, not a prompt-injection classifier, 
 The audit ledger detects modified events and internal gaps while its local HMAC key remains protected. The surviving key makes deletion or truncation-to-empty of the log detectable, but a local hash chain cannot detect truncation of a valid tail or deletion of both the log and key without an independently stored checkpoint. Appends re-verify the current ledger, so append cost increases with ledger length. A process or attacker running as the same OS user may be able to read that key, modify the guard, or bypass the adapter; use OS isolation and least privilege for adversarial agent execution. Back up the JSONL log and key together when preserving verifiability. If the key is lost, the existing log cannot be verified; do not silently replace a missing key. Keep session labels opaque and avoid embedding user-identifying values.
 
 See [Agent Guard Streaming and Audit Integrity](docs/agent-audit-integrity.md) and [Agent Security and Event Protocol](docs/agent-security.md) for the [versioned JSON Schema](fvk/schemas/fvk.agent-guard.event.v1.schema.json), threat model, adapter contract and measured local overhead. The 25-payload microbenchmark measured about 11.7 ms per full guard inspection on the MacBook Pro i9-backed container; see [benchmark results](docs/benchmarks/fvk-agent-guard-hyperfine.json).
+
+### MCP stdio bridge and policy profiles (v1.5)
+
+```bash
+fvk mcp-proxy --root . --agent codex --profile read_only -- python -m example_mcp_server
+
+# Verify and summarize payload-free Agent Guard + MCP policy decisions.
+fvk agent-guard verify --json
+fvk agent-guard report --json
+fvk agent-guard export --out /secure/audit/agent-guard.jsonl --policy-out /secure/audit/mcp-policy.jsonl
+```
+
+The SDK-free stdio bridge checks MCP `tools/call` arguments before forwarding and results before returning them. Named `.fvk.toml` profiles apply agent/tool allow/deny patterns and per-stage enforcement modes. Decisions are recorded in a separate HMAC-chained policy ledger; it stores only a keyed tool-name digest and safe metadata, never tool arguments or results. FVK keeps protocol messages on stdout and diagnostics on stderr. See [MCP stdio Proxy and Policy Profiles](docs/mcp-proxy.md) for the full protocol, configuration and security contract.
 
 ## Incremental Git scanning
 
