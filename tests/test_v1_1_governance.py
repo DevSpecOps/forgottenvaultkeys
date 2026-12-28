@@ -225,6 +225,15 @@ class TestV11Governance(unittest.TestCase):
         oversized = self.write("large.py", "VALUE = 12345\n")
         self.assertEqual(explain_why_not(oversized, self.root, load_config(self.root))["status"], "file_too_large")
 
+    def test_scan_directory_skips_local_workstate_directory(self):
+        metadata = self.write(".workstate/WORKLOG.md", "PASSWORD = \"synthetic-workstate-fixture\"\n")
+        from fvk.scanner import scan_directory
+
+        findings = scan_directory(self.root)
+        self.assertFalse(any(item["file"] == str(metadata) for item in findings))
+        report = explain_why_not(metadata, self.root, load_config(self.root))
+        self.assertEqual(report["status"], "excluded_directory")
+
     def test_scan_directory_skips_container_metadata_directory(self):
         metadata = self.write(".mycodex/supervisor.log", 'API_TOKEN = "syntheticmetadatafixture"\n')  # fvk:ignore reason="synthetic scanner exclusion fixture"
         from fvk.scanner import scan_directory

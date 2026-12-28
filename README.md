@@ -5,9 +5,9 @@
 [![Python](https://img.shields.io/pypi/pyversions/forgottenvaultkeys)](https://pypi.org/project/forgottenvaultkeys/)
 [![License](https://img.shields.io/pypi/l/forgottenvaultkeys)](LICENSE)
 
-**A zero-runtime-dependency secret scanner, explainable findings engine and policy governance toolkit for Python 3.9+.**
+**A zero-runtime-dependency secret scanner, explainable findings engine, policy governance toolkit and local AI-agent security guard for Python 3.9+.**
 
-ForgottenVaultKeys scans source trees, staged Git changes and Git history; detects hardcoded credentials and high-entropy values; provides local policy governance, explainable finding evidence, secret-free finding baselines, SARIF output, pre-commit integration and a ready-to-use GitHub Action.
+ForgottenVaultKeys scans source trees, staged Git changes and Git history; detects hardcoded credentials and high-entropy values; provides local policy governance, explainable finding evidence, secret-free finding baselines, SARIF output, pre-commit integration, a ready-to-use GitHub Action and a local HMAC-audited gate for AI-agent payloads.
 
 > **Zero-Dependency is a release invariant:** `dependencies = []` in package metadata and the `fvk` runtime imports only the Python standard library. Build and development tools are separate from runtime requirements.
 
@@ -163,6 +163,43 @@ fvk explain --why-not path/to/settings.py --root . --json
 
 Coverage explanations distinguish configured exclusions, known binary extensions, NUL bytes, invalid UTF-8, size limits, inline ignores, baseline matches and active policy suppressions. A clean result means only that the configured detectors did not report a finding; **it is not proof that a file or repository contains no secrets**. Statistical evidence includes entropy, normalized entropy, Markov likelihood and context indicators, but never includes the candidate payload. Confidence labels are qualitative triage signals, not calibrated probabilities or an accuracy guarantee. SHA-256 fingerprints remain security metadata and may be vulnerable to offline guessing when derived from weak values.
 
+## Local AI-agent security guard (v1.2)
+
+FVK Agent Guard inspects untrusted agent content before it is passed to an agent or tool. It accepts UTF-8 text on stdin, scans it in memory with the existing FVK detectors, makes an `allow`, `warn` or `block` decision, and appends a tamper-evident event to a local JSONL ledger.
+
+```bash
+# Inspect incoming prompt/context before the model receives it.
+printf '%s' "$PROMPT" | fvk agent-guard inspect --stage input_context --agent codex --session "$SESSION_ID" --json
+
+# Inspect serialized tool arguments before invoking the tool.
+printf '%s' "$TOOL_ARGUMENTS_JSON" | fvk agent-guard inspect --stage tool_arguments --agent claude-code --session "$SESSION_ID"
+
+# Inspect tool results or command output before returning them to the agent.
+printf '%s' "$TOOL_RESULT" | fvk agent-guard inspect --stage tool_result --agent cursor --session "$SESSION_ID"
+printf '%s' "$COMMAND_OUTPUT" | fvk agent-guard inspect --stage command_output --agent codex --session "$SESSION_ID"
+
+# Verify the local HMAC-authenticated event chain.
+fvk agent-guard verify --json
+```
+
+`inspect` exits `0` when allowed or warned, `1` when the default blocking policy finds a secret, and `2` on an inspection/policy/audit error. An adapter must stop the corresponding model/tool transition when the result is blocked or an error occurs. The default policy is `block`; select `warn` or `audit` only when the surrounding workflow explicitly accepts that trade-off:
+
+```toml
+[agent_guard]
+mode = "block"           # block | warn | audit
+max_payload_bytes = 1000000
+```
+
+The event schema is versioned as `fvk.agent-guard.event.v1`. The JSONL record stores stage, agent/session labels, decision, rule IDs, short finding IDs and a keyed HMAC of the inspected payload. It never stores the raw prompt, tool arguments or tool output. Records are chained by HMAC and can be checked with `fvk agent-guard verify`. The local 32-byte key is created in `.fvk-cache/agent-guard.key` with restrictive POSIX permissions; the log and temporary atomic lock directory are also kept in `.fvk-cache/`, which is Git-ignored. The cache is local to the host/user profile, not a shared or remote audit service.
+
+### Trust boundary and limitations
+
+Agent Guard is a secret-leak detection gate, not a prompt-injection classifier, malware sandbox, tool permission system or guarantee that all credentials are detected. Its detection coverage is limited by the configured FVK patterns and entropy/Markov heuristics. Agent Guard deliberately does not load repository-trained adaptive Markov profiles at this trust boundary. Inline `fvk:ignore` directives, baselines and policy suppressions do not bypass Agent Guard inspection. The payload is inspected in process memory and is not written to a temporary file, but Python cannot guarantee secure erasure of memory copies.
+
+The audit ledger detects modified events and internal gaps while its local HMAC key remains protected. The surviving key makes deletion or truncation-to-empty of the log detectable, but a local hash chain cannot detect truncation of a valid tail or deletion of both the log and key without an independently stored checkpoint. Appends re-verify the current ledger, so append cost increases with ledger length. A process or attacker running as the same OS user may be able to read that key, modify the guard, or bypass the adapter; use OS isolation and least privilege for adversarial agent execution. Back up the JSONL log and key together when preserving verifiability. If the key is lost, the existing log cannot be verified; do not silently replace a missing key. Keep session labels opaque and avoid embedding user-identifying values.
+
+See [Agent Security and Event Protocol](docs/agent-security.md) for the [versioned JSON Schema](fvk/schemas/fvk.agent-guard.event.v1.schema.json), threat model, adapter contract and measured local overhead. The 25-payload microbenchmark measured about 11.7 ms per full guard inspection on the MacBook Pro i9-backed container; see [benchmark results](docs/benchmarks/fvk-agent-guard-hyperfine.json).
+
 ## Incremental Git scanning
 
 ```bash
@@ -190,7 +227,7 @@ SARIF uses version `2.1.0` and repository-relative artifact paths. Finding snipp
 
 ## GitHub Action
 
-After the `v1.1.0` tag is published, add this workflow to a consuming repository:
+After the `v1.2.0` tag is published, add this workflow to a consuming repository:
 
 ```yaml
 name: Secret Scan
@@ -206,7 +243,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: DevSpecOps/forgottenvaultkeys@v1.1.0
+      - uses: DevSpecOps/forgottenvaultkeys@v1.2.0
         with:
           scan-path: .
           sarif-file: fvk-results.sarif
@@ -222,7 +259,7 @@ The composite action installs the checked-out package with `pip install --no-dep
 ```yaml
 repos:
   - repo: https://github.com/DevSpecOps/forgottenvaultkeys
-    rev: v1.1.0
+    rev: v1.2.0
     hooks:
       - id: forgotten-vault-keys
 ```

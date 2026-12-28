@@ -1,4 +1,4 @@
-# ForgottenVaultKeys v1.0 repository policy.
+# ForgottenVaultKeys repository policy.
 [scan]
 entropy_threshold = 4.6
 normalized_entropy_threshold = 0.72
@@ -6,7 +6,7 @@ ll_threshold = -4.45
 workers = 0
 parallel_threshold = 128
 max_file_size = 2000000
-exclude_dirs = [".git", ".venv", "venv", "node_modules", ".fvk-cache", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", ".nox", "dist", "build"]
+exclude_dirs = [".git", ".mycodex", ".workstate", ".venv", "venv", "node_modules", ".fvk-cache", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", ".nox", "dist", "build"]
 exclude_files = [".fvk-baseline.json"]
 
 [baseline]
