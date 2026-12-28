@@ -1,4 +1,4 @@
-# ForgottenVaultKeys Agent Security (v1.2)
+# ForgottenVaultKeys Agent Security and Runtime Adapters (v1.3)
 
 ## Adapter contract
 
@@ -42,6 +42,10 @@ FVK stores `agent-guard.key`, `agent-guard.jsonl` and its temporary lock directo
 **Trust boundary:** the calling adapter and FVK process must run in a context that an untrusted agent cannot modify. An attacker with the same OS-user privileges can often read the local key, modify FVK or bypass the adapter. Run hostile tools in a separate OS/container/VM identity with minimal filesystem and network permissions. Windows file ACLs are inherited from the parent cache directory; the standard-library implementation does not claim to provision a custom Windows DACL.
 
 **Memory:** the scanner does not create a temporary file or persist raw payloads. Python may create in-memory copies; secure memory erasure is not guaranteed.
+
+## Runtime adapter API (v1.3)
+
+The framework-neutral `AgentGuardAdapter` wraps this inspection API for Python applications. It supports pre-model context checks, command-output checks and sync/async tool wrappers that inspect tool arguments before invocation and results before return. It reuses the event protocol below without changing the v1.2 JSONL schema. See [`agent-adapters.md`](agent-adapters.md) for the complete adapter contract and limitations.
 
 ## API
 

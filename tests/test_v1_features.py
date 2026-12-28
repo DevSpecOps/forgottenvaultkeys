@@ -1,4 +1,4 @@
-"""Regression tests for the ForgottenVaultKeys v1.2, v1.1 and v1.0 release features."""
+"""Regression tests for the ForgottenVaultKeys v1.3, v1.2, v1.1 and v1.0 release features."""
 
 import contextlib
 import io
@@ -151,7 +151,7 @@ class TestV1ReleaseFeatures(unittest.TestCase):
         self.assertIn(".fvk.toml", created)
         self.assertIn(".pre-commit-config.yaml", created)
         hook_config = (self.root / ".pre-commit-config.yaml").read_text(encoding="utf-8")
-        self.assertIn("rev: v1.2.0", hook_config)
+        self.assertIn("rev: v1.3.0", hook_config)
         self.assertIn("pass_filenames: false", hook_config)
         self.assertIn(".fvk-cache/", (self.root / ".gitignore").read_text(encoding="utf-8"))
         with self.assertRaises(FVKConfigError):

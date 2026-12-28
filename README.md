@@ -163,9 +163,9 @@ fvk explain --why-not path/to/settings.py --root . --json
 
 Coverage explanations distinguish configured exclusions, known binary extensions, NUL bytes, invalid UTF-8, size limits, inline ignores, baseline matches and active policy suppressions. A clean result means only that the configured detectors did not report a finding; **it is not proof that a file or repository contains no secrets**. Statistical evidence includes entropy, normalized entropy, Markov likelihood and context indicators, but never includes the candidate payload. Confidence labels are qualitative triage signals, not calibrated probabilities or an accuracy guarantee. SHA-256 fingerprints remain security metadata and may be vulnerable to offline guessing when derived from weak values.
 
-## Local AI-agent security guard (v1.2)
+## Local AI-agent security guard and runtime adapters (v1.3)
 
-FVK Agent Guard inspects untrusted agent content before it is passed to an agent or tool. It accepts UTF-8 text on stdin, scans it in memory with the existing FVK detectors, makes an `allow`, `warn` or `block` decision, and appends a tamper-evident event to a local JSONL ledger.
+FVK Agent Guard inspects untrusted agent content before it is passed to an agent or tool. It accepts UTF-8 text on stdin, scans it in memory with the existing FVK detectors, makes an `allow`, `warn` or `block` decision, and appends a tamper-evident event to a local JSONL ledger. The v1.3 Python adapter layer provides framework-neutral boundary enforcement and synchronous/asynchronous tool wrappers without importing an agent framework.
 
 ```bash
 # Inspect incoming prompt/context before the model receives it.
@@ -191,6 +191,26 @@ max_payload_bytes = 1000000
 ```
 
 The event schema is versioned as `fvk.agent-guard.event.v1`. The JSONL record stores stage, agent/session labels, decision, rule IDs, short finding IDs and a keyed HMAC of the inspected payload. It never stores the raw prompt, tool arguments or tool output. Records are chained by HMAC and can be checked with `fvk agent-guard verify`. The local 32-byte key is created in `.fvk-cache/agent-guard.key` with restrictive POSIX permissions; the log and temporary atomic lock directory are also kept in `.fvk-cache/`, which is Git-ignored. The cache is local to the host/user profile, not a shared or remote audit service.
+
+### Framework-neutral Python adapter (v1.3)
+
+```python
+from pathlib import Path
+from fvk import AgentGuardAdapter
+
+guard = AgentGuardAdapter(Path("."), agent_id="codex", session_id="opaque-run-id")
+guard.enforce("input_context", prompt)  # before the model receives context
+
+@guard.guard_tool
+def search_docs(query: str) -> dict:
+    return {"matches": ["guide.md"]}
+
+result = search_docs("deployment guide")  # arguments and result are audited
+# Check command output before putting it back into agent context.
+guard.enforce("command_output", command_output)
+```
+
+`guard_tool` supports synchronous functions, asynchronous functions and bound instance methods. It binds and checks named arguments (including defaults) before execution, and inspects both returned values and exception output before they reach the caller. `AgentGuardBlockedError` contains only the stage and safe finding metadata; policy, serialization or audit errors fail closed. Structured data is flattened deterministically while preserving string contents verbatim, avoiding JSON-escape transformations that could change detector input. Only UTF-8 text/bytes and nested JSON-compatible values are supported. Streaming generators are not supported by the wrapper. See [Agent Guard Runtime Adapters](docs/agent-adapters.md) for placement rules, async examples, serialization limits and trust-boundary requirements.
 
 ### Trust boundary and limitations
 
@@ -227,7 +247,7 @@ SARIF uses version `2.1.0` and repository-relative artifact paths. Finding snipp
 
 ## GitHub Action
 
-After the `v1.2.0` tag is published, add this workflow to a consuming repository:
+After the `v1.3.0` tag is published, add this workflow to a consuming repository:
 
 ```yaml
 name: Secret Scan
@@ -243,7 +263,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: DevSpecOps/forgottenvaultkeys@v1.2.0
+      - uses: DevSpecOps/forgottenvaultkeys@v1.3.0
         with:
           scan-path: .
           sarif-file: fvk-results.sarif
@@ -259,7 +279,7 @@ The composite action installs the checked-out package with `pip install --no-dep
 ```yaml
 repos:
   - repo: https://github.com/DevSpecOps/forgottenvaultkeys
-    rev: v1.2.0
+    rev: v1.3.0
     hooks:
       - id: forgotten-vault-keys
 ```
