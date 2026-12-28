@@ -220,7 +220,7 @@ The audit ledger detects modified events and internal gaps while its local HMAC 
 
 See [Agent Guard Streaming and Audit Integrity](docs/agent-audit-integrity.md) and [Agent Security and Event Protocol](docs/agent-security.md) for the [versioned JSON Schema](fvk/schemas/fvk.agent-guard.event.v1.schema.json), threat model, adapter contract and measured local overhead. The 25-payload microbenchmark measured about 11.7 ms per full guard inspection on the MacBook Pro i9-backed container; see [benchmark results](docs/benchmarks/fvk-agent-guard-hyperfine.json).
 
-### MCP stdio bridge and policy profiles (v1.5)
+### MCP stdio bridge and policy profiles (v1.6)
 
 ```bash
 fvk mcp-proxy --root . --agent codex --profile read_only -- python -m example_mcp_server
@@ -229,9 +229,11 @@ fvk mcp-proxy --root . --agent codex --profile read_only -- python -m example_mc
 fvk agent-guard verify --json
 fvk agent-guard report --json
 fvk agent-guard export --out /secure/audit/agent-guard.jsonl --policy-out /secure/audit/mcp-policy.jsonl
+fvk agent-guard policy-verify-chain --root . \
+  --segment /secure/audit/mcp-policy-000001.jsonl /secure/audit/mcp-policy-000001.checkpoint.json
 ```
 
-The SDK-free stdio bridge checks MCP `tools/call` arguments before forwarding and results before returning them. Named `.fvk.toml` profiles apply agent/tool allow/deny patterns and per-stage enforcement modes. Decisions are recorded in a separate HMAC-chained policy ledger; it stores only a keyed tool-name digest and safe metadata, never tool arguments or results. FVK keeps protocol messages on stdout and diagnostics on stderr. See [MCP stdio Proxy and Policy Profiles](docs/mcp-proxy.md) for the full protocol, configuration and security contract.
+The SDK-free stdio bridge checks MCP `tools/call` arguments before forwarding and results before returning them. Named `.fvk.toml` profiles apply agent/tool allow/deny patterns and per-stage enforcement modes. Decisions are recorded in a separate HMAC-chained policy ledger; it stores only a keyed tool-name digest and safe metadata, never tool arguments or results. v1.6 adds signed segment anchors/checkpoints, crash-recoverable archival, automatic fail-closed rotation to an operator-provisioned external directory and whole-history chain verification. Existing v1.5 event records remain unchanged; archives are never auto-deleted. See [MCP stdio Proxy and Policy Profiles](docs/mcp-proxy.md) and [MCP Policy Ledger Lifecycle](docs/policy-ledger-lifecycle.md) for the operational and security contract.
 
 ## Incremental Git scanning
 
@@ -260,7 +262,7 @@ SARIF uses version `2.1.0` and repository-relative artifact paths. Finding snipp
 
 ## GitHub Action
 
-The latest public action reference remains `v1.1.0`; intermediate versions `v1.2.0`–`v1.5.0` are internal milestones and are not published as separate tags. The public action reference advances at the next major checkpoint (`v2.0.0`).
+The latest public action reference remains `v1.1.0`; intermediate versions `v1.2.0`–`v1.6.0` are internal milestones and are not published as separate tags. The public action reference advances at the next major checkpoint (`v2.0.0`).
 
 ```yaml
 name: Secret Scan

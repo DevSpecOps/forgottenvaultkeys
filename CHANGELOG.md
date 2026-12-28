@@ -2,6 +2,24 @@
 
 All notable changes to ForgottenVaultKeys are documented here.
 
+## [1.6.0] — 2026-12-28
+
+### Added
+
+- Signed MCP policy segment anchors, external checkpoints and write-ahead rotation transactions; the v1.5 `fvk.agent-mcp-policy.event.v1` event schema remains unchanged.
+- Verified MCP policy archive/rotation with a retained recovery copy and crash recovery that completes a valid external archive pair or restores the authenticated active source; unexpected states fail closed.
+- Optional automatic policy-ledger archival via an operator-provisioned absolute `agent_guard.policy_archive_dir`; no archive is automatically deleted, and unavailable/unsafe storage blocks the pending tool call.
+- Public Python APIs and CLI commands for MCP policy checkpoint, archive, checkpoint verification and complete chronological archive-chain verification.
+- Policy export now writes a signed companion checkpoint, and reports distinguish active-segment counts from the global total.
+- JSON Schemas for MCP policy anchors, checkpoints and rotation transactions, plus legacy v1.5 zero-anchor compatibility and concurrent append/recovery tests.
+
+### Security and compatibility notes
+
+- A legacy v1.5 policy ledger is read and appended as the original zero-based HMAC chain; no event records are rewritten. The first v1.6 rotation establishes a signed segment anchor. Earlier v1.5 manual resets remain separate chains.
+- Each active/archive segment is capped at 16 MiB. Automatic rotation requires an existing absolute external archive directory; without it the policy append continues to fail closed. FVK never prunes retained archives.
+- Archive sets must be retained in chronological order with their matching checkpoints and key backup. A local HMAC is not remote immutability, and the verifier cannot discover an archive omitted by the operator.
+- Runtime dependencies remain empty, Python >=3.9, and v1.6.0 is an internal milestone with no individual tag or publication.
+
 ## [1.5.0] — 2026-12-28
 
 ### Added

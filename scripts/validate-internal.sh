@@ -56,6 +56,7 @@ wheel = Path(sys.argv[1])
 with ZipFile(wheel) as archive:
     metadata_name = next(name for name in archive.namelist() if name.endswith(".dist-info/METADATA"))
     metadata = Parser().parsestr(archive.read(metadata_name).decode("utf-8"))
+    assert metadata.get("Version") == "1.6.0", metadata.get("Version")
     assert metadata.get("Requires-Python") == ">=3.9", metadata.get("Requires-Python")
     assert not metadata.get_all("Requires-Dist", []), metadata.get_all("Requires-Dist", [])
     assert "fvk/agent_adapter.py" in archive.namelist()
@@ -63,6 +64,9 @@ with ZipFile(wheel) as archive:
     assert "fvk/agent_policy.py" in archive.namelist()
     assert "fvk/mcp_proxy.py" in archive.namelist()
     assert "fvk/schemas/fvk.agent-mcp-policy.event.v1.schema.json" in archive.namelist()
+    assert "fvk/schemas/fvk.agent-mcp-policy.anchor.v1.schema.json" in archive.namelist()
+    assert "fvk/schemas/fvk.agent-mcp-policy.checkpoint.v1.schema.json" in archive.namelist()
+    assert "fvk/schemas/fvk.agent-mcp-policy.rotation.v1.schema.json" in archive.namelist()
     print("Wheel metadata:", metadata.get("Version"), "Python", metadata.get("Requires-Python"), "runtime dependencies: []")
 PY
 
@@ -87,14 +91,22 @@ import tempfile
 from pathlib import Path
 
 import fvk
-from fvk import AgentGuardAdapter, run_stdio_proxy, verify_mcp_tool_policy_log
+from fvk import (
+    AgentGuardAdapter,
+    archive_mcp_policy_log,
+    run_stdio_proxy,
+    verify_mcp_policy_archive_chain,
+    verify_mcp_policy_checkpoint,
+    verify_mcp_tool_policy_log,
+)
+from fvk.agent_policy import record_mcp_tool_policy_decision
 from fvk.agent_guard import (
     archive_agent_audit_log,
     verify_agent_audit_checkpoint,
     verify_agent_audit_log,
 )
 
-assert fvk.__version__
+assert fvk.__version__ == "1.6.0", fvk.__version__
 with tempfile.TemporaryDirectory() as temp:
     root = Path(temp)
     guard = AgentGuardAdapter(project_root=root, agent_id="internal-gate", session_id="smoke")
@@ -149,7 +161,7 @@ with tempfile.TemporaryDirectory() as proxy_temp:
         "_meta": {
             "io.modelcontextprotocol/protocolVersion": "2026-07-28",
             "io.modelcontextprotocol/clientCapabilities": {},
-            "io.modelcontextprotocol/clientInfo": {"name": "FVK", "version": "1.5.0"},
+            "io.modelcontextprotocol/clientInfo": {"name": "FVK", "version": "1.6.0"},
         },
         "params": {"name": "read_file", "arguments": {"path": "README.md"}},
     }
@@ -183,7 +195,22 @@ with tempfile.TemporaryDirectory() as proxy_temp:
     assert proxy_response["result"]["content"][0]["text"] == "safe"
     policy_report = verify_mcp_tool_policy_log(proxy_root)
     assert policy_report["valid"] and policy_report["allow"] == 1, policy_report
-    print("Installed-wheel MCP stdio proxy + policy audit smoke: PASS")
+
+    tmp_root = Path(os.environ["TMP_ROOT"])
+    policy_archive = tmp_root / ("mcp-policy-" + str(os.getpid()) + ".jsonl")
+    policy_checkpoint = tmp_root / ("mcp-policy-" + str(os.getpid()) + ".checkpoint.json")
+    rotated = archive_mcp_policy_log(proxy_root, policy_archive, policy_checkpoint)
+    assert rotated["valid"] and rotated["archived_events"] == 1, rotated
+    assert verify_mcp_policy_checkpoint(proxy_root, policy_checkpoint, policy_archive)["valid"]
+    record_mcp_tool_policy_decision(
+        proxy_root, "wheel-smoke", "after-rotation", "default", "read_file", "allow", "profile_allow"
+    )
+    policy_report = verify_mcp_tool_policy_log(proxy_root)
+    assert policy_report["valid"] and policy_report["active_events"] == 1, policy_report
+    assert policy_report["total_events"] == 2, policy_report
+    chain = verify_mcp_policy_archive_chain(proxy_root, ((policy_archive, policy_checkpoint),))
+    assert chain["valid"] and chain["archived_events"] == 1 and chain["total_events"] == 2, chain
+    print("Installed-wheel MCP stdio proxy + policy checkpoint/archive/chain smoke: PASS")
 print("Installed-wheel sync/async stream + HMAC checkpoint/archive smoke: PASS")
 PY
 done

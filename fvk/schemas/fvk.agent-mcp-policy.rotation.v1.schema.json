@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/DevSpecOps/forgottenvaultkeys/blob/main/fvk/schemas/fvk.agent-mcp-policy.rotation.v1.schema.json",
+  "title": "ForgottenVaultKeys MCP Policy Rotation Transaction v1",
+  "description": "Signed write-ahead transaction describing a fail-closed rotation from one authenticated MCP policy segment to the next.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "schema_version",
+    "old_ledger_sha256",
+    "old_anchor",
+    "new_anchor",
+    "archive_path",
+    "checkpoint_path",
+    "transaction_hmac_sha256"
+  ],
+  "properties": {
+    "schema": {
+      "const": "fvk.agent-mcp-policy.rotation.v1"
+    },
+    "schema_version": {
+      "const": 1
+    },
+    "old_ledger_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "old_anchor": {
+      "$ref": "fvk.agent-mcp-policy.anchor.v1.schema.json"
+    },
+    "new_anchor": {
+      "$ref": "fvk.agent-mcp-policy.anchor.v1.schema.json"
+    },
+    "archive_path": {
+      "type": "string",
+      "minLength": 1
+    },
+    "checkpoint_path": {
+      "type": "string",
+      "minLength": 1
+    },
+    "transaction_hmac_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  }
+}

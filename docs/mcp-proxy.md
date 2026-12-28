@@ -67,26 +67,71 @@ Profile `mode` overrides the global Agent Guard mode. `tool_arguments_mode` and 
 
 A profile may lower `max_payload_bytes`, never raise it above the global Agent Guard limit. The limit applies to a whole scanned payload and to bounded stderr buffering. Profile names and values are validated strictly; unknown keys, duplicate patterns, malformed patterns, invalid modes, empty agent matchers, invalid defaults and excessive limits fail startup before the upstream process is launched.
 
-## Audit, report and export
+## Audit, export and MCP policy-ledger lifecycle (v1.6)
 
-Agent payload findings continue to use the unchanged `fvk.agent-guard.event.v1` ledger. MCP allow/deny decisions are recorded in a separate HMAC-chained `fvk.agent-mcp-policy.event.v1` JSONL ledger at `.fvk-cache/agent-mcp-policy.jsonl`.
+Agent Guard findings continue to use the unchanged `fvk.agent-guard.event.v1` ledger. MCP allow/deny decisions remain in the separate `fvk.agent-mcp-policy.event.v1` JSONL ledger at `.fvk-cache/agent-mcp-policy.jsonl`. The event schema is unchanged from v1.5: each record contains safe agent/session/profile labels, a fixed decision/reason, a keyed HMAC of the tool name, and the previous/current event HMAC. Tool names, argument keys/values, result content, secret snippets and raw payloads are never stored.
 
-The policy ledger is initialized only after the core Agent Guard audit key and event ledger exist. It records the profile, safe agent/session labels, allow/deny decision, a fixed reason code and a keyed HMAC of the tool name. It does not record tool names, argument keys/values, result content, secret snippets or payloads. The HMAC chain is verified before every append. The active policy ledger is capped at 16 MiB; once full or invalid, FVK fails closed and stops forwarding new tools/call requests until an administrator exports and securely preserves the ledger and performs a controlled maintenance reset. This release has no automated policy-ledger rotation: a manual reset starts a new, separate HMAC chain, so preserve the preceding export as an independent segment. A local HMAC chain detects edits and reordering of the events that remain, but cannot independently prove that a valid tail or the entire local ledger was not deleted. Absence of the local file can mean either that no decision has ever been recorded or that local history was removed. Export verified copies to independently controlled storage regularly; that off-host copy is the retention reference. If an allow decision cannot be durably recorded, FVK does not forward the tool call. A denied call remains denied even if the secondary policy ledger is unavailable.
+v1.6 adds a separate policy-ledger lifecycle. Signed local anchors preserve the global event count and terminal HMAC between active segments; signed external checkpoints bind each segment to its exact byte length, SHA-256 digest, event count and HMAC boundary. A signed write-ahead rotation journal plus a bounded recovery copy allow the next verification/append to complete or roll back an interrupted rotation. The metadata formats have their own schemas:
 
-```bash
-# Verify both active HMAC ledgers.
-fvk agent-guard verify --json
+- [MCP policy anchor](../fvk/schemas/fvk.agent-mcp-policy.anchor.v1.schema.json)
+- [MCP policy checkpoint](../fvk/schemas/fvk.agent-mcp-policy.checkpoint.v1.schema.json)
+- [MCP policy rotation transaction](../fvk/schemas/fvk.agent-mcp-policy.rotation.v1.schema.json)
 
-# Produce payload-free aggregate counts by stage, decision, rule and profile.
-fvk agent-guard report --json
+The active ledger remains capped at 16 MiB. To enable automatic archival before an append would exceed that limit, provision an existing directory outside the project root and configure its absolute path:
 
-# Export the verified active event and policy ledgers outside .fvk-cache.
-fvk agent-guard export \
-  --out /secure/audit/agent-guard.jsonl \
-  --policy-out /secure/audit/mcp-policy.jsonl
+```toml
+[agent_guard]
+mode = "block"
+max_payload_bytes = 1000000
+policy_archive_dir = "/secure/audit/mcp-policy"
 ```
 
-The export operation verifies both source ledgers before writing either destination. Output paths must be outside `.fvk-cache`; existing files are not overwritten unless `--force` is used. Export is a verified copy, not an automatic rotation: it does not truncate or reset the active ledger. Keep exported files protected as security metadata even though raw payloads are absent. The two event schemas are independent; the MCP policy ledger does not alter the v1 Agent Guard event schema.
+The directory must already exist, must not be a symlink, and must be outside the project. FVK does not create it, rotate or delete old archives, or enforce external filesystem retention. Archived JSONL and checkpoint files are written with owner-only permissions where supported. Protect the directory and its parent permissions as operator-controlled security state. When the active ledger would exceed 16 MiB, FVK writes and verifies the archive/checkpoint pair, journals the rotation, preserves a local recovery copy, starts a new active segment linked to the preceding HMAC, verifies the result, and only then appends the pending allow/deny decision. If the archive directory is absent, unavailable, full, unsafe, or any verification/recovery step fails, FVK fails closed and does not forward the tool call. Without `policy_archive_dir`, the previous behavior remains: an append that would exceed the limit is rejected until the operator archives the active segment manually.
+
+Manual lifecycle commands:
+
+```bash
+# Create a signed checkpoint for the current active segment without rotating it.
+fvk agent-guard policy-checkpoint --root . \
+  --out /secure/audit/mcp-policy-current.checkpoint.json
+
+# Archive and rotate the active policy segment. Both destinations must be new files.
+fvk agent-guard policy-archive --root . \
+  --out /secure/audit/mcp-policy-segment-000001.jsonl \
+  --checkpoint /secure/audit/mcp-policy-segment-000001.checkpoint.json
+
+# Verify one archived segment against its signed checkpoint.
+fvk agent-guard policy-verify-checkpoint --root . \
+  --checkpoint /secure/audit/mcp-policy-segment-000001.checkpoint.json \
+  --ledger /secure/audit/mcp-policy-segment-000001.jsonl
+
+# Verify the newest periodic checkpoint against the live active ledger.
+# This detects valid-tail truncation below that saved snapshot.
+fvk agent-guard policy-verify-checkpoint --root . \
+  --checkpoint /secure/audit/mcp-policy-latest.checkpoint.json
+
+# Verify the complete ordered archive set and its active continuation.
+# Repeat --segment in chronological order, oldest first.
+fvk agent-guard policy-verify-chain --root . \
+  --segment /secure/audit/mcp-policy-segment-000001.jsonl /secure/audit/mcp-policy-segment-000001.checkpoint.json \
+  --segment /secure/audit/mcp-policy-segment-000002.jsonl /secure/audit/mcp-policy-segment-000002.checkpoint.json
+
+# Verify both active ledgers and produce a payload-free summary.
+fvk agent-guard verify --json
+fvk agent-guard report --json
+
+# Export active ledgers outside .fvk-cache. --policy-out also writes
+# <policy-out>.checkpoint.json (or use --policy-checkpoint-out explicitly).
+fvk agent-guard export \
+  --out /secure/audit/agent-guard.jsonl \
+  --policy-out /secure/audit/mcp-policy-active.jsonl
+```
+
+`policy-verify-chain` requires a complete segment sequence beginning at the zero anchor, with each checkpoint's starting event count, event ID and HMAC matching the preceding checkpoint's terminal boundary. It also checks that the current signed local anchor continues the last archived checkpoint and verifies the active ledger. Supplying segments out of order, omitting a segment, substituting a checkpoint, or changing archive bytes fails verification. A legacy v1.5 ledger without an anchor is treated as one zero-based segment; its events remain appendable and its first v1.6 rotation establishes the signed anchor without rewriting the existing event records. Any v1.5 administrator resets that created independent chains before v1.6 remain independent histories and cannot be retroactively linked.
+
+`fvk agent-guard verify` reports the active MCP segment count and global `total_events`. `report` contains payload-free aggregates for the active segment; archived decisions are validated by `policy-verify-chain` but their per-profile/reason counts are not merged into the active report. Export verifies both source ledgers before writing. When `--policy-out` is supplied, it also writes a signed checkpoint for the active policy segment; with `--force`, it attempts to restore the previous output set if any replacement fails. Export is a verified copy, not a rotation.
+
+The archive/checkpoint pairs are security metadata and must be retained together, in chronological order, along with access to the matching Agent Guard key. A local HMAC proves integrity relative to that key; it is not remote immutability. A same-OS-user attacker who can read the key and replace local state may be able to forge local metadata. Store the archive set and key backup independently of the agent's security context, preferably off-host or in immutable/append-only storage. FVK never automatically deletes archived segments. A periodic active-segment checkpoint must also be retained independently: without one, a local HMAC chain cannot detect removal of valid trailing events from the active segment. `policy-verify-checkpoint` without `--ledger` compares a saved checkpoint to the live active ledger prefix. If the key is lost, the HMAC chain cannot be verified; do not generate a replacement key and treat it as the old one.
 
 ## Trust model and limitations
 

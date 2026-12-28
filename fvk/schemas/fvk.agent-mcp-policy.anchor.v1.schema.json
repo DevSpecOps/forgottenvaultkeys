@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/DevSpecOps/forgottenvaultkeys/blob/main/fvk/schemas/fvk.agent-mcp-policy.anchor.v1.schema.json",
+  "title": "ForgottenVaultKeys MCP Policy Segment Anchor v1",
+  "description": "Signed local boundary linking the active MCP policy segment to its verified preceding decision history.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "schema_version",
+    "event_count",
+    "last_event_id",
+    "last_event_hmac_sha256",
+    "anchor_hmac_sha256"
+  ],
+  "properties": {
+    "schema": {
+      "const": "fvk.agent-mcp-policy.anchor.v1"
+    },
+    "schema_version": {
+      "const": 1
+    },
+    "event_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "last_event_id": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[0-9a-f]{32}$"
+    },
+    "last_event_hmac_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "anchor_hmac_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  }
+}

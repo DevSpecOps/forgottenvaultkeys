@@ -499,7 +499,7 @@ def run_stdio_proxy(
             "_meta": {
                 _PROTOCOL_VERSION_KEY: CURRENT_MCP_VERSION,
                 "io.modelcontextprotocol/clientCapabilities": {},
-                "io.modelcontextprotocol/clientInfo": {"name": "ForgottenVaultKeys", "version": "1.5.0"},
+                "io.modelcontextprotocol/clientInfo": {"name": "ForgottenVaultKeys", "version": "1.6.0"},
             },
         }
         _write_process_input(upstream_stdin, _encode_message(request))
