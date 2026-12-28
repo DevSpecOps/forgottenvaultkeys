@@ -2,6 +2,23 @@
 
 All notable changes to ForgottenVaultKeys are documented here.
 
+## [1.8.0] — 2026-12-28
+
+### Added
+
+- MCP 2026-07-28 per-request metadata handling uses the standard `params._meta` location, including the startup `server/discover` capability probe; modern notifications use their separate optional `NotificationMetaObject` rather than request metadata.
+- Multi-round-trip request/response support for `prompts/get`, `resources/read` and `tools/call`, including structural validation of `InputRequiredResult`, supported `inputRequests` and capability-gated elicitation, sampling and roots requests. Elicitation messages, sampling system prompts, sampling content blocks and elicitation response content values are scanned as well.
+- Complete scanning of all string values in `inputResponses` at the corresponding request boundary for all three MRTR-capable methods, including form values and roots URIs; malformed response maps fail closed before upstream forwarding. Only the top-level transport `requestState` is opaque; nested user data with the same property name is scanned.
+- Opaque `requestState` handling: its string type is checked, but its contents are neither inspected nor modified; it is forwarded unchanged on retries and preserved unchanged in `InputRequiredResult` responses. Standalone server-initiated JSON-RPC requests are suppressed for modern peers; legacy forwarding remains for compatibility.
+- Regression coverage for metadata placement, discovery metadata, request/response state opacity, input-response secret blocking, capability mismatches and legacy compatibility.
+
+### Security and compatibility notes
+
+- Legacy MCP `2025-11-25` initialize sessions retain their legacy message and result shapes. MRTR-only parameters/results are rejected for legacy peers rather than being silently reinterpreted. Modern `CallToolResult.isError` remains optional as defined by the schema.
+- `InputRequiredResult` is accepted only for `prompts/get`, `resources/read` and `tools/call`. `inputRequests` are restricted to `elicitation/create`, `sampling/createMessage` and `roots/list`, and require the matching capability in that request's `params._meta`.
+- `requestState` is server-owned opaque state, not content for secret detection. It is structurally checked as a string and passed through byte-for-byte at the JSON value level; it is intentionally excluded from Agent Guard payload inspection.
+- Python >=3.9, zero runtime dependencies, existing detector behavior and all platform/test gates are preserved. Version 1.8.0 remains an intermediate milestone and is not individually tagged or published.
+
 ## [1.7.0] — 2026-12-28
 
 ### Added

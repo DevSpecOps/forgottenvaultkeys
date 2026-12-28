@@ -1,5 +1,5 @@
 """
-ForgottenVaultKeys (fvk) v1.7.0 — Zero-dependency secret scanner, ML bigram
+ForgottenVaultKeys (fvk) v1.8.0 — Zero-dependency secret scanner, ML bigram
 false-positive suppressor, AST blast-radius analyzer, runtime vault injector,
 and cryptographic commit shield.
 """

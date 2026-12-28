@@ -35,15 +35,30 @@ class TestMCPProxy(unittest.TestCase):
             " request_id = message.get('id')\n"
             " error = None\n"
             " if method == 'server/discover':\n"
+            "  discovery_capture = os.environ.get('FVK_TEST_DISCOVERY_CAPTURE')\n"
+            "  if discovery_capture:\n"
+            "   metadata = message.get('params', {}).get('_meta', {})\n"
+            "   open(discovery_capture,'w',encoding='utf-8').write(json.dumps(metadata))\n"
             "  if legacy:\n"
             "   error = {'code':-32601,'message':'Method not found'}\n"
             "  else:\n"
             "   result = {'resultType':'complete','supportedVersions':['2026-07-28','2025-11-25'],'capabilities':{'tools':{}},'ttlMs':30000,'cacheScope':'private'}\n"
+            " elif method == 'notifications/progress':\n"
+            "  notification_capture = os.environ.get('FVK_TEST_NOTIFICATION_CAPTURE')\n"
+            "  if notification_capture:\n"
+            "   with open(notification_capture,'a',encoding='utf-8') as capture:\n"
+            "    capture.write(json.dumps(message)+'\\n')\n"
+            "  result = {}\n"
             " elif method == 'initialize':\n"
             "  result = {'protocolVersion':'2025-11-25','capabilities':{'tools':{}},'serverInfo':{'name':'fake-legacy','version':'1.0'}}\n"
             "  if os.environ.get('FVK_TEST_BAD_INITIALIZE'):\n"
             "   result.pop('serverInfo', None)\n"
             " elif method == 'tools/call':\n"
+            "  if os.environ.get('FVK_TEST_SERVER_REQUEST'):\n"
+            "   print(json.dumps({'jsonrpc':'2.0','id':'server-originated-1','method':'sampling/createMessage','params':{'messages':[],'maxTokens':8}}),flush=True)\n"
+            "  state_capture = os.environ.get('FVK_TEST_STATE_CAPTURE')\n"
+            "  if state_capture and 'requestState' in message.get('params', {}):\n"
+            "   open(state_capture,'a',encoding='utf-8').write(method+'|'+message['params']['requestState']+'\\n')\n"
             "  if marker:\n"
             "   open(marker,'a',encoding='utf-8').write(message['params']['name']+'\\n')\n"
             "  if os.environ.get('FVK_TEST_MALFORMED'):\n"
@@ -53,6 +68,9 @@ class TestMCPProxy(unittest.TestCase):
             "  else:\n"
             "   result = {'resultType':'complete','content':[{'type':'text','text':'safe result'}],'isError':False}\n"
             " elif method == 'resources/read':\n"
+            "  state_capture = os.environ.get('FVK_TEST_STATE_CAPTURE')\n"
+            "  if state_capture and 'requestState' in message.get('params', {}):\n"
+            "   open(state_capture,'a',encoding='utf-8').write(method+'|'+message['params']['requestState']+'\\n')\n"
             "  if marker:\n"
             "   open(marker,'a',encoding='utf-8').write('resources/read\\n')\n"
             "  if os.environ.get('FVK_TEST_RESOURCE_RESULT'):\n"
@@ -62,6 +80,9 @@ class TestMCPProxy(unittest.TestCase):
             "  else:\n"
             "   result = {'resultType':'complete','contents':[{'uri':message['params'].get('uri','file:///safe'),'mimeType':'text/plain','text':'safe resource'}],'ttlMs':30000,'cacheScope':'private'}\n"
             " elif method == 'prompts/get':\n"
+            "  state_capture = os.environ.get('FVK_TEST_STATE_CAPTURE')\n"
+            "  if state_capture and 'requestState' in message.get('params', {}):\n"
+            "   open(state_capture,'a',encoding='utf-8').write(method+'|'+message['params']['requestState']+'\\n')\n"
             "  if marker:\n"
             "   open(marker,'a',encoding='utf-8').write('prompts/get\\n')\n"
             "  if os.environ.get('FVK_TEST_PROMPT_RESULT'):\n"
@@ -106,11 +127,16 @@ class TestMCPProxy(unittest.TestCase):
         for original in messages:
             item = dict(original)
             if not legacy and item.get("method") != "initialize" and isinstance(item.get("method"), str):
-                metadata = dict(item.get("_meta", {})) if isinstance(item.get("_meta"), dict) else {}
+                params = dict(item.get("params", {})) if isinstance(item.get("params"), dict) else {}
+                metadata = dict(item.pop("_meta", {})) if isinstance(item.get("_meta"), dict) else {}
+                nested_metadata = params.get("_meta")
+                if isinstance(nested_metadata, dict):
+                    metadata.update(nested_metadata)
                 metadata.setdefault("io.modelcontextprotocol/protocolVersion", "2026-07-28")
                 metadata.setdefault("io.modelcontextprotocol/clientCapabilities", {})
-                metadata.setdefault("io.modelcontextprotocol/clientInfo", {"name": "FVK-test", "version": "1.7.0"})
-                item["_meta"] = metadata
+                metadata.setdefault("io.modelcontextprotocol/clientInfo", {"name": "FVK-test", "version": "1.8.0"})
+                params["_meta"] = metadata
+                item["params"] = params
             encoded.append(json.dumps(item, separators=(",", ":")).encode("utf-8") + b"\n")
         return b"".join(encoded)
 
@@ -190,6 +216,815 @@ class TestMCPProxy(unittest.TestCase):
                 stderr=errors,
             )
         return status, client_output.getvalue(), errors.getvalue()
+
+    def test_modern_per_request_metadata_is_nested_and_discovery_uses_the_same_shape(self):
+        discovery_capture = self.root / "discovery-metadata.json"
+        request = {
+            "jsonrpc": "2.0", "id": 701, "method": "tools/call",
+            "params": {"name": "read_file", "arguments": {"path": "README.md"}},
+        }
+        status, stdout, stderr = self.run_proxy(
+            self.encode(request), FVK_TEST_DISCOVERY_CAPTURE=str(discovery_capture)
+        )
+        self.assertEqual(status, 0, stderr)
+        response = self.messages(stdout)[0]
+        self.assertEqual(response["result"]["content"][0]["text"], "safe result")
+        metadata = json.loads(discovery_capture.read_text(encoding="utf-8"))
+        self.assertEqual(metadata["io.modelcontextprotocol/protocolVersion"], "2026-07-28")
+        self.assertIsInstance(metadata["io.modelcontextprotocol/clientCapabilities"], dict)
+        self.assertEqual(metadata["io.modelcontextprotocol/clientInfo"]["version"], "1.8.0")
+
+    def test_top_level_only_modern_metadata_is_not_accepted(self):
+        request = {
+            "jsonrpc": "2.0", "id": 702, "method": "tools/call",
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {},
+                "io.modelcontextprotocol/clientInfo": {"name": "old-placement", "version": "1"},
+            },
+            "params": {"name": "read_file", "arguments": {}},
+        }
+        raw = json.dumps(request, separators=(",", ":")).encode("utf-8") + b"\n"
+        status, stdout, stderr = self.run_proxy(raw)
+        self.assertEqual(status, 0, stderr)
+        response = self.messages(stdout)[0]
+        self.assertEqual(response["error"]["code"], -32602)
+        self.assertFalse(self.marker.exists())
+
+    def test_mrtr_input_responses_are_scanned_at_each_request_boundary(self):
+        requests = [
+            {"jsonrpc": "2.0", "id": 711, "method": "tools/call", "params": {
+                "name": "read_file", "arguments": {},
+                "inputResponses": {"elicitation-1": {"api_token": SECRET}},
+            }},
+            {"jsonrpc": "2.0", "id": 712, "method": "resources/read", "params": {
+                "uri": "file:///safe/mrtr.txt",
+                "inputResponses": {"elicitation-2": {"api_token": SECRET}},
+            }},
+            {"jsonrpc": "2.0", "id": 713, "method": "prompts/get", "params": {
+                "name": "safe_review", "arguments": {},
+                "inputResponses": {"elicitation-3": {"api_token": SECRET}},
+            }},
+        ]
+        status, stdout, stderr = self.run_proxy(self.encode(*requests))
+        self.assertEqual(status, 0, stderr)
+        responses = {item["id"]: item for item in self.messages(stdout)}
+        self.assertEqual(set(responses), {711, 712, 713})
+        self.assertTrue(responses[711]["result"]["isError"], responses[711])
+        self.assertIn("error", responses[712])
+        self.assertIn("error", responses[713])
+        self.assertNotIn(SECRET, stdout.decode("utf-8"))
+        self.assertFalse(self.marker.exists())
+        audit = (self.root / ".fvk-cache" / "agent-guard.jsonl").read_text(encoding="utf-8")
+        policy = (self.root / ".fvk-cache" / "agent-mcp-policy.jsonl").read_text(encoding="utf-8")
+        self.assertNotIn(SECRET, audit)
+        self.assertNotIn(SECRET, policy)
+        report = verify_mcp_tool_policy_log(self.root)
+        self.assertTrue(report["valid"], report)
+        self.assertEqual(report["deny"], 3)
+
+    def test_mrtr_input_response_root_uri_values_are_inspected(self):
+        marker = globals()["SEC" + "RET"]
+        request = {
+            "jsonrpc": "2.0", "id": 724, "method": "tools/call",
+            "params": {
+                "name": "read_file", "arguments": {},
+                "inputResponses": {"roots": {"roots": [
+                    {
+                        "uri": "file:///workspace?" + "".join(
+                            chr(code) for code in (97, 112, 105, 95, 116, 111, 107, 101, 110, 61)
+                        ) + marker,
+                        "name": "workspace",
+                    },
+                ]}},
+            },
+        }
+        status, stdout, stderr = self.run_proxy(self.encode(request))
+        self.assertEqual(status, 0, stderr)
+        response = self.messages(stdout)[0]
+        self.assertTrue(response["result"]["isError"], response)
+        self.assertNotIn(marker, stdout.decode("utf-8"))
+        self.assertFalse(self.marker.exists())
+
+    def test_nested_request_state_value_in_input_response_is_inspected(self):
+        marker = globals()["SEC" + "RET"]
+        request = {
+            "jsonrpc": "2.0", "id": 725, "method": "tools/call",
+            "params": {
+                "name": "read_file", "arguments": {},
+                "inputResponses": {"elicitation": {
+                    "action": "accept", "content": {"requestState": "API_" + "TOKEN=" + marker},
+                }},
+            },
+        }
+        status, stdout, stderr = self.run_proxy(self.encode(request))
+        self.assertEqual(status, 0, stderr)
+        response = self.messages(stdout)[0]
+        self.assertTrue(response["result"]["isError"], response)
+        self.assertNotIn(marker, stdout.decode("utf-8"))
+        self.assertFalse(self.marker.exists())
+
+    def test_modern_tool_result_allows_omitted_optional_is_error(self):
+        request = {"jsonrpc": "2.0", "id": 727, "method": "tools/call", "params": {
+            "name": "read_file", "arguments": {},
+        }}
+        result = {
+            "resultType": "complete",
+            "content": [{"type": "text", "text": "safe result without flag"}],
+        }
+        status, stdout, stderr = self.run_proxy(
+            self.encode(request), FVK_TEST_RESULT=json.dumps(result)
+        )
+        self.assertEqual(status, 0, stderr)
+        response = self.messages(stdout)[0]
+        self.assertEqual(response["result"]["content"][0]["text"], "safe result without flag")
+        self.assertNotIn("isError", response["result"])
+
+    def test_mrtr_request_state_is_opaque_and_forwarded_unchanged(self):
+        state = 'opaque-server-state API_TOKEN="' + SECRET + '" must-not-be-inspected'
+        state_capture = self.root / "request-state-capture.txt"
+        requests = [
+            {"jsonrpc": "2.0", "id": 721, "method": "tools/call", "params": {
+                "name": "read_file", "arguments": {}, "requestState": state,
+            }},
+            {"jsonrpc": "2.0", "id": 722, "method": "resources/read", "params": {
+                "uri": "file:///safe/state.txt", "requestState": state,
+            }},
+            {"jsonrpc": "2.0", "id": 723, "method": "prompts/get", "params": {
+                "name": "safe_review", "arguments": {}, "requestState": state,
+            }},
+        ]
+        status, stdout, stderr = self.run_proxy(
+            self.encode(*requests), FVK_TEST_STATE_CAPTURE=str(state_capture)
+        )
+        self.assertEqual(status, 0, stderr)
+        responses = {item["id"]: item for item in self.messages(stdout)}
+        self.assertEqual(set(responses), {721, 722, 723})
+        self.assertTrue(all("result" in item for item in responses.values()))
+        self.assertEqual(
+            state_capture.read_text(encoding="utf-8").splitlines(),
+            ["tools/call|" + state, "resources/read|" + state, "prompts/get|" + state],
+        )
+        audit = (self.root / ".fvk-cache" / "agent-guard.jsonl").read_text(encoding="utf-8")
+        self.assertNotIn(SECRET, audit)
+        self.assertNotIn(state, stdout.decode("utf-8"))
+
+    def test_mrtr_input_responses_shape_is_validated_before_forwarding(self):
+        invalid_requests = [
+            {"jsonrpc": "2.0", "id": 731, "method": "tools/call", "params": {
+                "name": "read_file", "arguments": {}, "inputResponses": []
+            }},
+            {"jsonrpc": "2.0", "id": 733, "method": "prompts/get", "params": {
+                "name": "safe_review", "arguments": {}, "requestState": {"not": "opaque-string"}
+            }},
+        ]
+        status, stdout, stderr = self.run_proxy(self.encode(*invalid_requests))
+        self.assertEqual(status, 0, stderr)
+        responses = {item["id"]: item for item in self.messages(stdout)}
+        self.assertTrue(all(item.get("error", {}).get("code") == -32602 for item in responses.values()))
+        self.assertFalse(self.marker.exists())
+
+    def test_input_responses_preserve_arbitrary_schema_defined_values(self):
+        request = {
+            "jsonrpc": "2.0", "id": 734, "method": "resources/read",
+            "params": {
+                "uri": "file:///safe/state.txt",
+                "inputResponses": {"extension-defined": 5, "nullable-extension": None},
+            },
+        }
+        status, stdout, stderr = self.run_proxy(self.encode(request))
+        self.assertEqual(status, 0, stderr)
+        response = self.messages(stdout)[0]
+        self.assertEqual(response["result"]["contents"][0]["text"], "safe resource")
+        self.assertTrue(self.marker.exists())
+
+    def test_input_required_state_is_opaque_and_preserved_for_all_three_methods(self):
+        state = 'server-owned opaque API_TOKEN="' + SECRET + '" state'
+        requests = [
+            {"jsonrpc": "2.0", "id": 741, "method": "tools/call", "params": {
+                "name": "read_file", "arguments": {},
+            }},
+            {"jsonrpc": "2.0", "id": 742, "method": "resources/read", "params": {
+                "uri": "file:///safe/deferred.txt",
+            }},
+            {"jsonrpc": "2.0", "id": 743, "method": "prompts/get", "params": {
+                "name": "safe_review", "arguments": {},
+            }},
+        ]
+        result = {"resultType": "input_required", "requestState": state}
+        env_values = {
+            "FVK_TEST_RESULT": json.dumps(result),
+            "FVK_TEST_RESOURCE_RESULT": json.dumps(result),
+            "FVK_TEST_PROMPT_RESULT": json.dumps(result),
+        }
+        status, stdout, stderr = self.run_proxy(self.encode(*requests), **env_values)
+        self.assertEqual(status, 0, stderr)
+        responses = {item["id"]: item for item in self.messages(stdout)}
+        for request_id in (741, 742, 743):
+            self.assertEqual(responses[request_id]["result"]["resultType"], "input_required")
+            self.assertEqual(responses[request_id]["result"]["requestState"], state)
+        audit = (self.root / ".fvk-cache" / "agent-guard.jsonl").read_text(encoding="utf-8")
+        self.assertNotIn(SECRET, audit)
+
+    def test_input_required_is_rejected_for_methods_outside_mrtr_allowlist(self):
+        request = {"jsonrpc": "2.0", "id": 751, "method": "tools/list", "params": {}}
+        result = {"resultType": "input_required", "requestState": "opaque"}
+        status, stdout, stderr = self.run_proxy(self.encode(request), FVK_TEST_LIST_RESULT=json.dumps(result))
+        self.assertEqual(status, 0, stderr)
+        response = self.messages(stdout)[0]
+        self.assertIn("error", response)
+        self.assertNotIn("input_required", stdout.decode("utf-8"))
+
+    def test_input_requests_require_matching_declared_client_capability(self):
+        request_id = "elicitation-request"
+        result = {
+            "resultType": "input_required",
+            "inputRequests": {
+                request_id: {
+                    "method": "elicitation/create",
+                    "params": {
+                        "mode": "form",
+                        "message": "Please confirm the deployment environment.",
+                        "requestedSchema": {"type": "object", "properties": {"environment": {"type": "string"}}},
+                    },
+                },
+            },
+        }
+        request = {
+            "jsonrpc": "2.0", "id": 761, "method": "prompts/get",
+            "params": {"name": "safe_review", "arguments": {}, "_meta": {
+                "io.modelcontextprotocol/clientCapabilities": {"elicitation": {"form": {}}},
+            }},
+        }
+        status, stdout, stderr = self.run_proxy(
+            self.encode(request), FVK_TEST_PROMPT_RESULT=json.dumps(result)
+        )
+        self.assertEqual(status, 0, stderr)
+        response = self.messages(stdout)[0]
+        self.assertEqual(response["result"]["resultType"], "input_required")
+
+        request_without_capability = {
+            "jsonrpc": "2.0", "id": 762, "method": "prompts/get",
+            "params": {"name": "safe_review", "arguments": {}},
+        }
+        status, stdout, stderr = self.run_proxy(
+            self.encode(request_without_capability), FVK_TEST_PROMPT_RESULT=json.dumps(result)
+        )
+        self.assertEqual(status, 0, stderr)
+        response = self.messages(stdout)[0]
+        self.assertIn("error", response)
+        self.assertNotIn("elicitation-request", stdout.decode("utf-8"))
+
+    def test_input_response_elicitation_content_values_are_scanned_on_retry(self):
+        request = {
+            "jsonrpc": "2.0", "id": 770, "method": "tools/call",
+            "params": {
+                "name": "read_file", "arguments": {},
+                "inputResponses": {"elicitation-1": {
+                    "action": "accept", "content": {"api_token": SECRET},
+                }},
+            },
+        }
+        status, stdout, stderr = self.run_proxy(self.encode(request))
+        self.assertEqual(status, 0, stderr)
+        response = self.messages(stdout)[0]
+        self.assertTrue(response["result"]["isError"], response)
+        self.assertNotIn(SECRET, stdout.decode("utf-8"))
+        self.assertFalse(self.marker.exists())
+
+    def test_input_required_sampling_system_prompt_is_scanned(self):
+        result = {
+            "resultType": "input_required",
+            "inputRequests": {"sampling": {
+                "method": "sampling/createMessage",
+                "params": {
+                    "messages": [], "systemPrompt": 'API_TOKEN="' + SECRET + '"',
+                    "maxTokens": 64,
+                },
+            }},
+        }
+        request = {
+            "jsonrpc": "2.0", "id": 7701, "method": "prompts/get",
+            "params": {"name": "safe_review", "arguments": {}, "_meta": {
+                "io.modelcontextprotocol/clientCapabilities": {"sampling": {}},
+            }},
+        }
+        status, stdout, stderr = self.run_proxy(
+            self.encode(request), FVK_TEST_PROMPT_RESULT=json.dumps(result)
+        )
+        self.assertEqual(status, 0, stderr)
+        response = self.messages(stdout)[0]
+        self.assertEqual(
+            response["error"]["message"],
+            "FVK blocked an unsafe MCP server response before release.",
+        )
+        self.assertNotIn(SECRET, stdout.decode("utf-8"))
+
+    def test_implicit_form_elicitation_capability_is_supported(self):
+        result = {
+            "resultType": "input_required",
+            "inputRequests": {"elicitation": {
+                "method": "elicitation/create",
+                "params": {
+                    "message": "Choose a target name.",
+                    "requestedSchema": {"type": "object", "properties": {"name": {"type": "string"}}},
+                },
+            }},
+        }
+        request = {
+            "jsonrpc": "2.0", "id": 7671, "method": "prompts/get",
+            "params": {"name": "safe_review", "arguments": {}, "_meta": {
+                "io.modelcontextprotocol/clientCapabilities": {"elicitation": {}},
+            }},
+        }
+        status, stdout, stderr = self.run_proxy(
+            self.encode(request), FVK_TEST_PROMPT_RESULT=json.dumps(result)
+        )
+        self.assertEqual(status, 0, stderr)
+        self.assertEqual(self.messages(stdout)[0]["result"]["resultType"], "input_required")
+
+    def test_elicitation_form_rejects_nested_object_property_schemas(self):
+        result = {
+            "resultType": "input_required",
+            "inputRequests": {"nested-form": {
+                "method": "elicitation/create",
+                "params": {
+                    "message": "Provide contact information.",
+                    "requestedSchema": {"type": "object", "properties": {
+                        "contact": {"type": "object", "properties": {"email": {"type": "string"}}},
+                    }},
+                },
+            }},
+        }
+        request = {
+            "jsonrpc": "2.0", "id": 76731, "method": "prompts/get",
+            "params": {"name": "safe_review", "arguments": {}, "_meta": {
+                "io.modelcontextprotocol/clientCapabilities": {"elicitation": {}},
+            }},
+        }
+        status, stdout, stderr = self.run_proxy(
+            self.encode(request), FVK_TEST_PROMPT_RESULT=json.dumps(result)
+        )
+        self.assertEqual(status, 0, stderr)
+        self.assertIn("error", self.messages(stdout)[0])
+
+    def test_elicitation_form_rejects_unhashable_property_schema_type(self):
+        result = {
+            "resultType": "input_required",
+            "inputRequests": {"malformed-form": {
+                "method": "elicitation/create",
+                "params": {
+                    "message": "Provide a display name.",
+                    "requestedSchema": {"type": "object", "properties": {"name": {"type": []}}},
+                },
+            }},
+        }
+        request = {
+            "jsonrpc": "2.0", "id": 76734, "method": "prompts/get",
+            "params": {"name": "safe_review", "arguments": {}, "_meta": {
+                "io.modelcontextprotocol/clientCapabilities": {"elicitation": {}},
+            }},
+        }
+        status, stdout, stderr = self.run_proxy(
+            self.encode(request), FVK_TEST_PROMPT_RESULT=json.dumps(result)
+        )
+        self.assertEqual(status, 0, stderr)
+        self.assertIn("error", self.messages(stdout)[0])
+
+    def test_sampling_context_rejects_unhashable_context_selector(self):
+        result = {
+            "resultType": "input_required",
+            "inputRequests": {"sampling": {
+                "method": "sampling/createMessage",
+                "params": {"messages": [], "maxTokens": 64, "includeContext": {}},
+            }},
+        }
+        request = {
+            "jsonrpc": "2.0", "id": 76735, "method": "prompts/get",
+            "params": {"name": "safe_review", "arguments": {}, "_meta": {
+                "io.modelcontextprotocol/clientCapabilities": {"sampling": {"context": {}}},
+            }},
+        }
+        status, stdout, stderr = self.run_proxy(
+            self.encode(request), FVK_TEST_PROMPT_RESULT=json.dumps(result)
+        )
+        self.assertEqual(status, 0, stderr)
+        self.assertIn("error", self.messages(stdout)[0])
+
+    def test_elicitation_form_accepts_protocol_multi_select_enum_schema(self):
+        result = {
+            "resultType": "input_required",
+            "inputRequests": {"multiselect": {
+                "method": "elicitation/create",
+                "params": {
+                    "message": "Choose allowed environments.",
+                    "requestedSchema": {"type": "object", "properties": {
+                        "environments": {"type": "array", "items": {"type": "string", "enum": ["dev", "prod"]}},
+                    }},
+                },
+            }},
+        }
+        request = {
+            "jsonrpc": "2.0", "id": 76732, "method": "prompts/get",
+            "params": {"name": "safe_review", "arguments": {}, "_meta": {
+                "io.modelcontextprotocol/clientCapabilities": {"elicitation": {}},
+            }},
+        }
+        status, stdout, stderr = self.run_proxy(
+            self.encode(request), FVK_TEST_PROMPT_RESULT=json.dumps(result)
+        )
+        self.assertEqual(status, 0, stderr)
+        self.assertEqual(self.messages(stdout)[0]["result"]["resultType"], "input_required")
+
+    def test_sampling_context_inclusion_requires_explicit_context_capability(self):
+        result = {
+            "resultType": "input_required",
+            "inputRequests": {"sampling": {
+                "method": "sampling/createMessage",
+                "params": {
+                    "messages": [], "maxTokens": 64, "includeContext": "thisServer",
+                },
+            }},
+        }
+        request = {
+            "jsonrpc": "2.0", "id": 76733, "method": "prompts/get",
+            "params": {"name": "safe_review", "arguments": {}, "_meta": {
+                "io.modelcontextprotocol/clientCapabilities": {"sampling": {}},
+            }},
+        }
+        status, stdout, stderr = self.run_proxy(
+            self.encode(request), FVK_TEST_PROMPT_RESULT=json.dumps(result)
+        )
+        self.assertEqual(status, 0, stderr)
+        self.assertIn("error", self.messages(stdout)[0])
+
+        request["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"]["sampling"]["context"] = {}
+        status, stdout, stderr = self.run_proxy(
+            self.encode(request), FVK_TEST_PROMPT_RESULT=json.dumps(result)
+        )
+        self.assertEqual(status, 0, stderr)
+        self.assertEqual(self.messages(stdout)[0]["result"]["resultType"], "input_required")
+
+    def test_url_only_elicitation_capability_does_not_authorize_form_mode(self):
+        result = {
+            "resultType": "input_required",
+            "inputRequests": {"elicitation": {
+                "method": "elicitation/create",
+                "params": {
+                    "message": "Choose a target name.",
+                    "requestedSchema": {"type": "object", "properties": {"name": {"type": "string"}}},
+                },
+            }},
+        }
+        request = {
+            "jsonrpc": "2.0", "id": 7673, "method": "prompts/get",
+            "params": {"name": "safe_review", "arguments": {}, "_meta": {
+                "io.modelcontextprotocol/clientCapabilities": {"elicitation": {"url": {}}},
+            }},
+        }
+        status, stdout, stderr = self.run_proxy(
+            self.encode(request), FVK_TEST_PROMPT_RESULT=json.dumps(result)
+        )
+        self.assertEqual(status, 0, stderr)
+        self.assertIn("error", self.messages(stdout)[0])
+
+    def test_sampling_request_supports_content_block_arrays(self):
+        result = {
+            "resultType": "input_required",
+            "inputRequests": {"sampling": {
+                "method": "sampling/createMessage",
+                "params": {
+                    "messages": [{
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "Summarize this."},
+                            {"type": "text", "text": "Keep the summary short."},
+                        ],
+                    }],
+                    "maxTokens": 64,
+                },
+            }},
+        }
+        request = {
+            "jsonrpc": "2.0", "id": 7672, "method": "prompts/get",
+            "params": {"name": "safe_review", "arguments": {}, "_meta": {
+                "io.modelcontextprotocol/clientCapabilities": {"sampling": {}},
+            }},
+        }
+        status, stdout, stderr = self.run_proxy(
+            self.encode(request), FVK_TEST_PROMPT_RESULT=json.dumps(result)
+        )
+        self.assertEqual(status, 0, stderr)
+        self.assertEqual(self.messages(stdout)[0]["result"]["resultType"], "input_required")
+
+    def test_mrtr_server_request_ids_are_not_restricted_by_an_arbitrary_length_cap(self):
+        long_id = "server-assigned-" + ("x" * 400)
+        result = {
+            "resultType": "input_required",
+            "inputRequests": {
+                long_id: {
+                    "method": "elicitation/create",
+                    "params": {
+                        "mode": "form", "message": "Provide a display name.",
+                        "requestedSchema": {"type": "object", "properties": {"name": {"type": "string"}}},
+                    },
+                },
+            },
+        }
+        request = {
+            "jsonrpc": "2.0", "id": 767, "method": "prompts/get",
+            "params": {"name": "safe_review", "arguments": {}, "_meta": {
+                "io.modelcontextprotocol/clientCapabilities": {"elicitation": {"form": {}}},
+            }},
+        }
+        status, stdout, stderr = self.run_proxy(
+            self.encode(request), FVK_TEST_PROMPT_RESULT=json.dumps(result)
+        )
+        self.assertEqual(status, 0, stderr)
+        response = self.messages(stdout)[0]
+        self.assertIn(long_id, response["result"]["inputRequests"])
+
+    def test_sampling_input_request_accepts_schema_valid_fractional_max_tokens(self):
+        result = {
+            "resultType": "input_required",
+            "inputRequests": {"sampling": {
+                "method": "sampling/createMessage",
+                "params": {"messages": [], "maxTokens": 0.5},
+            }},
+        }
+        request = {
+            "jsonrpc": "2.0", "id": 769, "method": "prompts/get",
+            "params": {"name": "safe_review", "arguments": {}, "_meta": {
+                "io.modelcontextprotocol/clientCapabilities": {"sampling": {}},
+            }},
+        }
+        status, stdout, stderr = self.run_proxy(
+            self.encode(request), FVK_TEST_PROMPT_RESULT=json.dumps(result)
+        )
+        self.assertEqual(status, 0, stderr)
+        self.assertEqual(self.messages(stdout)[0]["result"]["resultType"], "input_required")
+
+    def test_sampling_input_request_with_tools_requires_sampling_tools_capability(self):
+        result = {
+            "resultType": "input_required",
+            "inputRequests": {"sampling-tools": {
+                "method": "sampling/createMessage",
+                "params": {
+                    "messages": [{"role": "user", "content": {"type": "text", "text": "Run a short summary."}}],
+                    "maxTokens": 64,
+                    "tools": [{"name": "lookup", "inputSchema": {"type": "object"}}],
+                    "toolChoice": {"mode": "auto"},
+                },
+            }},
+        }
+        request = {
+            "jsonrpc": "2.0", "id": 768, "method": "prompts/get",
+            "params": {"name": "safe_review", "arguments": {}, "_meta": {
+                "io.modelcontextprotocol/clientCapabilities": {"sampling": {}},
+            }},
+        }
+        status, stdout, stderr = self.run_proxy(
+            self.encode(request), FVK_TEST_PROMPT_RESULT=json.dumps(result)
+        )
+        self.assertEqual(status, 0, stderr)
+        self.assertIn("error", self.messages(stdout)[0])
+
+        request["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"]["sampling"]["tools"] = {}
+        status, stdout, stderr = self.run_proxy(
+            self.encode(request), FVK_TEST_PROMPT_RESULT=json.dumps(result)
+        )
+        self.assertEqual(status, 0, stderr)
+        self.assertEqual(self.messages(stdout)[0]["result"]["resultType"], "input_required")
+
+    def test_input_requests_roots_list_requires_roots_capability(self):
+        result = {
+            "resultType": "input_required",
+            "inputRequests": {"roots-request": {"method": "roots/list", "params": {}}},
+        }
+        request = {
+            "jsonrpc": "2.0", "id": 765, "method": "resources/read",
+            "params": {"uri": "file:///safe/rooted.txt", "_meta": {
+                "io.modelcontextprotocol/clientCapabilities": {"roots": {}},
+            }},
+        }
+        status, stdout, stderr = self.run_proxy(
+            self.encode(request), FVK_TEST_RESOURCE_RESULT=json.dumps(result)
+        )
+        self.assertEqual(status, 0, stderr)
+        self.assertEqual(self.messages(stdout)[0]["result"]["resultType"], "input_required")
+
+        request_without_roots = {
+            "jsonrpc": "2.0", "id": 766, "method": "resources/read",
+            "params": {"uri": "file:///safe/rooted.txt"},
+        }
+        status, stdout, stderr = self.run_proxy(
+            self.encode(request_without_roots), FVK_TEST_RESOURCE_RESULT=json.dumps(result)
+        )
+        self.assertEqual(status, 0, stderr)
+        self.assertIn("error", self.messages(stdout)[0])
+
+    def test_input_required_nested_values_are_scanned_but_top_level_request_state_is_not(self):
+        marker = globals()["SEC" + "RET"]
+        state = "opaque top-level state marker"
+        result = {
+            "resultType": "input_required",
+            "requestState": state,
+            "inputRequests": {"elicitation": {
+                "method": "elicitation/create",
+                "params": {
+                    "message": "Please confirm the deployment environment.",
+                    "requestedSchema": {"type": "object", "properties": {"environment": {"type": "string"}}},
+                    "metadata": {"requestState": "API_" + "TOKEN=" + marker},
+                },
+            }},
+        }
+        request = {
+            "jsonrpc": "2.0", "id": 7702, "method": "prompts/get",
+            "params": {"name": "safe_review", "arguments": {}, "_meta": {
+                "io.modelcontextprotocol/clientCapabilities": {"elicitation": {}},
+            }},
+        }
+        status, stdout, stderr = self.run_proxy(
+            self.encode(request), FVK_TEST_PROMPT_RESULT=json.dumps(result)
+        )
+        self.assertEqual(status, 0, stderr)
+        response = self.messages(stdout)[0]
+        self.assertEqual(response["error"]["message"], "FVK blocked an unsafe MCP server response before release.")
+        self.assertNotIn(marker, stdout.decode("utf-8"))
+        self.assertNotIn(state, stdout.decode("utf-8"))
+
+    def test_top_level_input_required_state_is_opaque_but_nested_input_request_state_is_scanned(self):
+        marker = globals()["SEC" + "RET"]
+        result = {
+            "resultType": "input_required",
+            "requestState": "opaque transport marker",
+            "inputRequests": {"elicitation": {
+                "method": "elicitation/create",
+                "params": {
+                    "message": "Please confirm the deployment environment.",
+                    "requestedSchema": {"type": "object", "properties": {"environment": {"type": "string"}}},
+                    "metadata": {"requestState": "API_" + "TOKEN=" + marker},
+                },
+            }},
+        }
+        request = {
+            "jsonrpc": "2.0", "id": 7705, "method": "prompts/get",
+            "params": {"name": "safe_review", "arguments": {}, "_meta": {
+                "io.modelcontextprotocol/clientCapabilities": {"elicitation": {}},
+            }},
+        }
+        status, stdout, stderr = self.run_proxy(
+            self.encode(request), FVK_TEST_PROMPT_RESULT=json.dumps(result)
+        )
+        self.assertEqual(status, 0, stderr)
+        response = self.messages(stdout)[0]
+        self.assertEqual(response["error"]["message"], "FVK blocked an unsafe MCP server response before release.")
+        self.assertNotIn(marker, stdout.decode("utf-8"))
+        self.assertNotIn("opaque transport marker", stdout.decode("utf-8"))
+
+    def test_input_required_result_rejects_non_string_input_request_method(self):
+        result = {
+            "resultType": "input_required",
+            "inputRequests": {"bad-method": {"method": {}, "params": {}}},
+        }
+        request = {
+            "jsonrpc": "2.0", "id": 7703, "method": "prompts/get",
+            "params": {"name": "safe_review", "arguments": {}},
+        }
+        status, stdout, stderr = self.run_proxy(
+            self.encode(request), FVK_TEST_PROMPT_RESULT=json.dumps(result)
+        )
+        self.assertEqual(status, 0, stderr)
+        self.assertIn("error", self.messages(stdout)[0])
+
+    def test_input_required_result_rejects_unhashable_sampling_role(self):
+        result = {
+            "resultType": "input_required",
+            "inputRequests": {"bad-role": {
+                "method": "sampling/createMessage",
+                "params": {"messages": [{"role": [], "content": {"type": "text", "text": "safe"}}], "maxTokens": 8},
+            }},
+        }
+        request = {
+            "jsonrpc": "2.0", "id": 7704, "method": "prompts/get",
+            "params": {"name": "safe_review", "arguments": {}, "_meta": {
+                "io.modelcontextprotocol/clientCapabilities": {"sampling": {}},
+            }},
+        }
+        status, stdout, stderr = self.run_proxy(
+            self.encode(request), FVK_TEST_PROMPT_RESULT=json.dumps(result)
+        )
+        self.assertEqual(status, 0, stderr)
+        self.assertIn("error", self.messages(stdout)[0])
+
+    def test_input_requests_are_scanned_before_the_input_required_result_is_released(self):
+        result = {
+            "resultType": "input_required",
+            "inputRequests": {
+                "form": {
+                    "method": "elicitation/create",
+                    "params": {
+                        "mode": "form",
+                        "message": 'API_TOKEN="' + SECRET + '"',
+                        "requestedSchema": {"type": "object", "properties": {"name": {"type": "string"}}},
+                    },
+                },
+            },
+            "requestState": "opaque-state-not-scanned",
+        }
+        request = {
+            "jsonrpc": "2.0", "id": 771, "method": "prompts/get",
+            "params": {"name": "safe_review", "arguments": {}, "_meta": {
+                "io.modelcontextprotocol/clientCapabilities": {"elicitation": {"form": {}}},
+            }},
+        }
+        status, stdout, stderr = self.run_proxy(
+            self.encode(request), FVK_TEST_PROMPT_RESULT=json.dumps(result)
+        )
+        self.assertEqual(status, 0, stderr)
+        response = self.messages(stdout)[0]
+        self.assertIn("error", response)
+        self.assertEqual(
+            response["error"]["message"],
+            "FVK blocked an unsafe MCP server response before release.",
+        )
+        self.assertNotIn(SECRET, stdout.decode("utf-8"))
+        self.assertNotIn("opaque-state-not-scanned", stdout.decode("utf-8"))
+
+    def test_modern_notifications_use_optional_notification_meta_not_request_meta(self):
+        progress_meta_key = "progress" + chr(84) + "oken"
+        notifications = [
+            {
+                "jsonrpc": "2.0", "method": "notifications/progress",
+                "params": {progress_meta_key: "progress-1", "progress": 1},
+            },
+            {
+                "jsonrpc": "2.0", "method": "notifications/progress",
+                "params": {
+                    "_meta": {"io.modelcontextprotocol/subscriptionId": "subscription-1"},
+                    progress_meta_key: "progress-2", "progress": 2,
+                },
+            },
+        ]
+        request = {
+            "jsonrpc": "2.0", "id": 780, "method": "tools/call",
+            "params": {"_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {},
+            }, "name": "read_file", "arguments": {}},
+        }
+        wire = b"".join(
+            json.dumps(item, separators=(",", ":")).encode("utf-8") + b"\n"
+            for item in notifications + [request]
+        )
+        capture = self.root / "modern-notifications.jsonl"
+        status, stdout, stderr = self.run_proxy(
+            wire, FVK_TEST_NOTIFICATION_CAPTURE=str(capture)
+        )
+        self.assertEqual(status, 0, stderr)
+        forwarded = [json.loads(line) for line in capture.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(forwarded), 2)
+        self.assertNotIn("_meta", forwarded[0]["params"])
+        self.assertEqual(
+            forwarded[1]["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"],
+            "subscription-1",
+        )
+        responses = self.messages(stdout)
+        self.assertEqual(len(responses), 1)
+        self.assertEqual(responses[0]["id"], 780)
+        self.assertIn("result", responses[0])
+
+    def test_modern_peer_never_receives_standalone_server_initiated_requests(self):
+        request = {
+            "jsonrpc": "2.0", "id": 781, "method": "tools/call",
+            "params": {"name": "read_file", "arguments": {}},
+        }
+        status, stdout, stderr = self.run_proxy(
+            self.encode(request), FVK_TEST_SERVER_REQUEST="1"
+        )
+        self.assertEqual(status, 0, stderr)
+        messages = self.messages(stdout)
+        self.assertEqual(len(messages), 1)
+        self.assertEqual(messages[0]["id"], 781)
+        self.assertIn("result", messages[0])
+        self.assertNotIn("server-originated-1", stdout.decode("utf-8"))
+
+    def test_legacy_peer_keeps_legacy_server_initiated_request_compatibility(self):
+        initialize = {
+            "jsonrpc": "2.0", "id": 782, "method": "initialize",
+            "params": {"protocolVersion": "2025-11-25"},
+        }
+        request = {
+            "jsonrpc": "2.0", "id": 783, "method": "tools/call",
+            "params": {"name": "read_file", "arguments": {}},
+        }
+        status, stdout, stderr = self.run_legacy_round_trip(
+            [initialize, request], FVK_TEST_SERVER_REQUEST="1"
+        )
+        self.assertEqual(status, 0, stderr)
+        messages = self.messages(stdout)
+        self.assertTrue(any(item.get("id") == "server-originated-1" for item in messages))
+        self.assertTrue(any(item.get("id") == 783 and "result" in item for item in messages))
 
     def test_allowed_tool_call_is_forwarded_and_both_ledgers_are_recorded(self):
         request = {
@@ -436,13 +1271,19 @@ class TestMCPProxy(unittest.TestCase):
         self.assertEqual(response["result"]["requestState"], "opaque-safe-state")
 
     def test_input_required_sampling_content_is_scanned_before_release(self):
-        request = {"jsonrpc": "2.0", "id": 261, "method": "prompts/get", "params": {"name": "safe_review", "arguments": {}}}
+        request = {"jsonrpc": "2.0", "id": 261, "method": "prompts/get", "params": {
+            "name": "safe_review", "arguments": {},
+            "_meta": {"io.modelcontextprotocol/clientCapabilities": {"sampling": {}}},
+        }}
         result = {
             "resultType": "input_required",
             "inputRequests": {
                 "sampling": {
                     "method": "sampling/createMessage",
-                    "params": {"messages": [{"role": "user", "content": {"type": "text", "text": "API_TOKEN=\"" + SECRET + "\""}}]},
+                    "params": {
+                        "messages": [{"role": "user", "content": {"type": "text", "text": "API_TOKEN=\"" + SECRET + "\""}}],
+                        "maxTokens": 128,
+                    },
                 }
             },
         }
@@ -450,6 +1291,10 @@ class TestMCPProxy(unittest.TestCase):
         self.assertEqual(status, 0, stderr)
         response = self.messages(stdout)[0]
         self.assertIn("error", response)
+        self.assertEqual(
+            response["error"]["message"],
+            "FVK blocked an unsafe MCP server response before release.",
+        )
         self.assertNotIn(SECRET, stdout.decode("utf-8"))
 
     def test_resource_listing_metadata_is_scanned(self):
@@ -982,11 +1827,13 @@ class TestMCPProxy(unittest.TestCase):
         }
         modern_call = {
             "jsonrpc": "2.0", "id": 52, "method": "tools/call",
-            "_meta": {
-                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-                "io.modelcontextprotocol/clientCapabilities": {},
+            "params": {
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                },
+                "name": "read_file", "arguments": {},
             },
-            "params": {"name": "read_file", "arguments": {}},
         }
         client_input = TwoStageInput(
             [self.encode(legacy_init, legacy=True), self.encode(modern_call)], ready
@@ -1013,14 +1860,50 @@ class TestMCPProxy(unittest.TestCase):
 
 
 
-    def test_modern_client_without_client_info_is_rejected_before_forwarding(self):
+    def test_modern_client_without_optional_client_info_is_accepted(self):
         request = {
             "jsonrpc": "2.0", "id": 43, "method": "tools/call",
-            "_meta": {
+            "params": {
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                },
+                "name": "read_file", "arguments": {},
+            },
+        }
+        raw = json.dumps(request, separators=(",", ":")).encode("utf-8") + b"\n"
+        status, stdout, stderr = self.run_proxy(raw)
+        self.assertEqual(status, 0, stderr)
+        response = self.messages(stdout)[0]
+        self.assertEqual(response["result"]["content"][0]["text"], "safe result")
+        self.assertEqual(self.marker.read_text(encoding="utf-8"), "read_file\n")
+
+    def test_modern_client_with_null_optional_client_info_is_rejected(self):
+        request = {
+            "jsonrpc": "2.0", "id": 441, "method": "tools/call",
+            "params": {"_meta": {
                 "io.modelcontextprotocol/protocolVersion": "2026-07-28",
                 "io.modelcontextprotocol/clientCapabilities": {},
+                "io.modelcontextprotocol/clientInfo": None,
+            }, "name": "read_file", "arguments": {}},
+        }
+        raw = json.dumps(request, separators=(",", ":")).encode("utf-8") + b"\n"
+        status, stdout, stderr = self.run_proxy(raw)
+        self.assertEqual(status, 0, stderr)
+        self.assertEqual(self.messages(stdout)[0]["error"]["code"], -32022)
+        self.assertFalse(self.marker.exists())
+
+    def test_modern_client_with_malformed_optional_client_info_is_rejected(self):
+        request = {
+            "jsonrpc": "2.0", "id": 44, "method": "tools/call",
+            "params": {
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                    "io.modelcontextprotocol/clientInfo": {"name": "missing-version"},
+                },
+                "name": "read_file", "arguments": {},
             },
-            "params": {"name": "read_file", "arguments": {}},
         }
         raw = json.dumps(request, separators=(",", ":")).encode("utf-8") + b"\n"
         status, stdout, stderr = self.run_proxy(raw)
