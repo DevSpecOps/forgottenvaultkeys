@@ -103,6 +103,10 @@ All three commands support `--json`. Reports use stable schema markers, sorted J
 
 The normalized `fvk.agent-guard.profiles.v1` projection and the `fvk.policy-tests.v1` suite schema are versioned independently. Breaking format changes require a new schema ID/version; tooling must reject an unknown version rather than guess or silently reinterpret it.
 
+## Trusted policy distribution
+
+v1.12 adds `fvk policy trust install` and `fvk policy trust verify`, plus strict MCP stdio startup options (`--trusted-policy-store`, `--trusted-policy-sha256`, `--require-trusted-policy`). This is an additive trust-root workflow; it does not change legacy workspace-policy behavior unless strict startup is requested. See [Trusted Policy Store](policy-trust-store.md) for OS identity, directory permission, independent digest pinning, platform support and fail-closed behavior.
+
 ## Responsibility and security boundaries
 
 - `.fvk.toml` is still parsed and validated by `fvk.config`.

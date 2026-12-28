@@ -24,6 +24,7 @@ from fvk.agent_guard import AgentGuardError
 from fvk.agent_policy import record_mcp_tool_policy_decision
 from fvk.config import FVKConfigError, load_config
 from fvk.policy_engine import ProfilePolicyEngine
+from fvk.policy_store import PolicyStoreError, load_policy_store
 
 MAX_MCP_LINE_BYTES = 16 * 1024 * 1024
 CURRENT_MCP_VERSION = "2026-07-28"
@@ -630,9 +631,12 @@ def _filter_mcp_list_result(
 
 
 def _resolve_profile(
-    project_root: Path, agent_id: str, profile_name: Optional[str]
+    project_root: Path,
+    agent_id: str,
+    profile_name: Optional[str],
+    config_override: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, str], str]:
-    config = load_config(project_root)
+    config = copy.deepcopy(config_override) if config_override is not None else load_config(project_root)
     agent_guard = config["agent_guard"]
     selected_name = profile_name if profile_name is not None else agent_guard["default_profile"]
     profiles = agent_guard["profiles"]
@@ -697,6 +701,9 @@ def run_stdio_proxy(
     stderr: Optional[Any] = None,
     request_timeout: float = DEFAULT_MCP_REQUEST_TIMEOUT_SECONDS,
     max_request_timeout: float = DEFAULT_MCP_MAX_REQUEST_TIMEOUT_SECONDS,
+    trusted_policy_store: Optional[Path] = None,
+    trusted_policy_sha256: Optional[str] = None,
+    require_trusted_policy: bool = False,
 ) -> int:
     """Run an upstream MCP stdio server and guard tool, resource and prompt boundaries."""
     input_stream = cast(BinaryIO, stdin if stdin is not None else getattr(sys.stdin, "buffer", sys.stdin))
@@ -735,14 +742,50 @@ def run_stdio_proxy(
         return 2
 
     root = Path(project_root).resolve()
+    if not isinstance(require_trusted_policy, bool):
+        error_stream.write("[FVK MCP] require-trusted-policy must be a boolean\n")
+        return 2
+    if require_trusted_policy and (trusted_policy_store is None or trusted_policy_sha256 is None):
+        error_stream.write("[FVK MCP] strict startup requires both --trusted-policy-store and --trusted-policy-sha256\n")
+        return 2
+    if (trusted_policy_store is None) != (trusted_policy_sha256 is None):
+        error_stream.write("[FVK MCP] trusted policy store and SHA-256 pin must be supplied together\n")
+        return 2
     try:
-        # Construct the adapter before spawning untrusted code so invalid config,
-        # profile selection, or agent identity cannot start an upstream process.
-        guard = AgentGuardAdapter(root, agent_id=agent_id, session_id=session_id)
+        trusted_config: Optional[Dict[str, Any]] = None
+        if trusted_policy_store is not None:
+            trusted_config, trust_report = load_policy_store(
+                Path(trusted_policy_store), str(trusted_policy_sha256), root
+            )
+            error_stream.write(
+                "[FVK MCP] trusted policy verified sha256={0} owner_uid={1}\n".format(
+                    trust_report["policy_sha256"], trust_report["owner_uid"]
+                )
+            )
+        # Construct the adapter before spawning untrusted code so trust, config,
+        # profile selection, and agent identity failures cannot start upstream.
+        guard = AgentGuardAdapter(
+            root, agent_id=agent_id, session_id=session_id, config=trusted_config
+        )
         profile_config, profile, stage_modes, selected_profile_name = _resolve_profile(
-            root, guard.agent_id, profile_name
+            root, guard.agent_id, profile_name, config_override=trusted_config
         )
         policy_engine = ProfilePolicyEngine(profile)
+
+        def _record_policy_decision(
+            policy_root: Path,
+            policy_agent: str,
+            policy_session: str,
+            policy_profile: str,
+            tool_name: str,
+            decision: str,
+            reason: str,
+        ) -> Dict[str, Any]:
+            return record_mcp_tool_policy_decision(
+                policy_root, policy_agent, policy_session, policy_profile,
+                tool_name, decision, reason, config_override=profile_config,
+            )
+
         guard = AgentGuardAdapter(
             root,
             agent_id=guard.agent_id,
@@ -750,7 +793,7 @@ def run_stdio_proxy(
             config=profile_config,
             stage_modes=stage_modes,
         )
-    except (AgentGuardError, FVKConfigError, OSError, ValueError) as exc:
+    except (AgentGuardError, FVKConfigError, PolicyStoreError, OSError, ValueError) as exc:
         error_stream.write("[FVK MCP] startup refused: {0}\n".format(str(exc)))
         return 2
 
@@ -833,7 +876,7 @@ def run_stdio_proxy(
             reason = "res_error"
         target = request.get("policy_target") or "mcp-method:" + str(request.get("method", "unknown"))
         try:
-            record_mcp_tool_policy_decision(
+            _record_policy_decision(
                 root, guard.agent_id, guard.session_id, selected_profile_name,
                 target, "deny", reason,
             )
@@ -958,7 +1001,7 @@ def run_stdio_proxy(
                                     audit_invalid_mcp_response(request, result_obj)
                                 if request.get("tools_call"):
                                     try:
-                                        record_mcp_tool_policy_decision(
+                                        _record_policy_decision(
                                             root, guard.agent_id, guard.session_id, selected_profile_name,
                                             request["tool_name"], "deny", "res_error",
                                         )
@@ -1013,7 +1056,7 @@ def run_stdio_proxy(
                                     )
                                     denied_targets = _denied_embedded_resource_targets(message["result"], policy_engine)
                                     for target_kind, identifier, deny_reason in denied_targets:
-                                        record_mcp_tool_policy_decision(
+                                        _record_policy_decision(
                                             root, guard.agent_id, guard.session_id, selected_profile_name,
                                             _policy_target_id(target_kind, identifier), "deny", deny_reason,
                                         )
@@ -1025,7 +1068,7 @@ def run_stdio_proxy(
                                         changed = True
                                 except AgentGuardBlockedError:
                                     try:
-                                        record_mcp_tool_policy_decision(
+                                        _record_policy_decision(
                                             root, guard.agent_id, guard.session_id, selected_profile_name,
                                             request["tool_name"], "deny", "res_block",
                                         )
@@ -1038,7 +1081,7 @@ def run_stdio_proxy(
                                     changed = True
                                 except (AgentGuardError, MCPProxyError):
                                     try:
-                                        record_mcp_tool_policy_decision(
+                                        _record_policy_decision(
                                             root, guard.agent_id, guard.session_id, selected_profile_name,
                                             request["tool_name"], "deny", "res_error",
                                         )
@@ -1054,7 +1097,7 @@ def run_stdio_proxy(
                                     guard.enforce("tool_result", {"upstream_rpc_error": message["error"]})
                                 except (AgentGuardBlockedError, AgentGuardError):
                                     try:
-                                        record_mcp_tool_policy_decision(
+                                        _record_policy_decision(
                                             root, guard.agent_id, guard.session_id, selected_profile_name,
                                             request["tool_name"], "deny", "res_error",
                                         )
@@ -1074,7 +1117,7 @@ def run_stdio_proxy(
                                     )
                                     denied_embedded = _denied_embedded_resource_targets(message["result"], policy_engine)
                                     for target_kind, identifier, deny_reason in denied_embedded:
-                                        record_mcp_tool_policy_decision(
+                                        _record_policy_decision(
                                             root, guard.agent_id, guard.session_id, selected_profile_name,
                                             _policy_target_id(target_kind, identifier), "deny", deny_reason,
                                         )
@@ -1092,7 +1135,7 @@ def run_stdio_proxy(
                                             method_name, message["result"], policy_engine
                                         )
                                         for target_kind, identifier, deny_reason in denied_targets:
-                                            record_mcp_tool_policy_decision(
+                                            _record_policy_decision(
                                                 root, guard.agent_id, guard.session_id, selected_profile_name,
                                                 _policy_target_id(target_kind, identifier), "deny", deny_reason,
                                             )
@@ -1102,7 +1145,7 @@ def run_stdio_proxy(
                                 except AgentGuardBlockedError:
                                     target = request.get("policy_target") or "mcp-method:" + str(request.get("method", "unknown"))
                                     try:
-                                        record_mcp_tool_policy_decision(
+                                        _record_policy_decision(
                                             root, guard.agent_id, guard.session_id, selected_profile_name,
                                             target, "deny", "res_block",
                                         )
@@ -1116,7 +1159,7 @@ def run_stdio_proxy(
                                 except (AgentGuardError, MCPProxyError):
                                     target = request.get("policy_target") or "mcp-method:" + str(request.get("method", "unknown"))
                                     try:
-                                        record_mcp_tool_policy_decision(
+                                        _record_policy_decision(
                                             root, guard.agent_id, guard.session_id, selected_profile_name,
                                             target, "deny", "res_error",
                                         )
@@ -1133,7 +1176,7 @@ def run_stdio_proxy(
                                 except (AgentGuardBlockedError, AgentGuardError):
                                     target = request.get("policy_target") or "mcp-method:" + str(request.get("method", "unknown"))
                                     try:
-                                        record_mcp_tool_policy_decision(
+                                        _record_policy_decision(
                                             root, guard.agent_id, guard.session_id, selected_profile_name,
                                             target, "deny", "res_error",
                                         )
@@ -1185,7 +1228,7 @@ def run_stdio_proxy(
                             cancellation_params["reason"] = reason
                         except AgentGuardBlockedError:
                             try:
-                                record_mcp_tool_policy_decision(
+                                _record_policy_decision(
                                     root, guard.agent_id, guard.session_id, selected_profile_name,
                                     "mcp-notification:cancelled", "deny", "res_block",
                                 )
@@ -1266,7 +1309,7 @@ def run_stdio_proxy(
                             guard.enforce("mcp_response", {"progress_message": progress_message})
                         except AgentGuardBlockedError:
                             try:
-                                record_mcp_tool_policy_decision(
+                                _record_policy_decision(
                                     root, guard.agent_id, guard.session_id, selected_profile_name,
                                     "mcp-notification:progress", "deny", "res_block",
                                 )
@@ -1295,20 +1338,20 @@ def run_stdio_proxy(
                         denied_embedded = _denied_embedded_resource_targets(message.get("params", {}), policy_engine)
                         if denied_embedded:
                             for target_kind, identifier, deny_reason in denied_embedded:
-                                record_mcp_tool_policy_decision(
+                                _record_policy_decision(
                                     root, guard.agent_id, guard.session_id, selected_profile_name,
                                     _policy_target_id(target_kind, identifier), "deny", deny_reason,
                                 )
                             log("upstream MCP logging notification containing a denied resource target was suppressed")
                             continue
-                        record_mcp_tool_policy_decision(
+                        _record_policy_decision(
                             root, guard.agent_id, guard.session_id, selected_profile_name,
                             "mcp-notification:message", "allow", "profile_allow",
                         )
                         payload = raw
                     except AgentGuardBlockedError:
                         try:
-                            record_mcp_tool_policy_decision(
+                            _record_policy_decision(
                                 root, guard.agent_id, guard.session_id, selected_profile_name,
                                 "mcp-notification:message", "deny", "res_block",
                             )
@@ -1318,7 +1361,7 @@ def run_stdio_proxy(
                         continue
                     except (AgentGuardError, MCPProxyError):
                         try:
-                            record_mcp_tool_policy_decision(
+                            _record_policy_decision(
                                 root, guard.agent_id, guard.session_id, selected_profile_name,
                                 "mcp-notification:message", "deny", "res_error",
                             )
@@ -1348,7 +1391,7 @@ def run_stdio_proxy(
                 "_meta": {
                     _PROTOCOL_VERSION_KEY: CURRENT_MCP_VERSION,
                     "io.modelcontextprotocol/clientCapabilities": {},
-                    "io.modelcontextprotocol/clientInfo": {"name": "ForgottenVaultKeys", "version": "1.11.0"},
+                    "io.modelcontextprotocol/clientInfo": {"name": "ForgottenVaultKeys", "version": "1.12.0"},
                 },
             },
         }
@@ -1780,7 +1823,7 @@ def run_stdio_proxy(
                     )
                 except AgentGuardBlockedError:
                     try:
-                        record_mcp_tool_policy_decision(
+                        _record_policy_decision(
                             root, guard.agent_id, guard.session_id, selected_profile_name,
                             policy_target, "deny", "agent_guard_block",
                         )
@@ -1794,7 +1837,7 @@ def run_stdio_proxy(
                     continue
                 except AgentGuardError:
                     try:
-                        record_mcp_tool_policy_decision(
+                        _record_policy_decision(
                             root, guard.agent_id, guard.session_id, selected_profile_name,
                             policy_target, "deny", "agent_guard_error",
                         )
@@ -1810,7 +1853,7 @@ def run_stdio_proxy(
                 if not target_decision.allowed:
                     reason = target_decision.reason
                     try:
-                        record_mcp_tool_policy_decision(
+                        _record_policy_decision(
                             root, guard.agent_id, guard.session_id, selected_profile_name,
                             policy_target, "deny", reason,
                         )
@@ -1823,7 +1866,7 @@ def run_stdio_proxy(
                     )
                     continue
                 try:
-                    record_mcp_tool_policy_decision(
+                    _record_policy_decision(
                         root, guard.agent_id, guard.session_id, selected_profile_name,
                         policy_target, "allow", "profile_allow",
                     )
@@ -1892,7 +1935,7 @@ def run_stdio_proxy(
                     guard.enforce("tool_arguments", _scan_result_payload(tool_payload))
                 except AgentGuardBlockedError:
                     try:
-                        record_mcp_tool_policy_decision(
+                        _record_policy_decision(
                             root, guard.agent_id, guard.session_id, selected_profile_name,
                             tool_name, "deny", "agent_guard_block",
                         )
@@ -1912,7 +1955,7 @@ def run_stdio_proxy(
                     continue
                 except AgentGuardError:
                     try:
-                        record_mcp_tool_policy_decision(
+                        _record_policy_decision(
                             root, guard.agent_id, guard.session_id, selected_profile_name,
                             tool_name, "deny", "agent_guard_error",
                         )
@@ -1935,7 +1978,7 @@ def run_stdio_proxy(
                 if not tool_decision.allowed:
                     reason = tool_decision.reason
                     try:
-                        record_mcp_tool_policy_decision(
+                        _record_policy_decision(
                             root, guard.agent_id, guard.session_id, selected_profile_name,
                             tool_name, "deny", reason,
                         )
@@ -1955,7 +1998,7 @@ def run_stdio_proxy(
                     continue
 
                 try:
-                    record_mcp_tool_policy_decision(
+                    _record_policy_decision(
                         root, guard.agent_id, guard.session_id, selected_profile_name,
                         tool_name, "allow", "profile_allow",
                     )

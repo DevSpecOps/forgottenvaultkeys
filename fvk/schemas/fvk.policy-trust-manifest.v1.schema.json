@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://forgottenvaultkeys.dev/schemas/fvk.policy-trust-manifest.v1.schema.json",
+  "title": "ForgottenVaultKeys Trusted Policy Manifest v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "schema_version",
+    "policy_file",
+    "policy_sha256",
+    "policy_size_bytes"
+  ],
+  "properties": {
+    "schema": {
+      "const": "fvk.policy-trust-manifest.v1"
+    },
+    "schema_version": {
+      "const": 1
+    },
+    "policy_file": {
+      "const": ".fvk.toml"
+    },
+    "policy_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "policy_size_bytes": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1000000
+    }
+  }
+}

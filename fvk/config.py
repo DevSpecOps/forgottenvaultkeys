@@ -393,22 +393,48 @@ def _validate_config(raw: Dict[str, Any]) -> Dict[str, Any]:
     return config
 
 
-def load_config(project_root: Path) -> Dict[str, Any]:
-    """Load and validate `.fvk.toml`; absent config uses safe built-in defaults."""
-    config_path = project_root / ".fvk.toml"
-    if not config_path.exists():
-        config = json.loads(json.dumps(DEFAULT_CONFIG))
-        for profile in config["agent_guard"]["profiles"].values():
-            if profile.get("max_payload_bytes") is None:
-                profile["max_payload_bytes"] = config["agent_guard"]["max_payload_bytes"]
-        return config
+def load_config_text(
+    text: str,
+    project_root: Path,
+    require_explicit_agent_policy: bool = False,
+) -> Dict[str, Any]:
+    """Parse and validate a configuration document against its deployment root.
+
+    Strict policy stores can require an explicit agent-guard profile and explicit
+    allow-lists so legacy wildcard defaults are never inherited invisibly.
+    """
+    if not isinstance(text, str):
+        raise FVKConfigError("Configuration content must be UTF-8 text")
     try:
-        text = config_path.read_text(encoding="utf-8")
         raw = tomllib.loads(text) if tomllib is not None else parse_toml_fallback(text)
-    except (OSError, ValueError) as exc:
-        raise FVKConfigError("Cannot parse {0}: {1}".format(config_path, exc)) from exc
+    except (TypeError, ValueError) as exc:
+        raise FVKConfigError("Cannot parse policy configuration: {0}".format(exc)) from exc
     if not isinstance(raw, dict):
         raise FVKConfigError("The configuration root must be a TOML table")
+    if require_explicit_agent_policy:
+        raw_guard = raw.get("agent_guard")
+        if not isinstance(raw_guard, dict):
+            raise FVKConfigError("Trusted policy must explicitly declare an [agent_guard] table")
+        required_guard_keys = {"mode", "default_profile", "profiles"}
+        missing_guard_keys = sorted(required_guard_keys - set(raw_guard))
+        if missing_guard_keys:
+            raise FVKConfigError(
+                "Trusted [agent_guard] must explicitly declare: {0}".format(", ".join(missing_guard_keys))
+            )
+        raw_profiles = raw_guard.get("profiles")
+        if not isinstance(raw_profiles, dict) or not raw_profiles:
+            raise FVKConfigError("Trusted policy must explicitly declare at least one agent profile")
+        required_profile_keys = {"agents", "allow_tools", "allow_resources", "allow_prompts"}
+        for profile_name, profile_values in raw_profiles.items():
+            if not isinstance(profile_values, dict):
+                continue  # The regular validator returns the detailed profile type error.
+            missing_profile_keys = sorted(required_profile_keys - set(profile_values))
+            if missing_profile_keys:
+                raise FVKConfigError(
+                    "Trusted profile {0} must explicitly declare: {1}".format(
+                        profile_name, ", ".join(missing_profile_keys)
+                    )
+                )
     config = _validate_config(raw)
     archive_dir = config["agent_guard"].get("policy_archive_dir")
     if archive_dir is not None:
@@ -428,6 +454,26 @@ def load_config(project_root: Path) -> Dict[str, Any]:
             )
         config["agent_guard"]["policy_archive_dir"] = str(resolved)
     return config
+
+
+def load_config(project_root: Path) -> Dict[str, Any]:
+    """Load and validate `.fvk.toml`; absent config uses safe built-in defaults."""
+    root = Path(project_root)
+    config_path = root / ".fvk.toml"
+    if not config_path.exists():
+        config = json.loads(json.dumps(DEFAULT_CONFIG))
+        for profile in config["agent_guard"]["profiles"].values():
+            if profile.get("max_payload_bytes") is None:
+                profile["max_payload_bytes"] = config["agent_guard"]["max_payload_bytes"]
+        return config
+    try:
+        text = config_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise FVKConfigError("Cannot read {0}: {1}".format(config_path, exc)) from exc
+    try:
+        return load_config_text(text, root)
+    except FVKConfigError as exc:
+        raise FVKConfigError("Cannot parse {0}: {1}".format(config_path, exc)) from exc
 
 
 def _write_text_lf(path: Path, content: str) -> None:

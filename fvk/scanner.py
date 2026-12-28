@@ -1,5 +1,5 @@
 """
-ForgottenVaultKeys (fvk) v1.11.0 — Zero-dependency secret scanner, ML bigram
+ForgottenVaultKeys (fvk) v1.12.0 — Zero-dependency secret scanner, ML bigram
 false-positive suppressor, AST blast-radius analyzer, runtime vault injector,
 and cryptographic commit shield.
 """
@@ -916,6 +916,18 @@ def main(argv: Optional[List[str]] = None) -> None:
         proxy_parser.add_argument("--agent", default="generic", help="Stable ASCII agent identifier for audit events")
         proxy_parser.add_argument("--profile", help="Named [agent_guard.profiles.NAME] policy; defaults to agent_guard.default_profile")
         proxy_parser.add_argument("--session", help="Opaque session label for audit correlation")
+        proxy_parser.add_argument(
+            "--trusted-policy-store", type=Path,
+            help="Operator-owned immutable policy bundle directory outside the project workspace",
+        )
+        proxy_parser.add_argument(
+            "--trusted-policy-sha256",
+            help="Independently pinned SHA-256 of the trusted policy; required with --trusted-policy-store",
+        )
+        proxy_parser.add_argument(
+            "--require-trusted-policy", action="store_true",
+            help="Refuse startup unless an externally pinned trusted policy bundle is supplied",
+        )
         proxy_parser.add_argument("--shutdown-timeout", type=float, default=5.0)
         proxy_parser.add_argument(
             "--request-timeout", type=float, default=DEFAULT_MCP_REQUEST_TIMEOUT_SECONDS,
@@ -942,6 +954,9 @@ def main(argv: Optional[List[str]] = None) -> None:
                 shutdown_timeout=proxy_args.shutdown_timeout,
                 request_timeout=proxy_args.request_timeout,
                 max_request_timeout=proxy_args.max_request_timeout,
+                trusted_policy_store=proxy_args.trusted_policy_store,
+                trusted_policy_sha256=proxy_args.trusted_policy_sha256,
+                require_trusted_policy=proxy_args.require_trusted_policy,
             )
         )
 
@@ -1140,6 +1155,7 @@ def main(argv: Optional[List[str]] = None) -> None:
 
     if subcmd == "policy":
         from fvk.policy import audit_suppressions
+        from fvk.policy_store import PolicyStoreError, install_policy_store, verify_policy_store
         from fvk.policy_tooling import (
             PolicyToolingError,
             explain_policy,
@@ -1185,9 +1201,65 @@ def main(argv: Optional[List[str]] = None) -> None:
         explain_parser.add_argument("--agent", help="Also evaluate this agent ID against the selected profile")
         explain_parser.add_argument("--json", action="store_true", help="Write a deterministic explanation report")
 
+        trust_parser = policy_commands.add_parser(
+            "trust", help="Create and verify operator-controlled immutable policy bundles."
+        )
+        trust_commands = trust_parser.add_subparsers(dest="trust_command")
+        trust_install = trust_commands.add_parser("install", help="Install a validated .fvk.toml into a new immutable store.")
+        trust_install.add_argument("--source", required=True, help="Source .fvk.toml policy file")
+        trust_install.add_argument("--root", type=Path, required=True, help="Full project root; required to prove the store is outside the agent-writable tree")
+        trust_install.add_argument("--store", required=True, help="New store directory outside the declared project root")
+        trust_install.add_argument("--json", action="store_true")
+        trust_verify = trust_commands.add_parser("verify", help="Verify manifest, SHA-256 pin and immutable permissions.")
+        trust_verify.add_argument("--store", required=True)
+        trust_verify.add_argument("--root", type=Path, help="Project root; required when --strict is set")
+        trust_verify.add_argument("--sha256", required=True, help="Independent lowercase SHA-256 policy pin")
+        trust_verify.add_argument(
+            "--strict", action="store_true",
+            help="Also require a non-root runtime identity distinct from the store owner (POSIX only)",
+        )
+        trust_verify.add_argument("--json", action="store_true")
+
         policy_args = policy_parser.parse_args(arguments[1:])
         if policy_args.policy_command is None:
-            policy_parser.error("choose a command: audit, validate, test or explain")
+            policy_parser.error("choose a command: audit, validate, test, explain or trust")
+        if policy_args.policy_command == "trust":
+            if policy_args.trust_command is None:
+                trust_parser.error("choose a command: install or verify")
+            try:
+                if policy_args.trust_command == "install":
+                    report = install_policy_store(
+                        Path(policy_args.source),
+                        Path(policy_args.store),
+                        project_root=policy_args.root,
+                    )
+                else:
+                    if policy_args.strict and policy_args.root is None:
+                        raise PolicyStoreError("--strict verification requires --root project-root")
+                    report = verify_policy_store(
+                        Path(policy_args.store),
+                        expected_sha256=policy_args.sha256,
+                        project_root=policy_args.root,
+                        require_owner_separation=policy_args.strict,
+                    )
+            except (PolicyStoreError, OSError, RuntimeError, ValueError) as exc:
+                if policy_args.json:
+                    print(json.dumps({"schema": "fvk.policy-trust-report.v1", "valid": False, "error": str(exc)}, indent=2, sort_keys=True))
+                else:
+                    print("[FVK POLICY TRUST ERROR] {0}".format(exc), file=sys.stderr)
+                sys.exit(2)
+            if policy_args.json:
+                print(json.dumps(report, indent=2, sort_keys=True))
+            else:
+                print("[FVK POLICY TRUST] verified" if report.get("valid") else "[FVK POLICY TRUST] installed")
+                print("  SHA-256: {0}".format(report["policy_sha256"]))
+                if report.get("store"):
+                    print("  Store: {0}".format(report["store"]))
+                if report.get("owner_separated") is False:
+                    print("  Note: verify as the non-root agent runtime identity before enabling strict mode.")
+                if report.get("next_step"):
+                    print("  Next: {0}".format(report["next_step"]))
+            sys.exit(0)
 
         if policy_args.policy_command == "audit":
             target = Path(policy_args.path).resolve()
