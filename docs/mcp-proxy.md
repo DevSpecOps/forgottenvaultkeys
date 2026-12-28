@@ -1,6 +1,6 @@
-# MCP stdio proxy and policy profiles (v1.5)
+# MCP stdio proxy and policy profiles (v1.7)
 
-ForgottenVaultKeys v1.5 adds an SDK-free Model Context Protocol (MCP) stdio bridge. It runs an upstream MCP server as a child process and checks `tools/call` arguments before forwarding them, then checks tool results before returning them to the client. The bridge uses only the Python standard library and adds no runtime dependency.
+ForgottenVaultKeys v1.5 introduced an SDK-free Model Context Protocol (MCP) stdio bridge. v1.7 extends that bridge beyond `tools/call`: it now guards resource reads and prompt retrieval, filters tool/resource/prompt catalogues, and scans additional content-bearing results and upstream logging notifications. The bridge uses only the Python standard library and adds no runtime dependency.
 
 ## Run an upstream stdio server through FVK
 
@@ -20,9 +20,11 @@ Configure the MCP client to launch the FVK command above as its stdio server. Do
 ## Boundaries and behavior
 
 - Client-to-server `tools/call`: FVK inspects the complete `params.arguments` together with the tool name before writing the request to upstream stdin. The profile's tool allow/deny rules are also applied. A blocked or denied call is answered locally with a protocol-valid ToolResult carrying `isError: true`; the upstream tool is not invoked.
-- Server-to-client response: FVK correlates the response ID to the pending `tools/call`, scans the complete result object and concatenated text content blocks, and only then forwards it. A blocked result is replaced with a payload-free error result. This also catches secrets divided across adjacent text content blocks within one ToolResult.
-- Other JSON-RPC methods and notifications are forwarded without being reinterpreted as tool permissions. This release does not provide authorization for resources, prompts, subscriptions or arbitrary methods.
-- Upstream stderr is buffered as one bounded UTF-8 `command_output` payload and scanned before any of it is copied to the proxy's stderr. It is suppressed on a finding, invalid UTF-8, scan/audit error or size overflow. Consequently, stderr forwarding occurs after the child process exits; it is not a real-time log stream.
+- Client-to-server `resources/read` and `prompts/get`: FVK validates the URI/prompt name and complete request parameters, applies the profile's resource/prompt allow/deny patterns, scans the request at the `mcp_request` boundary, and durably records an allow/deny decision before forwarding. Denied or uninspectable requests never reach the upstream server. Only a keyed target digest is stored; raw URIs, prompt names and prompt arguments are not written to the policy ledger.
+- Server-to-client resource/prompt responses: FVK correlates the JSON-RPC response ID, validates the required `ReadResourceResult` / `GetPromptResult` structure for both modern and legacy peers, and scans the complete response before release. Recursive text collection includes resource contents, prompt messages, embedded resources and nested `InputRequiredResult.inputRequests`; a joined-text view detects secrets split across adjacent blocks/messages. The resource URI policy is also enforced on returned resource contents, prompt `EmbeddedResource`/`ResourceLink` blocks and resource links embedded in tool results. A blocked or uninspectable response is replaced by a payload-free JSON-RPC/ToolResult error.
+- Content-bearing catalogues and completion: `tools/list`, `resources/list`, `resources/templates/list`, `prompts/list` and `completion/complete` are scanned before release. Tool, resource and prompt catalogues are additionally filtered by the selected profile's corresponding allow/deny patterns, so denied targets are not exposed through list metadata. Each filtered target is recorded as a method-scoped keyed digest. Malformed catalogue entries fail closed.
+- Upstream `notifications/message` logging notifications are scanned before forwarding and suppressed on a finding or audit/inspection failure. Upstream stderr is separately buffered as one bounded UTF-8 `command_output` payload and scanned before any of it is copied to the proxy's stderr; it is suppressed on a finding, invalid UTF-8, scan/audit error or size overflow. Consequently, stderr forwarding occurs after the child process exits; it is not a real-time log stream.
+- Other JSON-RPC methods and notifications are forwarded without being reinterpreted as resource/prompt permissions. This release does not provide authorization for arbitrary methods, nor does it intercept every server-initiated request (for example, standalone `sampling/createMessage` requests). An `InputRequiredResult` returned as part of a guarded `resources/read` or `prompts/get` response is inspected recursively.
 - FVK stdout is reserved for newline-delimited JSON-RPC messages. Diagnostics are written only to stderr. Input and output messages are bounded to 16 MiB per line, must be UTF-8, newline-terminated JSON-RPC 2.0 objects, and duplicate JSON object keys/non-finite numbers are rejected.
 - On client EOF, FVK closes upstream stdin to request graceful shutdown, waits for the configured timeout, then terminates/kills a non-responsive child.
 
@@ -44,8 +46,14 @@ default_profile = "read_only"
 agents = ["codex", "cursor"]
 allow_tools = ["read_*", "search_*", "list_*"]
 deny_tools = ["read_private_*", "*delete*", "*write_secret*"]
+allow_resources = ["file:///workspace/*", "https://docs.example/*"]
+deny_resources = ["*private*", "*secret*"]
+allow_prompts = ["review_*", "summarize_*"]
+deny_prompts = ["*_admin", "*_secret"]
 tool_arguments_mode = "block"
 tool_result_mode = "block"
+mcp_request_mode = "block"
+mcp_response_mode = "block"
 max_payload_bytes = 500000
 
 [agent_guard.profiles.review]
@@ -61,15 +69,15 @@ Run a specific profile explicitly:
 fvk mcp-proxy --root . --agent codex --profile read_only -- python -m example_mcp_server
 ```
 
-The selected profile must match the configured agent patterns. Tool matching is case-sensitive glob matching (`*` and `?`); deny patterns always take precedence over allow patterns. An empty `allow_tools` list denies every tool. A tool not matching an allow pattern is denied. Profiles only govern the MCP tool names visible at this stdio boundary; they do not grant OS permissions or replace the upstream server's own authorization.
+The selected profile must match the configured agent patterns. Tool, resource URI and prompt-name matching is case-sensitive glob matching (`*` and `?`); deny patterns always take precedence over allow patterns. An empty `allow_tools`, `allow_resources` or `allow_prompts` list denies every corresponding target. A target not matching an allow pattern is denied. Resource URI patterns are bounded ASCII glob patterns (URI characters should be percent-encoded where required by the URI scheme). Existing v1.5/v1.6 profiles that omit the new resource/prompt keys receive `allow_resources = ["*"]` and `allow_prompts = ["*"]`, preserving their earlier behavior. These profiles govern only the MCP stdio boundary; they do not grant OS permissions or replace the upstream server's own authorization.
 
-Profile `mode` overrides the global Agent Guard mode. `tool_arguments_mode` and `tool_result_mode` may override the mode separately for those two stages. Each mode is `block`, `warn` or `audit`. `warn`/`audit` are explicit policy downgrades: findings are recorded but the corresponding payload is allowed through. Use `block` for sensitive workloads. Neither a profile nor a mode can disable argument/result inspection.
+Profile `mode` overrides the global Agent Guard mode. `tool_arguments_mode`, `tool_result_mode`, `mcp_request_mode` and `mcp_response_mode` may override the mode separately for their respective boundaries. Each mode is `block`, `warn` or `audit`. `warn`/`audit` are explicit policy downgrades: findings are recorded but the corresponding payload is allowed through. Use `block` for sensitive workloads. A mode does not turn off inspection or profile allow/deny decisions.
 
 A profile may lower `max_payload_bytes`, never raise it above the global Agent Guard limit. The limit applies to a whole scanned payload and to bounded stderr buffering. Profile names and values are validated strictly; unknown keys, duplicate patterns, malformed patterns, invalid modes, empty agent matchers, invalid defaults and excessive limits fail startup before the upstream process is launched.
 
 ## Audit, export and MCP policy-ledger lifecycle (v1.6)
 
-Agent Guard findings continue to use the unchanged `fvk.agent-guard.event.v1` ledger. MCP allow/deny decisions remain in the separate `fvk.agent-mcp-policy.event.v1` JSONL ledger at `.fvk-cache/agent-mcp-policy.jsonl`. The event schema is unchanged from v1.5: each record contains safe agent/session/profile labels, a fixed decision/reason, a keyed HMAC of the tool name, and the previous/current event HMAC. Tool names, argument keys/values, result content, secret snippets and raw payloads are never stored.
+Agent Guard findings continue to use the unchanged `fvk.agent-guard.event.v1` ledger. MCP allow/deny decisions remain in the separate `fvk.agent-mcp-policy.event.v1` JSONL ledger at `.fvk-cache/agent-mcp-policy.jsonl`. The event schema is unchanged from v1.5: each record contains safe agent/session/profile labels, a fixed decision/reason, a keyed HMAC of a tool name or method-scoped resource/prompt target digest, and the previous/current event HMAC. The historical JSON property remains named `tool_hmac` for compatibility. Tool names, resource URIs, prompt names, argument keys/values, result content, secret snippets and raw payloads are never stored.
 
 v1.6 adds a separate policy-ledger lifecycle. Signed local anchors preserve the global event count and terminal HMAC between active segments; signed external checkpoints bind each segment to its exact byte length, SHA-256 digest, event count and HMAC boundary. A signed write-ahead rotation journal plus a bounded recovery copy allow the next verification/append to complete or roll back an interrupted rotation. The metadata formats have their own schemas:
 
@@ -136,5 +144,7 @@ The archive/checkpoint pairs are security metadata and must be retained together
 ## Trust model and limitations
 
 This bridge is a content-inspection and policy gate, not a sandbox, prompt-injection classifier, tool authorization server, user-consent workflow or rollback system. It cannot undo side effects performed by the upstream server before returning a result. It cannot prevent an agent from launching the upstream executable directly unless the surrounding host/client configuration enforces use of the FVK command. Protect the FVK executable, policy file and audit key from the agent's security context, and run hostile tools under a separate OS/container/VM identity with least privilege.
+
+The guard inspects textual content blocks, text resource contents and UTF-8 resource blobs. Opaque binary resource blobs and base64 image/audio data are not decoded as text; FVK does not perform OCR or speech recognition. Do not treat opaque media as having passed semantic secret inspection.
 
 MCP stdio credentials should be supplied to the server through its normal environment/configuration. Do not use a server that requires the FVK bridge to relay an OAuth bearer token. A local HMAC ledger is not remotely immutable: an attacker with the same OS-user privileges may be able to read the key and forge local metadata. Export verified audit ledgers to independently controlled storage as part of the host's retention policy.

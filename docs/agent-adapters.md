@@ -79,8 +79,10 @@ For framework-specific objects (for example, SDK message classes), explicitly co
 | Tool arguments | `guard_tool(tool)` or `enforce("tool_arguments", args)` | Before the tool executes |
 | Tool result | `guard_tool(tool)` or `enforce("tool_result", result)` | After tool execution, before result reaches the model |
 | Command output | `enforce("command_output", output)` | Before output enters the next agent context |
+| MCP request | `enforce("mcp_request", payload)` | MCP stdio bridge, before a resource/prompt request reaches the server |
+| MCP response | `enforce("mcp_response", payload)` | MCP stdio bridge, before resource/prompt/catalogue content reaches the client |
 
-For manual integrations, the adapter must be called at every relevant transition. A check placed after a model/tool has already received the data cannot protect that earlier boundary. On `AgentGuardError`, stop the transition; do not retry without the guard or fall back to allowing the payload.
+The two MCP stages are used by the FVK stdio proxy and are also available through `AgentGuardAdapter.enforce()` for integrations that own their MCP dispatch path. For manual integrations, the adapter must be called at every relevant transition. A check placed after a model/tool has already received the data cannot protect that earlier boundary. On `AgentGuardError`, stop the transition; do not retry without the guard or fall back to allowing the payload.
 
 ## Audit and trust boundary
 

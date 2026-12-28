@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/DevSpecOps/forgottenvaultkeys/blob/main/fvk/schemas/fvk.agent-mcp-policy.event.v1.schema.json",
   "title": "ForgottenVaultKeys MCP Policy Decision Event v1",
-  "description": "Payload-free, HMAC-authenticated MCP tool policy decision. Tool names are represented only by a keyed digest; arguments and results are never embedded.",
+  "description": "Payload-free, HMAC-authenticated MCP boundary policy decision. Tool names and method-scoped resource/prompt targets are represented only by a keyed digest; arguments and results are never embedded.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -18,7 +18,11 @@
     "agent_id": {"type": "string", "minLength": 1, "maxLength": 64},
     "session_id": {"type": "string", "minLength": 1, "maxLength": 64},
     "profile": {"type": "string", "minLength": 1, "maxLength": 64},
-    "tool_hmac": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "tool_hmac": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "Keyed HMAC identifier for a tool name or a method-scoped resource/prompt target digest; never the raw identifier."
+    },
     "decision": {"enum": ["allow", "deny"]},
     "reason": {"enum": [
       "profile_allow", "profile_not_allowlisted", "profile_denylist",

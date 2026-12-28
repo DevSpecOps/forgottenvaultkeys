@@ -140,7 +140,7 @@ class TestAgentGuardPolicyAndLedger(unittest.TestCase):
         self.assertGreater(report["finding_count"], 0)
 
     def test_every_supported_stage_is_recorded(self):
-        stages = ("input_context", "tool_arguments", "tool_result", "command_output")
+        stages = ("input_context", "tool_arguments", "tool_result", "command_output", "mcp_request", "mcp_response")
         for stage in stages:
             report = self.inspect("harmless stage test", stage=stage)
             self.assertEqual(report["stage"], stage)

@@ -50,13 +50,14 @@ python - "$WHEEL" <<'PY'
 from email.parser import Parser
 from pathlib import Path
 from zipfile import ZipFile
+import json
 import sys
 
 wheel = Path(sys.argv[1])
 with ZipFile(wheel) as archive:
     metadata_name = next(name for name in archive.namelist() if name.endswith(".dist-info/METADATA"))
     metadata = Parser().parsestr(archive.read(metadata_name).decode("utf-8"))
-    assert metadata.get("Version") == "1.6.0", metadata.get("Version")
+    assert metadata.get("Version") == "1.7.0", metadata.get("Version")
     assert metadata.get("Requires-Python") == ">=3.9", metadata.get("Requires-Python")
     assert not metadata.get_all("Requires-Dist", []), metadata.get_all("Requires-Dist", [])
     assert "fvk/agent_adapter.py" in archive.namelist()
@@ -67,6 +68,9 @@ with ZipFile(wheel) as archive:
     assert "fvk/schemas/fvk.agent-mcp-policy.anchor.v1.schema.json" in archive.namelist()
     assert "fvk/schemas/fvk.agent-mcp-policy.checkpoint.v1.schema.json" in archive.namelist()
     assert "fvk/schemas/fvk.agent-mcp-policy.rotation.v1.schema.json" in archive.namelist()
+    guard_schema = json.loads(archive.read("fvk/schemas/fvk.agent-guard.event.v1.schema.json"))
+    assert "mcp_request" in guard_schema["properties"]["stage"]["enum"]
+    assert "mcp_response" in guard_schema["properties"]["stage"]["enum"]
     print("Wheel metadata:", metadata.get("Version"), "Python", metadata.get("Requires-Python"), "runtime dependencies: []")
 PY
 
@@ -106,7 +110,7 @@ from fvk.agent_guard import (
     verify_agent_audit_log,
 )
 
-assert fvk.__version__ == "1.6.0", fvk.__version__
+assert fvk.__version__ == "1.7.0", fvk.__version__
 with tempfile.TemporaryDirectory() as temp:
     root = Path(temp)
     guard = AgentGuardAdapter(project_root=root, agent_id="internal-gate", session_id="smoke")
@@ -161,7 +165,7 @@ with tempfile.TemporaryDirectory() as proxy_temp:
         "_meta": {
             "io.modelcontextprotocol/protocolVersion": "2026-07-28",
             "io.modelcontextprotocol/clientCapabilities": {},
-            "io.modelcontextprotocol/clientInfo": {"name": "FVK", "version": "1.6.0"},
+            "io.modelcontextprotocol/clientInfo": {"name": "FVK", "version": "1.7.0"},
         },
         "params": {"name": "read_file", "arguments": {"path": "README.md"}},
     }
@@ -211,6 +215,60 @@ with tempfile.TemporaryDirectory() as proxy_temp:
     chain = verify_mcp_policy_archive_chain(proxy_root, ((policy_archive, policy_checkpoint),))
     assert chain["valid"] and chain["archived_events"] == 1 and chain["total_events"] == 2, chain
     print("Installed-wheel MCP stdio proxy + policy checkpoint/archive/chain smoke: PASS")
+
+with tempfile.TemporaryDirectory() as content_temp:
+    content_root = Path(content_temp)
+    common_meta = {
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {},
+        "io.modelcontextprotocol/clientInfo": {"name": "FVK-wheel-content-smoke", "version": "1.7.0"},
+    }
+    requests = [
+        {"jsonrpc": "2.0", "id": 81, "method": "resources/read", "_meta": common_meta,
+         "params": {"uri": "file:///wheel-smoke/readme.txt"}},
+        {"jsonrpc": "2.0", "id": 82, "method": "prompts/get", "_meta": common_meta,
+         "params": {"name": "wheel_smoke", "arguments": {"language": "python"}}},
+    ]
+    content_upstream = (
+        "import json,sys\n"
+        "for line in sys.stdin:\n"
+        " m=json.loads(line); method=m.get('method')\n"
+        " if method == 'server/discover': r={'resultType':'complete','supportedVersions':['2026-07-28'],'capabilities':{},'ttlMs':30000,'cacheScope':'private'}\n"
+        " elif method == 'resources/read': r={'resultType':'complete','contents':[{'uri':m['params']['uri'],'mimeType':'text/plain','text':'safe resource'}],'ttlMs':30000,'cacheScope':'private'}\n"
+        " elif method == 'prompts/get': r={'resultType':'complete','messages':[{'role':'user','content':{'type':'text','text':'safe prompt'}}]}\n"
+        " else: r={'resultType':'complete'}\n"
+        " if m.get('id') is not None: print(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':r}),flush=True)\n"
+    )
+    content_wire = b"".join(
+        (json.dumps(item, separators=(",", ":")).encode("utf-8") + b"\n") for item in requests
+    )
+    content_output = io.BytesIO()
+    content_status = run_stdio_proxy(
+        [sys.executable, "-c", content_upstream],
+        content_root,
+        agent_id="wheel-content-smoke",
+        session_id="opaque-wheel-content-session",
+        stdin=io.BytesIO(content_wire),
+        stdout=content_output,
+        stderr=io.StringIO(),
+    )
+    assert content_status == 0, content_status
+    content_responses = [json.loads(line) for line in content_output.getvalue().splitlines()]
+    by_id = {item["id"]: item for item in content_responses}
+    assert by_id[81]["result"]["contents"][0]["text"] == "safe resource"
+    assert by_id[82]["result"]["messages"][0]["content"]["text"] == "safe prompt"
+    content_policy = verify_mcp_tool_policy_log(content_root)
+    assert content_policy["valid"] and content_policy["allow"] == 2, content_policy
+    content_audit = verify_agent_audit_log(content_root)
+    assert content_audit["valid"] and content_audit["events"] == 4, content_audit
+    content_events = [
+        json.loads(line.decode("utf-8"))
+        for line in (content_root / ".fvk-cache" / "agent-guard.jsonl").read_bytes().splitlines()
+    ]
+    content_stages = [event["stage"] for event in content_events]
+    assert content_stages.count("mcp_request") == 2, content_stages
+    assert content_stages.count("mcp_response") == 2, content_stages
+    print("Installed-wheel MCP resources/read + prompts/get request/response smoke: PASS")
 print("Installed-wheel sync/async stream + HMAC checkpoint/archive smoke: PASS")
 PY
 done

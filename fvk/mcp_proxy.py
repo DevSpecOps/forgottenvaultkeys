@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import copy
 import fnmatch
+import hashlib
 import json
 import math
 import queue
@@ -29,6 +32,15 @@ MAX_PENDING_REQUESTS = 1024
 CLIENT_QUEUE_DEPTH = 4
 STDERR_BUFFER_CHUNK = 64 * 1024
 _PROTOCOL_VERSION_KEY = "io.modelcontextprotocol/protocolVersion"
+MCP_CONTENT_RESPONSE_METHODS = frozenset({
+    "tools/list",
+    "resources/read",
+    "resources/list",
+    "resources/templates/list",
+    "prompts/get",
+    "prompts/list",
+    "completion/complete",
+})
 
 
 class MCPProxyError(RuntimeError):
@@ -157,19 +169,214 @@ def _tool_execution_error(request_id: Any, modern: bool, message: str) -> Dict[s
     return {"jsonrpc": "2.0", "id": request_id, "result": result}
 
 
+def _valid_mcp_content_result(method: str, result: Any) -> bool:
+    """Validate the required shape of content-bearing MCP result objects."""
+    if not isinstance(result, dict):
+        return False
+    if method == "resources/read":
+        contents = result.get("contents")
+        if not isinstance(contents, list):
+            return False
+        for item in contents:
+            if not isinstance(item, dict) or not isinstance(item.get("uri"), str) or not item["uri"]:
+                return False
+            text_content = isinstance(item.get("text"), str)
+            blob_content = isinstance(item.get("blob"), str)
+            if text_content == blob_content:
+                return False
+        return True
+    if method == "prompts/get":
+        messages = result.get("messages")
+        if not isinstance(messages, list):
+            return False
+        for item in messages:
+            if (
+                not isinstance(item, dict)
+                or item.get("role") not in {"user", "assistant"}
+                or not isinstance(item.get("content"), dict)
+                or not isinstance(item["content"].get("type"), str)
+            ):
+                return False
+        return True
+    list_fields = {
+        "tools/list": "tools",
+        "resources/list": "resources",
+        "resources/templates/list": "resourceTemplates",
+        "prompts/list": "prompts",
+    }
+    if method in list_fields:
+        return isinstance(result.get(list_fields[method]), list)
+    if method == "completion/complete":
+        completion = result.get("completion")
+        return isinstance(completion, dict) and isinstance(completion.get("values"), list)
+    return True
+
+
 def _scan_result_payload(result: Any) -> Any:
-    """Include a concatenated content view so findings spanning content blocks are visible."""
+    """Preserve structured content while scanning all textual blocks across containers.
+
+    TextResourceContents and UTF-8 BlobResourceContents are inspected as text. Opaque
+    base64 image/audio blocks and non-UTF-8 resource blobs are retained as metadata-free
+    binary placeholders so entropy detection does not mistake media bytes for secrets.
+    """
     parts: List[str] = []
-    if isinstance(result, dict):
-        content = result.get("content")
-        if isinstance(content, list):
-            for item in content:
-                if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str):
-                    parts.append(item["text"])
+
+    def collect(value: Any) -> Any:
+        if isinstance(value, dict):
+            block_type = value.get("type")
+            sanitized: Dict[str, Any] = {}
+            for key, child in value.items():
+                if key == "text":
+                    if isinstance(child, str):
+                        parts.append(child)
+                    sanitized[key] = child
+                elif key == "blob":
+                    if not isinstance(child, str):
+                        raise MCPProxyError("MCP resource blob must be a base64 string")
+                    try:
+                        decoded = base64.b64decode(child, validate=True)
+                    except (binascii.Error, ValueError) as exc:
+                        raise MCPProxyError("MCP resource blob is not valid base64") from exc
+                    try:
+                        decoded_text = decoded.decode("utf-8")
+                    except UnicodeDecodeError:
+                        decoded_text = None
+                    if decoded_text:
+                        parts.append(decoded_text)
+                    sanitized["opaque_binary_blob_bytes"] = len(decoded)
+                elif key == "data" and block_type in {"image", "audio"}:
+                    if not isinstance(child, str):
+                        raise MCPProxyError("MCP image/audio data must be a base64 string")
+                    try:
+                        decoded_length = len(base64.b64decode(child, validate=True))
+                    except (binascii.Error, ValueError) as exc:
+                        raise MCPProxyError("MCP image/audio data is not valid base64") from exc
+                    sanitized["opaque_{0}_bytes".format(block_type)] = decoded_length
+                else:
+                    sanitized[key] = collect(child)
+            return sanitized
+        if isinstance(value, list):
+            return [collect(child) for child in value]
+        return value
+
+    sanitized_result = collect(result)
     if not parts:
-        return result
-    # Keep the original result structure and add one joined view for boundary-crossing secrets.
-    return {"mcp_result": result, "joined_text_content": "".join(parts)}
+        return sanitized_result
+    # The scanner receives the original JSON structure with opaque binary fields
+    # replaced by byte-count metadata. The joined view detects secrets split across
+    # resource contents, prompt messages and embedded text resource blocks.
+    return {"mcp_result": sanitized_result, "joined_text_content": "".join(parts)}
+
+
+def _profile_allows_target(profile: Dict[str, Any], kind: str, identifier: str) -> bool:
+    if kind == "tool":
+        deny = profile["deny_tools"]
+        allow = profile["allow_tools"]
+    elif kind == "resource":
+        deny = profile["deny_resources"]
+        allow = profile["allow_resources"]
+    else:
+        deny = profile["deny_prompts"]
+        allow = profile["allow_prompts"]
+    if any(fnmatch.fnmatchcase(identifier, pattern) for pattern in deny):
+        return False
+    return bool(allow) and any(fnmatch.fnmatchcase(identifier, pattern) for pattern in allow)
+
+
+def _profile_target_deny_reason(profile: Dict[str, Any], kind: str, identifier: str) -> str:
+    if kind == "tool":
+        deny = profile["deny_tools"]
+    elif kind == "resource":
+        deny = profile["deny_resources"]
+    else:
+        deny = profile["deny_prompts"]
+    return "profile_denylist" if any(fnmatch.fnmatchcase(identifier, pattern) for pattern in deny) else "profile_not_allowlisted"
+
+
+def _policy_target_id(kind: str, identifier: str) -> str:
+    """Create a bounded, method-scoped value before the policy ledger HMACs it."""
+    digest = hashlib.sha256(identifier.encode("utf-8")).hexdigest()
+    return "{0}:{1}".format(kind, digest)
+
+
+def _embedded_resource_targets(value: Any) -> List[str]:
+    """Return resource URIs represented by EmbeddedResource/ResourceLink blocks."""
+    found = set()
+
+    def visit(item: Any) -> None:
+        if isinstance(item, dict):
+            block_type = item.get("type")
+            if block_type == "resource_link":
+                uri = item.get("uri")
+                if isinstance(uri, str) and uri:
+                    found.add(uri)
+            # ResourceContents inside a ReadResourceResult or EmbeddedResource.
+            if "uri" in item and ("text" in item or "blob" in item):
+                uri = item.get("uri")
+                if isinstance(uri, str) and uri:
+                    found.add(uri)
+            for child in item.values():
+                visit(child)
+        elif isinstance(item, list):
+            for child in item:
+                visit(child)
+
+    visit(value)
+    return sorted(found)
+
+
+def _denied_embedded_resource_targets(
+    value: Any, profile: Dict[str, Any]
+) -> List[Tuple[str, str, str]]:
+    denied = []
+    for uri in _embedded_resource_targets(value):
+        if not _profile_allows_target(profile, "resource", uri):
+            denied.append(("resource", uri, _profile_target_deny_reason(profile, "resource", uri)))
+    return denied
+
+
+def _filter_mcp_list_result(
+    method: str, result: Dict[str, Any], profile: Dict[str, Any]
+) -> Tuple[Dict[str, Any], List[Tuple[str, str, str]]]:
+    """Filter resource/prompt catalogue entries against the selected profile.
+
+    Return a shallow-copied result plus payload-free deny metadata. Malformed entries
+    fail closed because a target that cannot be identified cannot be authorized.
+    """
+    fields = {
+        "tools/list": ("tools", "tool", "name"),
+        "resources/list": ("resources", "resource", "uri"),
+        "prompts/list": ("prompts", "prompt", "name"),
+        "resources/templates/list": ("resourceTemplates", "resource", "uriTemplate"),
+    }
+    if method not in fields:
+        return result, []
+    collection_name, kind, identifier_field = fields[method]
+    entries = result.get(collection_name)
+    if not isinstance(entries, list):
+        raise MCPProxyError("MCP {0} result omitted its {1} list".format(method, collection_name))
+    kept = []
+    denied: List[Tuple[str, str, str]] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise MCPProxyError("MCP {0} returned a malformed {1} entry".format(method, collection_name))
+        identifier = entry.get(identifier_field)
+        if (
+            not isinstance(identifier, str)
+            or not identifier
+            or len(identifier) > (8192 if kind == "resource" else 256 if kind == "prompt" else 128)
+            or any(ord(char) < 32 or ord(char) == 127 for char in identifier)
+        ):
+            raise MCPProxyError("MCP {0} returned an invalid target identifier".format(method))
+        if _profile_allows_target(profile, kind, identifier):
+            kept.append(entry)
+        else:
+            denied.append((kind, identifier, _profile_target_deny_reason(profile, kind, identifier)))
+    if not denied:
+        return result, []
+    filtered = dict(result)
+    filtered[collection_name] = kept
+    return filtered, denied
 
 
 def _profile_allows_tool(profile: Dict[str, Any], tool_name: str) -> bool:
@@ -207,6 +414,10 @@ def _resolve_profile(
         stage_modes["tool_arguments"] = profile["tool_arguments_mode"]
     if profile.get("tool_result_mode") is not None:
         stage_modes["tool_result"] = profile["tool_result_mode"]
+    if profile.get("mcp_request_mode") is not None:
+        stage_modes["mcp_request"] = profile["mcp_request_mode"]
+    if profile.get("mcp_response_mode") is not None:
+        stage_modes["mcp_response"] = profile["mcp_response_mode"]
     return profile_config, profile, stage_modes, selected_name
 
 
@@ -248,7 +459,7 @@ def run_stdio_proxy(
     stdout: Optional[BinaryIO] = None,
     stderr: Optional[Any] = None,
 ) -> int:
-    """Run an upstream MCP stdio server and guard client tools/call boundaries."""
+    """Run an upstream MCP stdio server and guard tool, resource and prompt boundaries."""
     input_stream = cast(BinaryIO, stdin if stdin is not None else getattr(sys.stdin, "buffer", sys.stdin))
     output_stream = cast(BinaryIO, stdout if stdout is not None else getattr(sys.stdout, "buffer", sys.stdout))
     error_stream = stderr if stderr is not None else sys.stderr
@@ -318,6 +529,24 @@ def run_stdio_proxy(
         flush = getattr(error_stream, "flush", None)
         if callable(flush):
             flush()
+
+    def audit_invalid_mcp_response(request: Dict[str, Any], result: Any) -> None:
+        """Inspect malformed content before suppression and record a safe decision."""
+        reason = "res_error"
+        try:
+            guard.enforce("mcp_response", _scan_result_payload(result))
+        except AgentGuardBlockedError:
+            reason = "res_block"
+        except (AgentGuardError, MCPProxyError):
+            reason = "res_error"
+        target = request.get("policy_target") or "mcp-method:" + str(request.get("method", "unknown"))
+        try:
+            record_mcp_tool_policy_decision(
+                root, guard.agent_id, guard.session_id, selected_profile_name,
+                target, "deny", reason,
+            )
+        except AgentGuardError:
+            pass
 
     def client_reader() -> None:
         try:
@@ -397,11 +626,26 @@ def run_stdio_proxy(
                                         and type(result_obj.get("isError")) is bool
                                     )
                                 if valid_result and result_type == "input_required":
-                                    valid_result = isinstance(result_obj.get("inputRequests"), dict)
-                                if valid_result and request.get("method") in {
-                                    "server/discover", "tools/list", "prompts/list", "resources/list",
-                                    "resources/read", "resources/templates/list",
-                                }:
+                                    valid_result = (
+                                        isinstance(result_obj.get("inputRequests"), dict)
+                                        or isinstance(result_obj.get("requestState"), str)
+                                    )
+                                if (
+                                    valid_result
+                                    and result_type == "complete"
+                                    and request.get("method") in MCP_CONTENT_RESPONSE_METHODS
+                                ):
+                                    valid_result = _valid_mcp_content_result(
+                                        request.get("method", ""), result_obj
+                                    )
+                                if (
+                                    valid_result
+                                    and result_type == "complete"
+                                    and request.get("method") in {
+                                        "server/discover", "tools/list", "prompts/list", "resources/list",
+                                        "resources/read", "resources/templates/list",
+                                    }
+                                ):
                                     ttl_ms = result_obj.get("ttlMs")
                                     valid_result = (
                                         isinstance(ttl_ms, int)
@@ -410,6 +654,8 @@ def run_stdio_proxy(
                                         and result_obj.get("cacheScope") in {"public", "private"}
                                     )
                             if not valid_result:
+                                if request.get("mcp_content_boundary") and "result" in message:
+                                    audit_invalid_mcp_response(request, result_obj)
                                 if request.get("tools_call"):
                                     try:
                                         record_mcp_tool_policy_decision(
@@ -428,10 +674,34 @@ def run_stdio_proxy(
                                         "FVK rejected an invalid modern MCP result.",
                                     )
                                 changed = True
+                        if (
+                            request.get("mcp_content_boundary")
+                            and not request.get("modern")
+                            and "result" in message
+                            and not _valid_mcp_content_result(request.get("method", ""), message["result"])
+                        ):
+                            audit_invalid_mcp_response(request, message["result"])
+                            message = _json_rpc_error(
+                                message["id"], -32603,
+                                "FVK rejected an invalid legacy MCP content result.",
+                            )
+                            changed = True
                         if request.get("tools_call"):
                             if "result" in message and not changed:
                                 try:
                                     guard.enforce("tool_result", _scan_result_payload(message["result"]))
+                                    denied_targets = _denied_embedded_resource_targets(message["result"], profile)
+                                    for target_kind, identifier, deny_reason in denied_targets:
+                                        record_mcp_tool_policy_decision(
+                                            root, guard.agent_id, guard.session_id, selected_profile_name,
+                                            _policy_target_id(target_kind, identifier), "deny", deny_reason,
+                                        )
+                                    if denied_targets:
+                                        message = _tool_execution_error(
+                                            message["id"], request["modern"],
+                                            "FVK denied an embedded resource target in the tool result.",
+                                        )
+                                        changed = True
                                 except AgentGuardBlockedError:
                                     try:
                                         record_mcp_tool_policy_decision(
@@ -445,7 +715,7 @@ def run_stdio_proxy(
                                         "FVK blocked this upstream tool result at the tool-result boundary.",
                                     )
                                     changed = True
-                                except AgentGuardError:
+                                except (AgentGuardError, MCPProxyError):
                                     try:
                                         record_mcp_tool_policy_decision(
                                             root, guard.agent_id, guard.session_id, selected_profile_name,
@@ -474,9 +744,122 @@ def run_stdio_proxy(
                                         "FVK blocked an unsafe upstream tool error response.",
                                     )
                                     changed = True
+                        if request.get("mcp_content_boundary") and not request.get("tools_call"):
+                            if "result" in message and not changed:
+                                try:
+                                    guard.enforce("mcp_response", _scan_result_payload(message["result"]))
+                                    denied_embedded = _denied_embedded_resource_targets(message["result"], profile)
+                                    for target_kind, identifier, deny_reason in denied_embedded:
+                                        record_mcp_tool_policy_decision(
+                                            root, guard.agent_id, guard.session_id, selected_profile_name,
+                                            _policy_target_id(target_kind, identifier), "deny", deny_reason,
+                                        )
+                                    if denied_embedded:
+                                        message = _json_rpc_error(
+                                            message["id"], -32001,
+                                            "FVK denied an embedded resource target in the MCP response.",
+                                        )
+                                        changed = True
+                                    method_name = str(request.get("method", ""))
+                                    if not changed and method_name in {
+                                        "tools/list", "resources/list", "prompts/list", "resources/templates/list"
+                                    }:
+                                        filtered_result, denied_targets = _filter_mcp_list_result(
+                                            method_name, message["result"], profile
+                                        )
+                                        for target_kind, identifier, deny_reason in denied_targets:
+                                            record_mcp_tool_policy_decision(
+                                                root, guard.agent_id, guard.session_id, selected_profile_name,
+                                                _policy_target_id(target_kind, identifier), "deny", deny_reason,
+                                            )
+                                        if denied_targets:
+                                            message["result"] = filtered_result
+                                            changed = True
+                                except AgentGuardBlockedError:
+                                    target = request.get("policy_target") or "mcp-method:" + str(request.get("method", "unknown"))
+                                    try:
+                                        record_mcp_tool_policy_decision(
+                                            root, guard.agent_id, guard.session_id, selected_profile_name,
+                                            target, "deny", "res_block",
+                                        )
+                                    except AgentGuardError:
+                                        pass
+                                    message = _json_rpc_error(
+                                        message["id"], -32001,
+                                        "FVK blocked an unsafe MCP server response before release.",
+                                    )
+                                    changed = True
+                                except (AgentGuardError, MCPProxyError):
+                                    target = request.get("policy_target") or "mcp-method:" + str(request.get("method", "unknown"))
+                                    try:
+                                        record_mcp_tool_policy_decision(
+                                            root, guard.agent_id, guard.session_id, selected_profile_name,
+                                            target, "deny", "res_error",
+                                        )
+                                    except AgentGuardError:
+                                        pass
+                                    message = _json_rpc_error(
+                                        message["id"], -32001,
+                                        "FVK could not verify an MCP server response; it was not released.",
+                                    )
+                                    changed = True
+                            elif "error" in message and not changed:
+                                try:
+                                    guard.enforce("mcp_response", {"upstream_rpc_error": message["error"]})
+                                except (AgentGuardBlockedError, AgentGuardError):
+                                    target = request.get("policy_target") or "mcp-method:" + str(request.get("method", "unknown"))
+                                    try:
+                                        record_mcp_tool_policy_decision(
+                                            root, guard.agent_id, guard.session_id, selected_profile_name,
+                                            target, "deny", "res_error",
+                                        )
+                                    except AgentGuardError:
+                                        pass
+                                    message = _json_rpc_error(
+                                        message["id"], -32001,
+                                        "FVK suppressed an unsafe MCP server error response.",
+                                    )
+                                    changed = True
                         payload = _encode_message(message) if changed else raw
                     else:
                         payload = raw
+                elif message.get("method") == "notifications/message":
+                    try:
+                        guard.enforce("mcp_response", _scan_result_payload(message.get("params", {})))
+                        denied_embedded = _denied_embedded_resource_targets(message.get("params", {}), profile)
+                        if denied_embedded:
+                            for target_kind, identifier, deny_reason in denied_embedded:
+                                record_mcp_tool_policy_decision(
+                                    root, guard.agent_id, guard.session_id, selected_profile_name,
+                                    _policy_target_id(target_kind, identifier), "deny", deny_reason,
+                                )
+                            log("upstream MCP logging notification containing a denied resource target was suppressed")
+                            continue
+                        record_mcp_tool_policy_decision(
+                            root, guard.agent_id, guard.session_id, selected_profile_name,
+                            "mcp-notification:message", "allow", "profile_allow",
+                        )
+                        payload = raw
+                    except AgentGuardBlockedError:
+                        try:
+                            record_mcp_tool_policy_decision(
+                                root, guard.agent_id, guard.session_id, selected_profile_name,
+                                "mcp-notification:message", "deny", "res_block",
+                            )
+                        except AgentGuardError:
+                            pass
+                        log("unsafe upstream MCP logging notification was suppressed")
+                        continue
+                    except (AgentGuardError, MCPProxyError):
+                        try:
+                            record_mcp_tool_policy_decision(
+                                root, guard.agent_id, guard.session_id, selected_profile_name,
+                                "mcp-notification:message", "deny", "res_error",
+                            )
+                        except AgentGuardError:
+                            pass
+                        log("MCP logging notification could not be verified and was suppressed")
+                        continue
                 else:
                     payload = raw
                 _write_all(output_stream, payload, output_lock)
@@ -499,7 +882,7 @@ def run_stdio_proxy(
             "_meta": {
                 _PROTOCOL_VERSION_KEY: CURRENT_MCP_VERSION,
                 "io.modelcontextprotocol/clientCapabilities": {},
-                "io.modelcontextprotocol/clientInfo": {"name": "ForgottenVaultKeys", "version": "1.6.0"},
+                "io.modelcontextprotocol/clientInfo": {"name": "ForgottenVaultKeys", "version": "1.7.0"},
             },
         }
         _write_process_input(upstream_stdin, _encode_message(request))
@@ -740,7 +1123,123 @@ def run_stdio_proxy(
                     )
                     continue
 
-            if method == "tools/call":
+            if method in {"resources/read", "prompts/get"}:
+                if "id" not in message:
+                    _write_all(
+                        output_stream,
+                        _encode_message(_json_rpc_error(None, -32600, "MCP resource and prompt reads require a request ID.")),
+                        output_lock,
+                    )
+                    continue
+                params = message.get("params")
+                kind = "resource" if method == "resources/read" else "prompt"
+                identifier = params.get("uri" if kind == "resource" else "name") if isinstance(params, dict) else None
+                maximum = 8192 if kind == "resource" else 256
+                if (
+                    not isinstance(params, dict)
+                    or not isinstance(identifier, str)
+                    or not identifier
+                    or len(identifier) > maximum
+                    or any(ord(char) < 32 or ord(char) == 127 for char in identifier)
+                ):
+                    _write_all(
+                        output_stream,
+                        _encode_message(_json_rpc_error(request_id, -32602, "Invalid MCP resource or prompt parameters.")),
+                        output_lock,
+                    )
+                    continue
+                if kind == "prompt":
+                    arguments = params.get("arguments", {})
+                    if not isinstance(arguments, dict) or not all(
+                        isinstance(key, str) and isinstance(value, str) for key, value in arguments.items()
+                    ):
+                        _write_all(
+                            output_stream,
+                            _encode_message(_json_rpc_error(request_id, -32602, "Invalid MCP prompt arguments.")),
+                            output_lock,
+                        )
+                        continue
+                policy_target = _policy_target_id(kind, identifier)
+                # Inspect first so the core Agent Guard ledger exists even when the
+                # resource/prompt profile subsequently denies this target.
+                try:
+                    guard.enforce("mcp_request", {"method": method, "params": params})
+                except AgentGuardBlockedError:
+                    try:
+                        record_mcp_tool_policy_decision(
+                            root, guard.agent_id, guard.session_id, selected_profile_name,
+                            policy_target, "deny", "agent_guard_block",
+                        )
+                    except AgentGuardError:
+                        log("MCP {0} request blocked; policy decision could not be recorded".format(kind))
+                    _write_all(
+                        output_stream,
+                        _encode_message(_json_rpc_error(request_id, -32001, "FVK blocked this MCP {0} request.".format(kind))),
+                        output_lock,
+                    )
+                    continue
+                except AgentGuardError:
+                    try:
+                        record_mcp_tool_policy_decision(
+                            root, guard.agent_id, guard.session_id, selected_profile_name,
+                            policy_target, "deny", "agent_guard_error",
+                        )
+                    except AgentGuardError:
+                        pass
+                    _write_all(
+                        output_stream,
+                        _encode_message(_json_rpc_error(request_id, -32001, "FVK could not verify this MCP request; it was not forwarded.")),
+                        output_lock,
+                    )
+                    continue
+                if not _profile_allows_target(profile, kind, identifier):
+                    reason = _profile_target_deny_reason(profile, kind, identifier)
+                    try:
+                        record_mcp_tool_policy_decision(
+                            root, guard.agent_id, guard.session_id, selected_profile_name,
+                            policy_target, "deny", reason,
+                        )
+                    except AgentGuardError:
+                        log("MCP {0} request denied; policy decision could not be recorded".format(kind))
+                    _write_all(
+                        output_stream,
+                        _encode_message(_json_rpc_error(request_id, -32001, "FVK policy profile denied this MCP {0}.".format(kind))),
+                        output_lock,
+                    )
+                    continue
+                try:
+                    record_mcp_tool_policy_decision(
+                        root, guard.agent_id, guard.session_id, selected_profile_name,
+                        policy_target, "allow", "profile_allow",
+                    )
+                except AgentGuardError:
+                    _write_all(
+                        output_stream,
+                        _encode_message(_json_rpc_error(request_id, -32001, "FVK could not record the MCP policy decision; the request was not forwarded.")),
+                        output_lock,
+                    )
+                    continue
+                if request_key is None:
+                    raise MCPProxyError("Internal MCP request ID tracking error")
+                with pending_lock:
+                    pending[request_key] = {
+                        "tools_call": False,
+                        "mcp_content_boundary": True,
+                        "policy_target": policy_target,
+                        "modern": _request_is_modern(message, legacy_peer),
+                        "method": method,
+                    }
+            elif method in MCP_CONTENT_RESPONSE_METHODS:
+                if request_key is not None:
+                    with pending_lock:
+                        pending[request_key] = {
+                            "tools_call": False,
+                            "mcp_content_boundary": True,
+                            "policy_target": "mcp-method:" + method,
+                            "modern": _request_is_modern(message, legacy_peer),
+                            "method": method,
+                        }
+            elif method == "tools/call":
                 if "id" not in message:
                     log("dropped a tools/call notification without a request ID")
                     continue

@@ -222,7 +222,7 @@ class AgentGuardAdapter:
         self.session_id = _safe_label(session_id, "session_id", uuid.uuid4().hex)
         self.config_override = copy.deepcopy(config) if config is not None else None
         self.stage_modes = dict(stage_modes or {})
-        allowed_stages = {"input_context", "tool_arguments", "tool_result", "command_output"}
+        allowed_stages = {"input_context", "tool_arguments", "tool_result", "command_output", "mcp_request", "mcp_response"}
         if set(self.stage_modes) - allowed_stages or any(
             mode not in {"block", "warn", "audit"} for mode in self.stage_modes.values()
         ):

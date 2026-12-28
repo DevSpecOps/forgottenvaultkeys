@@ -223,8 +223,14 @@ default_profile = "restricted"
 agents = ["codex", "cursor"]
 allow_tools = ["read_*", "search_*"]
 deny_tools = ["delete_*", "write_*"]
+allow_resources = ["file:///workspace/{name}"]
+deny_resources = ["*secret*"]
+allow_prompts = ["review_*"]
+deny_prompts = ["*_admin"]
 tool_arguments_mode = "block"
 tool_result_mode = "warn"
+mcp_request_mode = "block"
+mcp_response_mode = "audit"
 max_payload_bytes = 400000
 '''
         config = _validate_config(parse_toml_fallback(text))
@@ -232,6 +238,12 @@ max_payload_bytes = 400000
         self.assertEqual(config["agent_guard"]["default_profile"], "restricted")
         self.assertEqual(profile["max_payload_bytes"], 400000)
         self.assertEqual(profile["tool_result_mode"], "warn")
+        self.assertEqual(profile["allow_resources"], ["file:///workspace/{name}"])
+        self.assertEqual(profile["deny_resources"], ["*secret*"])
+        self.assertEqual(profile["allow_prompts"], ["review_*"])
+        self.assertEqual(profile["deny_prompts"], ["*_admin"])
+        self.assertEqual(profile["mcp_request_mode"], "block")
+        self.assertEqual(profile["mcp_response_mode"], "audit")
 
     def test_profile_inherits_global_payload_limit_and_cannot_raise_it(self):
         self.write_config(
@@ -262,6 +274,8 @@ max_payload_bytes = 400000
             '[agent_guard]\ndefault_profile = "missing"\n',
             '[agent_guard]\ndefault_profile = "strict"\n[agent_guard.profiles.strict]\nagents = ["*"]\nmode = "passthrough"\n',
             '[agent_guard]\ndefault_profile = "strict"\n[agent_guard.profiles.strict]\nagents = ["*"]\nallow_tools = ["bad[glob]"]\n',
+            '[agent_guard]\ndefault_profile = "strict"\n[agent_guard.profiles.strict]\nagents = ["*"]\nallow_resources = ["bad[glob]"]\n',
+            '[agent_guard]\ndefault_profile = "strict"\n[agent_guard.profiles.strict]\nagents = ["*"]\nmcp_response_mode = "passthrough"\n',
         ]
         for config in invalid_configs:
             with self.subTest(config=config):
