@@ -5,7 +5,6 @@ from __future__ import annotations
 import base64
 import binascii
 import copy
-import fnmatch
 import hashlib
 import json
 import math
@@ -24,6 +23,7 @@ from fvk.agent_adapter import AgentGuardAdapter, AgentGuardBlockedError
 from fvk.agent_guard import AgentGuardError
 from fvk.agent_policy import record_mcp_tool_policy_decision
 from fvk.config import FVKConfigError, load_config
+from fvk.policy_engine import ProfilePolicyEngine
 
 MAX_MCP_LINE_BYTES = 16 * 1024 * 1024
 CURRENT_MCP_VERSION = "2026-07-28"
@@ -541,31 +541,6 @@ def _scan_result_payload(result: Any) -> Any:
     return {"mcp_result": sanitized_result, "joined_text_content": "".join(parts)}
 
 
-def _profile_allows_target(profile: Dict[str, Any], kind: str, identifier: str) -> bool:
-    if kind == "tool":
-        deny = profile["deny_tools"]
-        allow = profile["allow_tools"]
-    elif kind == "resource":
-        deny = profile["deny_resources"]
-        allow = profile["allow_resources"]
-    else:
-        deny = profile["deny_prompts"]
-        allow = profile["allow_prompts"]
-    if any(fnmatch.fnmatchcase(identifier, pattern) for pattern in deny):
-        return False
-    return bool(allow) and any(fnmatch.fnmatchcase(identifier, pattern) for pattern in allow)
-
-
-def _profile_target_deny_reason(profile: Dict[str, Any], kind: str, identifier: str) -> str:
-    if kind == "tool":
-        deny = profile["deny_tools"]
-    elif kind == "resource":
-        deny = profile["deny_resources"]
-    else:
-        deny = profile["deny_prompts"]
-    return "profile_denylist" if any(fnmatch.fnmatchcase(identifier, pattern) for pattern in deny) else "profile_not_allowlisted"
-
-
 def _policy_target_id(kind: str, identifier: str) -> str:
     """Create a bounded, method-scoped value before the policy ledger HMACs it."""
     digest = hashlib.sha256(identifier.encode("utf-8")).hexdigest()
@@ -599,17 +574,18 @@ def _embedded_resource_targets(value: Any) -> List[str]:
 
 
 def _denied_embedded_resource_targets(
-    value: Any, profile: Dict[str, Any]
+    value: Any, policy_engine: ProfilePolicyEngine
 ) -> List[Tuple[str, str, str]]:
     denied = []
     for uri in _embedded_resource_targets(value):
-        if not _profile_allows_target(profile, "resource", uri):
-            denied.append(("resource", uri, _profile_target_deny_reason(profile, "resource", uri)))
+        decision = policy_engine.evaluate_resource(uri)
+        if not decision.allowed:
+            denied.append(("resource", uri, decision.reason))
     return denied
 
 
 def _filter_mcp_list_result(
-    method: str, result: Dict[str, Any], profile: Dict[str, Any]
+    method: str, result: Dict[str, Any], policy_engine: ProfilePolicyEngine
 ) -> Tuple[Dict[str, Any], List[Tuple[str, str, str]]]:
     """Filter resource/prompt catalogue entries against the selected profile.
 
@@ -641,29 +617,17 @@ def _filter_mcp_list_result(
             or any(ord(char) < 32 or ord(char) == 127 for char in identifier)
         ):
             raise MCPProxyError("MCP {0} returned an invalid target identifier".format(method))
-        if _profile_allows_target(profile, kind, identifier):
+        decision = policy_engine.evaluate_target(kind, identifier)
+        if decision.allowed:
             kept.append(entry)
         else:
-            denied.append((kind, identifier, _profile_target_deny_reason(profile, kind, identifier)))
+            denied.append((kind, identifier, decision.reason))
     if not denied:
         return result, []
     filtered = dict(result)
     filtered[collection_name] = kept
     return filtered, denied
 
-
-def _profile_allows_tool(profile: Dict[str, Any], tool_name: str) -> bool:
-    if any(fnmatch.fnmatchcase(tool_name, pattern) for pattern in profile["deny_tools"]):
-        return False
-    allowed = profile["allow_tools"]
-    return bool(allowed) and any(fnmatch.fnmatchcase(tool_name, pattern) for pattern in allowed)
-
-
-
-def _profile_deny_reason(profile: Dict[str, Any], tool_name: str) -> str:
-    if any(fnmatch.fnmatchcase(tool_name, pattern) for pattern in profile["deny_tools"]):
-        return "profile_denylist"
-    return "profile_not_allowlisted"
 
 def _resolve_profile(
     project_root: Path, agent_id: str, profile_name: Optional[str]
@@ -675,7 +639,7 @@ def _resolve_profile(
     if selected_name not in profiles:
         raise FVKConfigError("Unknown Agent Guard policy profile: {0}".format(selected_name))
     profile = profiles[selected_name]
-    if not any(fnmatch.fnmatchcase(agent_id, pattern) for pattern in profile["agents"]):
+    if not ProfilePolicyEngine(profile).evaluate_agent(agent_id).allowed:
         raise FVKConfigError("The selected Agent Guard profile does not match this agent ID")
 
     profile_config = copy.deepcopy(config)
@@ -778,6 +742,7 @@ def run_stdio_proxy(
         profile_config, profile, stage_modes, selected_profile_name = _resolve_profile(
             root, guard.agent_id, profile_name
         )
+        policy_engine = ProfilePolicyEngine(profile)
         guard = AgentGuardAdapter(
             root,
             agent_id=guard.agent_id,
@@ -1046,7 +1011,7 @@ def run_stdio_proxy(
                                         "tool_result",
                                         _scan_result_payload(_mcp_result_inspection_view(message["result"])),
                                     )
-                                    denied_targets = _denied_embedded_resource_targets(message["result"], profile)
+                                    denied_targets = _denied_embedded_resource_targets(message["result"], policy_engine)
                                     for target_kind, identifier, deny_reason in denied_targets:
                                         record_mcp_tool_policy_decision(
                                             root, guard.agent_id, guard.session_id, selected_profile_name,
@@ -1107,7 +1072,7 @@ def run_stdio_proxy(
                                         "mcp_response",
                                         _scan_result_payload(_mcp_result_inspection_view(message["result"])),
                                     )
-                                    denied_embedded = _denied_embedded_resource_targets(message["result"], profile)
+                                    denied_embedded = _denied_embedded_resource_targets(message["result"], policy_engine)
                                     for target_kind, identifier, deny_reason in denied_embedded:
                                         record_mcp_tool_policy_decision(
                                             root, guard.agent_id, guard.session_id, selected_profile_name,
@@ -1124,7 +1089,7 @@ def run_stdio_proxy(
                                         "tools/list", "resources/list", "prompts/list", "resources/templates/list"
                                     }:
                                         filtered_result, denied_targets = _filter_mcp_list_result(
-                                            method_name, message["result"], profile
+                                            method_name, message["result"], policy_engine
                                         )
                                         for target_kind, identifier, deny_reason in denied_targets:
                                             record_mcp_tool_policy_decision(
@@ -1327,7 +1292,7 @@ def run_stdio_proxy(
                 elif message.get("method") == "notifications/message":
                     try:
                         guard.enforce("mcp_response", _scan_result_payload(message.get("params", {})))
-                        denied_embedded = _denied_embedded_resource_targets(message.get("params", {}), profile)
+                        denied_embedded = _denied_embedded_resource_targets(message.get("params", {}), policy_engine)
                         if denied_embedded:
                             for target_kind, identifier, deny_reason in denied_embedded:
                                 record_mcp_tool_policy_decision(
@@ -1383,7 +1348,7 @@ def run_stdio_proxy(
                 "_meta": {
                     _PROTOCOL_VERSION_KEY: CURRENT_MCP_VERSION,
                     "io.modelcontextprotocol/clientCapabilities": {},
-                    "io.modelcontextprotocol/clientInfo": {"name": "ForgottenVaultKeys", "version": "1.9.0"},
+                    "io.modelcontextprotocol/clientInfo": {"name": "ForgottenVaultKeys", "version": "1.10.0"},
                 },
             },
         }
@@ -1841,8 +1806,9 @@ def run_stdio_proxy(
                         output_lock,
                     )
                     continue
-                if not _profile_allows_target(profile, kind, identifier):
-                    reason = _profile_target_deny_reason(profile, kind, identifier)
+                target_decision = policy_engine.evaluate_target(kind, identifier)
+                if not target_decision.allowed:
+                    reason = target_decision.reason
                     try:
                         record_mcp_tool_policy_decision(
                             root, guard.agent_id, guard.session_id, selected_profile_name,
@@ -1965,8 +1931,9 @@ def run_stdio_proxy(
                     )
                     continue
 
-                if not _profile_allows_tool(profile, tool_name):
-                    reason = _profile_deny_reason(profile, tool_name)
+                tool_decision = policy_engine.evaluate_tool(tool_name)
+                if not tool_decision.allowed:
+                    reason = tool_decision.reason
                     try:
                         record_mcp_tool_policy_decision(
                             root, guard.agent_id, guard.session_id, selected_profile_name,

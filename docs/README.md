@@ -19,6 +19,7 @@
 - [Agent Security and Event Protocol](agent-security.md)
 - [Agent Runtime Adapters](agent-adapters.md)
 - [Agent Audit Integrity](agent-audit-integrity.md)
+- [Policy Engine Core](policy-engine.md) — pure transport-neutral v1 profile decision core and its compatibility guarantees.
 - [MCP stdio proxy](mcp-proxy.md)
 - [Policy ledger lifecycle](policy-ledger-lifecycle.md)
 - [Release and CI policy](release-policy.md)

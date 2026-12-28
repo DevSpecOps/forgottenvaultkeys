@@ -5,7 +5,7 @@
 [![Python](https://img.shields.io/pypi/pyversions/forgottenvaultkeys)](https://pypi.org/project/forgottenvaultkeys/)
 [![License](https://img.shields.io/pypi/l/forgottenvaultkeys)](LICENSE)
 
-**A zero-runtime-dependency secret scanner, explainable findings engine, policy governance toolkit, AI-agent security guard and MCP stdio policy proxy for Python 3.9+.**
+**A zero-runtime-dependency secret scanner, explainable findings engine, policy governance toolkit, transport-neutral agent policy engine, AI-agent security guard and MCP stdio policy proxy for Python 3.9+.**
 
 ForgottenVaultKeys scans source trees, staged Git changes and Git history; detects hardcoded credentials and high-entropy values; provides local policy governance, explainable finding evidence, secret-free finding baselines, SARIF output, pre-commit integration, a ready-to-use GitHub Action and a local HMAC-audited gate for AI-agent payloads.
 
@@ -222,7 +222,7 @@ The audit ledger detects modified events and internal gaps while its local HMAC 
 
 See [Agent Guard Streaming and Audit Integrity](docs/agent-audit-integrity.md) and [Agent Security and Event Protocol](docs/agent-security.md) for the [versioned JSON Schema](fvk/schemas/fvk.agent-guard.event.v1.schema.json), threat model, adapter contract and measured local overhead. The 25-payload microbenchmark measured about 11.7 ms per full guard inspection on the MacBook Pro i9-backed container; see [benchmark results](docs/benchmarks/fvk-agent-guard-hyperfine.json).
 
-### MCP stdio bridge and policy profiles (v1.9)
+### MCP stdio bridge and policy profiles (v1.10)
 
 ```bash
 fvk mcp-proxy --root . --agent codex --profile read_only -- python -m example_mcp_server
@@ -235,7 +235,7 @@ fvk agent-guard policy-verify-chain --root . \
   --segment /secure/audit/mcp-policy-000001.jsonl /secure/audit/mcp-policy-000001.checkpoint.json
 ```
 
-The SDK-free stdio bridge checks MCP `tools/call`, `resources/read` and `prompts/get` requests before forwarding, then inspects their responses before release. For MCP 2026-07-28, per-request metadata is read from `params._meta`; MRTR `inputResponses` are scanned before forwarding, while server-owned `requestState` remains opaque and is passed through unchanged. `InputRequiredResult` and its `inputRequests` are validated against the originating method and the client capabilities declared for that request. The bridge also scans content-bearing catalogues and logging notifications, filters tool/resource/prompt listings by profile, enforces resource URI restrictions on embedded resource links in prompt/tool results, and supports separate MCP request/response enforcement modes. v1.9 adds request cancellation, active progress-token correlation, inspected/rate-limited progress notifications, and configurable idle plus hard request deadlines; long-lived `subscriptions/listen` streams are exempt from those deadlines. Policy records contain only keyed target digests and safe metadata, never raw URIs, prompt names, arguments or result content. v1.6 adds signed segment anchors/checkpoints, crash-recoverable archival, automatic fail-closed rotation to an operator-provisioned external directory and whole-history chain verification. Existing MCP event records remain unchanged; archives are never auto-deleted. See [MCP stdio Proxy and Policy Profiles](docs/mcp-proxy.md) and [MCP Policy Ledger Lifecycle](docs/policy-ledger-lifecycle.md) for the operational and security contract.
+The SDK-free stdio bridge checks MCP `tools/call`, `resources/read` and `prompts/get` requests before forwarding, then inspects their responses before release. v1.10 extracts the existing case-sensitive profile rules into the reusable, transport-neutral `ProfilePolicyEngine`; this is the v1 glob-policy core, not yet the v2 capability/lease authorization model. For MCP 2026-07-28, per-request metadata is read from `params._meta`; MRTR `inputResponses` are scanned before forwarding, while server-owned `requestState` remains opaque and is passed through unchanged. `InputRequiredResult` and its `inputRequests` are validated against the originating method and the client capabilities declared for that request. The bridge also scans content-bearing catalogues and logging notifications, filters tool/resource/prompt listings by profile, enforces resource URI restrictions on embedded resource links in prompt/tool results, and supports separate MCP request/response enforcement modes. v1.9 adds request cancellation, active progress-token correlation, inspected/rate-limited progress notifications, and configurable idle plus hard request deadlines; long-lived `subscriptions/listen` streams are exempt from those deadlines. Policy records contain only keyed target digests and safe metadata, never raw URIs, prompt names, arguments or result content. v1.6 adds signed segment anchors/checkpoints, crash-recoverable archival, automatic fail-closed rotation to an operator-provisioned external directory and whole-history chain verification. Existing MCP event records remain unchanged; archives are never auto-deleted. See [MCP stdio Proxy and Policy Profiles](docs/mcp-proxy.md), [Policy Engine Core](docs/policy-engine.md) and [MCP Policy Ledger Lifecycle](docs/policy-ledger-lifecycle.md) for the operational and security contract.
 
 ## Incremental Git scanning
 
@@ -264,7 +264,7 @@ SARIF uses version `2.1.0` and repository-relative artifact paths. Finding snipp
 
 ## GitHub Action
 
-The latest public action reference remains `v1.1.0`; intermediate versions `v1.2.0`–`v1.9.0` are internal milestones and are not published as separate tags. The public action reference advances at the next major checkpoint (`v2.0.0`).
+The latest public action reference remains `v1.1.0`; intermediate versions `v1.2.0`–`v1.10.0` are internal milestones and are not published as separate tags. The public action reference advances at the next major checkpoint (`v2.0.0`).
 
 ```yaml
 name: Secret Scan

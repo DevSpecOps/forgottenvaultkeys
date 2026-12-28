@@ -2,6 +2,25 @@
 
 All notable changes to ForgottenVaultKeys are documented here.
 
+## [1.10.0] — 2026-12-29
+
+### Added
+
+- A pure, transport-neutral `ProfilePolicyEngine` API for evaluating the existing agent identity and MCP tool/resource/prompt profile rules. Decisions include the allow/deny state, the established reason code and the first matched pattern for safe, deterministic explanation.
+- Focused unit coverage for case-sensitive glob matching, deny precedence, empty allowlists, profile-agent matching, immutable rule snapshots, invalid inputs and stable decision reasons.
+- Policy Engine Core documentation describing the separation between policy decisions and transport/audit responsibilities.
+
+### Changed
+
+- The MCP stdio proxy now delegates tool, resource, prompt, catalogue and embedded-resource target decisions to the shared policy engine instead of maintaining duplicate inline glob matchers.
+- Profile-agent selection uses the same engine before an upstream process is launched.
+
+### Security and compatibility notes
+
+- This is an extraction of v1 profile semantics, not the v2 capability engine. Case-sensitive `fnmatchcase` behavior, deny-overrides-allow, empty-allowlist denial, legacy `profile_allow` / `profile_denylist` / `profile_not_allowlisted` reason codes, and existing profile configuration remain unchanged.
+- The engine performs no configuration I/O, MCP parsing, payload scanning, audit writes or network operations. Detailed `.fvk.toml` syntax validation remains in `fvk.config`; transport validation and fail-closed ledger writes remain in their existing layers.
+- Python >=3.9, zero runtime dependencies, existing MCP wire behavior and persisted audit schemas are preserved. Version 1.10.0 is an internal milestone and is not individually tagged or published.
+
 ## [1.9.0] — 2026-12-29
 
 ### Added
