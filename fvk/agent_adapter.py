@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import inspect
 import json
 import math
@@ -213,10 +214,19 @@ class AgentGuardAdapter:
         project_root: Optional[Path] = None,
         agent_id: str = "generic",
         session_id: Optional[str] = None,
+        config: Optional[Dict[str, Any]] = None,
+        stage_modes: Optional[Dict[str, str]] = None,
     ) -> None:
         self.project_root = Path(project_root or Path.cwd()).resolve()
         self.agent_id = _safe_label(agent_id, "agent_id", "generic")
         self.session_id = _safe_label(session_id, "session_id", uuid.uuid4().hex)
+        self.config_override = copy.deepcopy(config) if config is not None else None
+        self.stage_modes = dict(stage_modes or {})
+        allowed_stages = {"input_context", "tool_arguments", "tool_result", "command_output"}
+        if set(self.stage_modes) - allowed_stages or any(
+            mode not in {"block", "warn", "audit"} for mode in self.stage_modes.values()
+        ):
+            raise AgentGuardError("Agent Guard adapter received an invalid stage-specific mode")
 
     def inspect(self, stage: str, payload: Any) -> Dict[str, Any]:
         """Inspect and audit text or structured payload; return the v1.2-compatible report."""
@@ -235,12 +245,18 @@ class AgentGuardAdapter:
         report: Optional[Dict[str, Any]] = None
         inspection_failed = False
         try:
+            inspection_config = self.config_override
+            stage_mode = self.stage_modes.get(stage)
+            if inspection_config is not None and stage_mode is not None:
+                inspection_config = copy.deepcopy(inspection_config)
+                inspection_config["agent_guard"]["mode"] = stage_mode
             report = inspect_agent_payload(
                 text,
                 stage=stage,
                 agent_id=self.agent_id,
                 session_id=self.session_id,
                 project_root=self.project_root,
+                config=inspection_config,
             )
         except Exception as error:
             _discard_exception(error)
@@ -278,7 +294,7 @@ class AgentGuardAdapter:
 
     def _stream_limit(self) -> int:
         try:
-            config = load_config(self.project_root)
+            config = self.config_override if self.config_override is not None else load_config(self.project_root)
             return int(config["agent_guard"]["max_payload_bytes"])
         except Exception as error:
             _discard_exception(error)

@@ -1,9 +1,9 @@
 """
-ForgottenVaultKeys (fvk) v1.4.0 — Zero-dependency secret scanner, adaptive
-Markov false-positive suppressor, AST blast-radius analyzer, runtime vault
-injector, cryptographic canary generator, and Merkle commit shield.
+ForgottenVaultKeys (fvk) v1.5.0 — Zero-dependency secret scanner, AI-agent
+security adapter, MCP stdio policy proxy, HMAC audit tooling, adaptive Markov
+false-positive suppressor, AST blast-radius analyzer and Merkle commit shield.
 """
-__version__ = "1.4.0"
+__version__ = "1.5.0"
 
 from fvk.adaptive_ml import load_local_markov_profile, train_local_markov_profile
 from fvk.agent_adapter import AgentGuardAdapter, AgentGuardBlockedError
@@ -14,6 +14,13 @@ from fvk.agent_guard import (
     inspect_agent_payload,
     verify_agent_audit_checkpoint,
     verify_agent_audit_log,
+)
+from fvk.agent_policy import (
+    POLICY_EVENT_SCHEMA,
+    export_agent_guard_audit,
+    record_mcp_tool_policy_decision,
+    summarize_agent_guard_audit,
+    verify_mcp_tool_policy_log,
 )
 from fvk.attestation import (
     compute_merkle_root,
@@ -27,6 +34,7 @@ from fvk.canary import generate_canary_token, inspect_canary_token
 from fvk.diff_scanner import scan_git_diff
 from fvk.explain import explain_finding, explain_why_not
 from fvk.git_shield import build_commit_trailer, verify_head_commit
+from fvk.mcp_proxy import MCPProxyError, run_stdio_proxy
 from fvk.ml_filter import is_likely_secret, length_normalized_entropy, markov_log_likelihood
 from fvk.policy import audit_suppressions, filter_suppressions
 from fvk.pqc_auditor import audit_crypto_agility
@@ -74,6 +82,13 @@ __all__ = [
     "load_local_markov_profile",
     "load_vault_env",
     "markov_log_likelihood",
+    "MCPProxyError",
+    "run_stdio_proxy",
+    "POLICY_EVENT_SCHEMA",
+    "record_mcp_tool_policy_decision",
+    "verify_mcp_tool_policy_log",
+    "summarize_agent_guard_audit",
+    "export_agent_guard_audit",
     "run_with_vault",  # fvk:ignore reason="public API symbol export, not a credential"
     "scan_directory",
     "scan_file",

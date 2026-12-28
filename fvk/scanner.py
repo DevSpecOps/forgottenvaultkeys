@@ -1,5 +1,5 @@
 """
-ForgottenVaultKeys (fvk) v1.4.0 — Zero-dependency secret scanner, ML bigram
+ForgottenVaultKeys (fvk) v1.5.0 — Zero-dependency secret scanner, ML bigram
 false-positive suppressor, AST blast-radius analyzer, runtime vault injector,
 and cryptographic commit shield.
 """
@@ -901,6 +901,36 @@ def main(argv: Optional[List[str]] = None) -> None:
     arguments = list(sys.argv[1:] if argv is None else argv)
     subcmd = arguments[0] if arguments else ""
 
+    if subcmd == "mcp-proxy":
+        from fvk.mcp_proxy import run_stdio_proxy
+
+        proxy_parser = argparse.ArgumentParser(
+            prog="fvk mcp-proxy",
+            description="Guard MCP stdio tools/call arguments and results before forwarding them.",
+        )
+        proxy_parser.add_argument("--root", default=".", help="Project root containing .fvk.toml and the audit ledger")
+        proxy_parser.add_argument("--agent", default="generic", help="Stable ASCII agent identifier for audit events")
+        proxy_parser.add_argument("--profile", help="Named [agent_guard.profiles.NAME] policy; defaults to agent_guard.default_profile")
+        proxy_parser.add_argument("--session", help="Opaque session label for audit correlation")
+        proxy_parser.add_argument("--shutdown-timeout", type=float, default=5.0)
+        proxy_parser.add_argument("command", nargs=argparse.REMAINDER, help="Upstream server argv after --; no shell is used")
+        proxy_args = proxy_parser.parse_args(arguments[1:])
+        command = list(proxy_args.command)
+        if command and command[0] == "--":
+            command.pop(0)
+        if not command:
+            proxy_parser.error("provide an upstream server command after '--'")
+        sys.exit(
+            run_stdio_proxy(
+                command,
+                Path(proxy_args.root),
+                agent_id=proxy_args.agent,
+                profile_name=proxy_args.profile,
+                session_id=proxy_args.session,
+                shutdown_timeout=proxy_args.shutdown_timeout,
+            )
+        )
+
     if subcmd == "agent-guard":
         from fvk.agent_guard import (
             AgentGuardError,
@@ -909,6 +939,11 @@ def main(argv: Optional[List[str]] = None) -> None:
             inspect_agent_payload,
             verify_agent_audit_checkpoint,
             verify_agent_audit_log,
+        )
+        from fvk.agent_policy import (
+            export_agent_guard_audit,
+            summarize_agent_guard_audit,
+            verify_mcp_tool_policy_log,
         )
 
         guard_parser = argparse.ArgumentParser(
@@ -942,9 +977,18 @@ def main(argv: Optional[List[str]] = None) -> None:
         verify_checkpoint_parser.add_argument("--ledger", help="Archived JSONL segment; omit to verify the live ledger")
         verify_checkpoint_parser.add_argument("--root", default=".")
         verify_checkpoint_parser.add_argument("--json", action="store_true")
+        report_parser = guard_commands.add_parser("report", help="Summarize verified audit decisions without payloads or tool names.")
+        report_parser.add_argument("--root", default=".")
+        report_parser.add_argument("--json", action="store_true")
+        export_parser = guard_commands.add_parser("export", help="Export verified payload-free audit JSONL ledgers.")
+        export_parser.add_argument("--root", default=".")
+        export_parser.add_argument("--out", required=True, help="Agent Guard event ledger destination")
+        export_parser.add_argument("--policy-out", help="Optional MCP policy-decision ledger destination")
+        export_parser.add_argument("--force", action="store_true", help="Atomically replace existing output files")
+        export_parser.add_argument("--json", action="store_true", help="Write a JSON export summary")
         guard_args = guard_parser.parse_args(arguments[1:])
         if guard_args.guard_command is None:
-            guard_parser.error("choose a command: inspect, verify, checkpoint, archive or verify-checkpoint")
+            guard_parser.error("choose a command: inspect, verify, report, export, checkpoint, archive or verify-checkpoint")
         root = Path(guard_args.root).resolve()
         try:
             if guard_args.guard_command == "inspect":
@@ -983,6 +1027,20 @@ def main(argv: Optional[List[str]] = None) -> None:
 
             if guard_args.guard_command == "verify":
                 report = verify_agent_audit_log(root)
+                policy_report = verify_mcp_tool_policy_log(root)
+                report["mcp_policy"] = policy_report
+                report["valid"] = bool(report.get("valid") and policy_report.get("valid"))
+                if not policy_report.get("valid"):
+                    report["error"] = "MCP policy audit verification failed: {0}".format(policy_report.get("error"))
+            elif guard_args.guard_command == "report":
+                report = summarize_agent_guard_audit(root)
+            elif guard_args.guard_command == "export":
+                report = export_agent_guard_audit(
+                    root,
+                    Path(guard_args.out),
+                    Path(guard_args.policy_out) if guard_args.policy_out else None,
+                    overwrite=guard_args.force,
+                )
             elif guard_args.guard_command == "checkpoint":
                 report = create_agent_audit_checkpoint(root, Path(guard_args.out), overwrite=guard_args.force)
             elif guard_args.guard_command == "archive":
@@ -1384,7 +1442,7 @@ def main(argv: Optional[List[str]] = None) -> None:
             "explain --why-not <file> [--root <project>], policy audit [path], "
             "agent-guard inspect --stage <stage> (stdin), agent-guard verify, "
             "train [path], attest [path], verify <attestation>, drift <baseline> <candidate>, "
-            "shield, canary, crypto-audit [path]."
+            "shield, canary, crypto-audit [path], mcp-proxy [options] -- <server argv>."
         ),
     )
     parser.add_argument("paths", nargs="*", default=["."])

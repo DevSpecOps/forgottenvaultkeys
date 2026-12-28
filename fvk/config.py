@@ -32,7 +32,22 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     },
     "baseline": {"path": ".fvk-baseline.json"},
     "suppressions": [],
-    "agent_guard": {"mode": "block", "max_payload_bytes": 1_000_000},
+    "agent_guard": {
+        "mode": "block",
+        "max_payload_bytes": 1_000_000,
+        "default_profile": "default",
+        "profiles": {
+            "default": {
+                "agents": ["*"],
+                "allow_tools": ["*"],
+                "deny_tools": [],
+                "mode": None,
+                "tool_arguments_mode": None,
+                "tool_result_mode": None,
+                "max_payload_bytes": None,
+            }
+        },
+    },
 }
 
 _CONFIG_KEYS = {
@@ -47,7 +62,7 @@ _CONFIG_KEYS = {
         "exclude_files",
     },
     "baseline": {"path"},
-    "agent_guard": {"mode", "max_payload_bytes"},
+    "agent_guard": {"mode", "max_payload_bytes", "default_profile", "profiles"},
 }
 
 
@@ -233,7 +248,30 @@ def _validate_config(raw: Dict[str, Any]) -> Dict[str, Any]:
         for key, value in values.items():
             if key not in _CONFIG_KEYS[section]:
                 raise FVKConfigError("Unknown configuration key: {0}.{1}".format(section, key))
-            config[section][key] = value
+            if section == "agent_guard" and key == "profiles":
+                if not isinstance(value, dict):
+                    raise FVKConfigError("agent_guard.profiles must be a table of named profiles")
+                merged_profiles = {}
+                profile_defaults = {
+                    "agents": ["*"],
+                    "allow_tools": ["*"],
+                    "deny_tools": [],
+                    "mode": None,
+                    "tool_arguments_mode": None,
+                    "tool_result_mode": None,
+                    "max_payload_bytes": None,
+                }
+                for profile_name, profile_values in value.items():
+                    if not isinstance(profile_name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", profile_name):
+                        raise FVKConfigError("Invalid agent_guard profile name")
+                    if not isinstance(profile_values, dict):
+                        raise FVKConfigError("agent_guard.profiles.{0} must be a table".format(profile_name))
+                    merged = dict(profile_defaults)
+                    merged.update(profile_values)
+                    merged_profiles[profile_name] = merged
+                config[section][key] = merged_profiles
+            else:
+                config[section][key] = value
 
     scan = config["scan"]
     for key in ("entropy_threshold", "normalized_entropy_threshold", "ll_threshold"):
@@ -263,6 +301,61 @@ def _validate_config(raw: Dict[str, Any]) -> Dict[str, Any]:
     payload_limit = agent_guard["max_payload_bytes"]
     if isinstance(payload_limit, bool) or not isinstance(payload_limit, int) or not 1 <= payload_limit <= 10_000_000:
         raise FVKConfigError("agent_guard.max_payload_bytes must be an integer between 1 and 10000000")
+
+    default_profile = agent_guard.get("default_profile", "default")
+    if not isinstance(default_profile, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", default_profile):
+        raise FVKConfigError("agent_guard.default_profile must be a valid profile name")
+    profiles = agent_guard.get("profiles", {})
+    if not isinstance(profiles, dict) or not 1 <= len(profiles) <= 64:
+        raise FVKConfigError("agent_guard.profiles must contain between 1 and 64 profiles")
+    pattern_re = re.compile(r"^[A-Za-z0-9_*?.:/@+-]{1,128}$")
+    for profile_name, profile in profiles.items():
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", profile_name):
+            raise FVKConfigError("Invalid agent_guard profile name")
+        if not isinstance(profile, dict):
+            raise FVKConfigError("agent_guard.profiles.{0} must be a table".format(profile_name))
+        allowed_profile_keys = {
+            "agents", "allow_tools", "deny_tools", "mode",
+            "tool_arguments_mode", "tool_result_mode", "max_payload_bytes",
+        }
+        unknown_profile_keys = set(profile) - allowed_profile_keys
+        if unknown_profile_keys:
+            raise FVKConfigError(
+                "Unknown agent_guard.profiles.{0} key: {1}".format(profile_name, sorted(unknown_profile_keys)[0])
+            )
+        for field in ("agents", "allow_tools", "deny_tools"):
+            patterns = profile.get(field)
+            if not isinstance(patterns, list) or not all(
+                isinstance(item, str) and pattern_re.fullmatch(item) for item in patterns
+            ):
+                raise FVKConfigError(
+                    "agent_guard.profiles.{0}.{1} must be an array of non-empty ASCII patterns".format(profile_name, field)
+                )
+            if len(patterns) != len(set(patterns)):
+                raise FVKConfigError("agent_guard.profiles.{0}.{1} contains duplicates".format(profile_name, field))
+        if not profile["agents"]:
+            raise FVKConfigError("agent_guard.profiles.{0}.agents must not be empty".format(profile_name))
+        for field in ("mode", "tool_arguments_mode", "tool_result_mode"):
+            mode = profile.get(field)
+            if mode is not None and (not isinstance(mode, str) or mode not in {"block", "warn", "audit"}):
+                raise FVKConfigError(
+                    "agent_guard.profiles.{0}.{1} must be block, warn, audit or omitted".format(profile_name, field)
+                )
+        profile_limit = profile.get("max_payload_bytes")
+        if profile_limit is None:
+            profile_limit = payload_limit
+        if (
+            isinstance(profile_limit, bool)
+            or not isinstance(profile_limit, int)
+            or not 1 <= profile_limit <= payload_limit
+        ):
+            raise FVKConfigError(
+                "agent_guard.profiles.{0}.max_payload_bytes must be between 1 and agent_guard.max_payload_bytes".format(profile_name)
+            )
+        profile["max_payload_bytes"] = profile_limit
+    if default_profile not in profiles:
+        raise FVKConfigError("agent_guard.default_profile references an unknown profile: {0}".format(default_profile))
+    agent_guard["default_profile"] = default_profile
     return config
 
 
@@ -270,7 +363,11 @@ def load_config(project_root: Path) -> Dict[str, Any]:
     """Load and validate `.fvk.toml`; absent config uses safe built-in defaults."""
     config_path = project_root / ".fvk.toml"
     if not config_path.exists():
-        return json.loads(json.dumps(DEFAULT_CONFIG))
+        config = json.loads(json.dumps(DEFAULT_CONFIG))
+        for profile in config["agent_guard"]["profiles"].values():
+            if profile.get("max_payload_bytes") is None:
+                profile["max_payload_bytes"] = config["agent_guard"]["max_payload_bytes"]
+        return config
     try:
         text = config_path.read_text(encoding="utf-8")
         raw = tomllib.loads(text) if tomllib is not None else parse_toml_fallback(text)
@@ -318,7 +415,16 @@ def initialize_project(project_root: Path) -> List[str]:
         '# expires = "2027-03-01"\n\n'
         "[agent_guard]\n"
         'mode = "block" # block, warn, or audit\n'
-        "max_payload_bytes = 1000000\n",
+        "max_payload_bytes = 1000000\n\n"
+        "# MCP stdio proxy policy profiles (optional). Tool argument and result checks always run.\n"
+        "# default_profile = \"default\"\n"
+        "# [agent_guard.profiles.default]\n"
+        '# agents = ["*"]\n'
+        '# allow_tools = ["*"]\n'
+        '# deny_tools = []\n'
+        '# tool_arguments_mode = "block" # block | warn | audit; omitted inherits global mode\n'
+        '# tool_result_mode = "block" # block | warn | audit; omitted inherits global mode\n'
+        "# max_payload_bytes = 1000000 # cannot exceed the global Agent Guard limit\n",
     )
     created.append(str(config_path.relative_to(root)))
 

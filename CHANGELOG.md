@@ -2,6 +2,25 @@
 
 All notable changes to ForgottenVaultKeys are documented here.
 
+## [1.5.0] — 2026-12-28
+
+### Added
+
+- Zero-dependency MCP stdio proxy (`fvk mcp-proxy`) that launches upstream servers with an explicit argv and `shell=False`, preserves newline-delimited JSON-RPC, keeps stdout protocol-only, and guards `tools/call` arguments/results before crossing the boundary.
+- Backward-compatible legacy/current ToolResult error handling, strict UTF-8/JSONL framing, duplicate-key and non-finite value rejection, bounded message/stderr handling, child shutdown and transparent forwarding of other JSON-RPC methods.
+- Strict `.fvk.toml` Agent Guard policy profiles with agent matchers, tool allow/deny globs, deny precedence, stage-specific block/warn/audit modes and profile-specific payload ceilings that cannot exceed the global limit.
+- Separate HMAC-chained `fvk.agent-mcp-policy.event.v1` decision ledger. It records only safe agent/session/profile labels, fixed decisions/reasons and a keyed tool-name digest; it never stores tool names, arguments, results or raw payloads.
+- Payload-free `fvk agent-guard report` and verified JSONL `export` commands, plus a published JSON Schema for the MCP policy event.
+- End-to-end fake-server tests for allow/block behavior, profile rules, MCP protocol compatibility, result/stderr redaction, policy decisions, invalid framing and export/report.
+
+### Security and compatibility notes
+
+- MCP policy modes `warn` and `audit` intentionally allow content findings to pass; use `block` for sensitive tool boundaries. Profile tool allow/deny is independent and remains enforced.
+- The bridge only governs traffic routed through the configured stdio command. It is not a sandbox, tool authorization service, consent flow or mechanism to undo upstream side effects. Keep host-level permissions and isolation in place.
+- StdIO server credentials are inherited from the normal process environment; FVK does not relay OAuth tokens. Child stderr is checked as one bounded payload before being forwarded, so it is delayed until upstream process exit.
+- Runtime dependencies remain empty; minimum supported Python remains 3.9. Version 1.5.0 is an internal milestone and is not individually tagged or published.
+- The active MCP policy ledger is capped at 16 MiB and has no built-in rotation command in this milestone. Operators must retain verified off-host exports; an administrator reset begins a separate HMAC segment rather than an automatically linked rotation. A local chain alone cannot prove that a valid tail or the whole file was not deleted.
+
 ## [1.4.0] — 2026-12-28
 
 ### Added
