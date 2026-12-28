@@ -1,0 +1,72 @@
+{
+  "schema": "fvk.policy-tests.v1",
+  "schema_version": 1,
+  "tests": [
+    {
+      "id": "codex-agent-matches",
+      "profile": "read_only",
+      "kind": "agent",
+      "target": "codex",
+      "expect": {
+        "decision": "allow",
+        "reason": "agent_profile_match",
+        "matched_pattern": "codex"
+      }
+    },
+    {
+      "id": "read-file-is-allowed",
+      "profile": "read_only",
+      "kind": "tool",
+      "target": "read_file",
+      "expect": {
+        "decision": "allow",
+        "reason": "profile_allow",
+        "matched_pattern": "read_*"
+      }
+    },
+    {
+      "id": "private-file-is-denied",
+      "profile": "read_only",
+      "kind": "tool",
+      "target": "read_private_key",
+      "expect": {
+        "decision": "deny",
+        "reason": "profile_denylist",
+        "matched_pattern": "read_private_*"
+      }
+    },
+    {
+      "id": "shell-is-not-allowlisted",
+      "profile": "read_only",
+      "kind": "tool",
+      "target": "execute_shell",
+      "expect": {
+        "decision": "deny",
+        "reason": "profile_not_allowlisted",
+        "matched_pattern": null
+      }
+    },
+    {
+      "id": "workspace-resource-is-allowed",
+      "profile": "read_only",
+      "kind": "resource",
+      "target": "file:///workspace/README.md",
+      "expect": {
+        "decision": "allow",
+        "reason": "profile_allow",
+        "matched_pattern": "file:///workspace/*"
+      }
+    },
+    {
+      "id": "review-prompt-is-allowed",
+      "profile": "read_only",
+      "kind": "prompt",
+      "target": "review_design",
+      "expect": {
+        "decision": "allow",
+        "reason": "profile_allow",
+        "matched_pattern": "review_*"
+      }
+    }
+  ]
+}
