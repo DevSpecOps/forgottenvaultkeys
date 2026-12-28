@@ -10,6 +10,12 @@ on:
 permissions:
   contents: read
 
+# Keep only the newest CI run active per PR or branch; stale runs must not
+# retain a scarce macOS hosted-runner request after a new commit is pushed.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   unit-tests:
     name: Tests (${{ matrix.os }} / Python ${{ matrix.python-version }})
@@ -58,82 +64,72 @@ jobs:
             python -m pytest -q
           fi
 
-  unit-tests-apple-silicon-py39:
-    name: Tests (macos-15 ARM64 / Python 3.9)
+  unit-tests-apple-silicon:
+    name: Tests (macos-15 ARM64 / Python 3.9 + 3.13)
     runs-on: macos-15
-    # Limits execution after runner assignment; hosted-runner acquisition has a separate GitHub timeout.
+    # One native ARM runner acquisition covers both supported Python versions.
+    # This limits execution after runner assignment; hosted-runner acquisition has a separate GitHub timeout.
     timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+      - name: Verify native Apple Silicon architecture
+        run: |
+          python - <<'PY'
+          import platform
+          import sys
+
+          actual = platform.machine().lower()
+          expected = "arm64"
+          print(f"Runner: macos-15; expected architecture: {expected}; actual: {actual}")
+          if actual != expected:
+              print("Expected a native Apple Silicon runner", file=sys.stderr)
+              raise SystemExit(1)
+          PY
       - name: Set up Python 3.9
+        id: setup-python-39
         uses: actions/setup-python@v7
         with:
           python-version: "3.9"
-      - name: Verify native Apple Silicon architecture
+      - name: Install package and test runner (Python 3.9)
+        env:
+          PYTHON: ${{ steps.setup-python-39.outputs.python-path }}
         run: |
-          python - <<'PY'
-          import platform
-          import sys
-
-          actual = platform.machine().lower()
-          expected = "arm64"
-          print(f"Runner: macos-15; expected architecture: {expected}; actual: {actual}")
-          if actual != expected:
-              print("Expected a native Apple Silicon runner", file=sys.stderr)
-              raise SystemExit(1)
-          PY
-      - name: Install package and test runner
+          "$PYTHON" -m pip install --upgrade pip
+          "$PYTHON" -m pip install --no-deps .
+          "$PYTHON" -m pip install pytest
+      - name: Verify zero runtime dependencies (Python 3.9)
+        env:
+          PYTHON: ${{ steps.setup-python-39.outputs.python-path }}
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install --no-deps .
-          python -m pip install pytest
-      - name: Verify zero runtime dependencies
-        run: |
-          python -c "import importlib.metadata as m; d=m.distribution('forgottenvaultkeys'); assert not d.requires, d.requires; print('Runtime dependencies: []')"
-          python -m pip check
-      - name: Run unit tests
-        run: python -m pytest -q
-
-
-  unit-tests-apple-silicon-py313:
-    name: Tests (macos-15 ARM64 / Python 3.13)
-    needs: unit-tests-apple-silicon-py39
-    if: ${{ !cancelled() }}
-    runs-on: macos-15
-    # This job is eligible only after Python 3.9 finishes, serializing runner acquisition.
-    timeout-minutes: 15
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
+          "$PYTHON" -c "import importlib.metadata as m; d=m.distribution('forgottenvaultkeys'); assert not d.requires, d.requires; print('Runtime dependencies: []')"
+          "$PYTHON" -m pip check
+      - name: Run unit tests (Python 3.9)
+        env:
+          PYTHON: ${{ steps.setup-python-39.outputs.python-path }}
+        run: '"$PYTHON" -m pytest -q'
       - name: Set up Python 3.13
+        id: setup-python-313
         uses: actions/setup-python@v7
         with:
           python-version: "3.13"
-      - name: Verify native Apple Silicon architecture
+      - name: Install package and test runner (Python 3.13)
+        env:
+          PYTHON: ${{ steps.setup-python-313.outputs.python-path }}
         run: |
-          python - <<'PY'
-          import platform
-          import sys
-
-          actual = platform.machine().lower()
-          expected = "arm64"
-          print(f"Runner: macos-15; expected architecture: {expected}; actual: {actual}")
-          if actual != expected:
-              print("Expected a native Apple Silicon runner", file=sys.stderr)
-              raise SystemExit(1)
-          PY
-      - name: Install package and test runner
+          "$PYTHON" -m pip install --upgrade pip
+          "$PYTHON" -m pip install --no-deps .
+          "$PYTHON" -m pip install pytest
+      - name: Verify zero runtime dependencies (Python 3.13)
+        env:
+          PYTHON: ${{ steps.setup-python-313.outputs.python-path }}
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install --no-deps .
-          python -m pip install pytest
-      - name: Verify zero runtime dependencies
-        run: |
-          python -c "import importlib.metadata as m; d=m.distribution('forgottenvaultkeys'); assert not d.requires, d.requires; print('Runtime dependencies: []')"
-          python -m pip check
-      - name: Run unit tests
-        run: python -m pytest -q
+          "$PYTHON" -c "import importlib.metadata as m; d=m.distribution('forgottenvaultkeys'); assert not d.requires, d.requires; print('Runtime dependencies: []')"
+          "$PYTHON" -m pip check
+      - name: Run unit tests (Python 3.13)
+        env:
+          PYTHON: ${{ steps.setup-python-313.outputs.python-path }}
+        run: '"$PYTHON" -m pytest -q'
 
   quality-and-wheel:
     name: Static Quality, Security and Wheel Validation
@@ -174,7 +170,7 @@ jobs:
   self-scan:
     name: Self-scan Repository and Upload SARIF
     runs-on: ubuntu-24.04
-    needs: [unit-tests, unit-tests-apple-silicon-py39, unit-tests-apple-silicon-py313, quality-and-wheel]
+    needs: [unit-tests, unit-tests-apple-silicon, quality-and-wheel]
     permissions:
       contents: read
       security-events: write
