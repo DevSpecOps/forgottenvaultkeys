@@ -15,6 +15,7 @@ import queue
 import subprocess  # nosec B404
 import sys
 import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Any, BinaryIO, Dict, List, Optional, Tuple, cast
@@ -31,6 +32,10 @@ DISCOVERY_TIMEOUT_SECONDS = 1.5
 MAX_PENDING_REQUESTS = 1024
 CLIENT_QUEUE_DEPTH = 4
 STDERR_BUFFER_CHUNK = 64 * 1024
+DEFAULT_MCP_REQUEST_TIMEOUT_SECONDS = 300.0
+DEFAULT_MCP_MAX_REQUEST_TIMEOUT_SECONDS = 1800.0
+MCP_PROGRESS_MIN_INTERVAL_SECONDS = 0.1
+MCP_CANCELLED_TOMBSTONE_TTL_SECONDS = 30.0
 _PROTOCOL_VERSION_KEY = "io.modelcontextprotocol/protocolVersion"
 MCP_CONTENT_RESPONSE_METHODS = frozenset({
     "tools/list",
@@ -123,6 +128,27 @@ def _id_key(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
 
 
+def _progress_token_key(value: Any) -> str:
+    """Hash an opaque progress token so it is never retained in pending metadata."""
+    if type(value) is int:
+        material = b"i\x00" + str(value).encode("ascii")
+    elif isinstance(value, str):
+        material = b"s\x00" + value.encode("utf-8", errors="surrogatepass")
+    else:
+        raise TypeError("invalid MCP progress token")
+    return hashlib.sha256(material).hexdigest()
+
+
+def _valid_progress_number(value: Any) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        number = float(value)
+    except (OverflowError, TypeError, ValueError):
+        return False
+    return math.isfinite(number) and number >= 0.0
+
+
 def _encode_message(message: Dict[str, Any]) -> bytes:
     try:
         rendered = json.dumps(
@@ -173,8 +199,16 @@ def _request_is_modern(message: Dict[str, Any], legacy_peer: bool) -> bool:
 
 
 def _mcp_request_inspection_view(params: Dict[str, Any]) -> Dict[str, Any]:
-    """Return request fields safe to inspect without interpreting opaque requestState."""
-    return {key: value for key, value in params.items() if key != "requestState"}
+    """Exclude opaque server state and the protocol's opaque progress correlation token."""
+    inspected: Dict[str, Any] = {}
+    for key, value in params.items():
+        if key == "requestState":
+            continue
+        if key == "_meta" and isinstance(value, dict):
+            inspected[key] = {meta_key: meta_value for meta_key, meta_value in value.items() if meta_key != "progressToken"}
+        else:
+            inspected[key] = value
+    return inspected
 
 
 def _mcp_result_inspection_view(result: Any) -> Any:
@@ -697,6 +731,8 @@ def run_stdio_proxy(
     stdin: Optional[BinaryIO] = None,
     stdout: Optional[BinaryIO] = None,
     stderr: Optional[Any] = None,
+    request_timeout: float = DEFAULT_MCP_REQUEST_TIMEOUT_SECONDS,
+    max_request_timeout: float = DEFAULT_MCP_MAX_REQUEST_TIMEOUT_SECONDS,
 ) -> int:
     """Run an upstream MCP stdio server and guard tool, resource and prompt boundaries."""
     input_stream = cast(BinaryIO, stdin if stdin is not None else getattr(sys.stdin, "buffer", sys.stdin))
@@ -708,6 +744,30 @@ def run_stdio_proxy(
         return 2
     if not 0.1 <= shutdown_timeout <= 60.0:
         error_stream.write("[FVK MCP] shutdown timeout must be between 0.1 and 60 seconds\n")
+        return 2
+    timeout_types_valid = (
+        not isinstance(request_timeout, bool)
+        and not isinstance(max_request_timeout, bool)
+        and isinstance(request_timeout, (int, float))
+        and isinstance(max_request_timeout, (int, float))
+    )
+    try:
+        request_timeout_value = float(request_timeout) if timeout_types_valid else 0.0
+        max_request_timeout_value = float(max_request_timeout) if timeout_types_valid else 0.0
+    except (OverflowError, TypeError, ValueError):
+        request_timeout_value = float("nan")
+        max_request_timeout_value = float("nan")
+    if (
+        not math.isfinite(request_timeout_value)
+        or not math.isfinite(max_request_timeout_value)
+        or not 0.1 <= request_timeout_value <= 86400.0
+        or not 0.1 <= max_request_timeout_value <= 86400.0
+        or max_request_timeout_value < request_timeout_value
+    ):
+        error_stream.write(
+            "[FVK MCP] request timeouts must be finite, between 0.1 and 86400 seconds, "
+            "and max-request-timeout must be >= request-timeout\n"
+        )
         return 2
 
     root = Path(project_root).resolve()
@@ -763,11 +823,36 @@ def run_stdio_proxy(
     stderr_state: Dict[str, Any] = {"overflow": False, "chunks": [], "size": 0}
     stopped = threading.Event()
 
+    def _pending_lifecycle(message: Dict[str, Any]) -> Dict[str, Any]:
+        """Create bounded lifecycle metadata without retaining request payloads."""
+        metadata = _request_metadata(message)
+        progress_token = metadata.get("progressToken") if metadata is not None else None
+        now = time.monotonic()
+        return {
+            "request_id": message.get("id"),
+            "method": message.get("method"),
+            "started_at": now,
+            "last_progress_at": now,
+            "last_progress": None,
+            "last_progress_seen_at": None,
+            "progress_token_key": _progress_token_key(progress_token) if progress_token is not None else None,
+            "cancelled": False,
+        }
+
     def log(message: str) -> None:
         error_stream.write("[FVK MCP] {0}\n".format(message))
         flush = getattr(error_stream, "flush", None)
         if callable(flush):
             flush()
+
+    progress_log_state = {"last_at": 0.0}
+
+    def log_progress_suppression(message: str) -> None:
+        """Rate-limit diagnostics so a hostile upstream cannot flood stderr."""
+        now = time.monotonic()
+        if now - progress_log_state["last_at"] >= 1.0:
+            progress_log_state["last_at"] = now
+            log(message)
 
     def audit_invalid_mcp_response(request: Dict[str, Any], result: Any) -> None:
         """Inspect malformed content before suppression and record a safe decision."""
@@ -837,6 +922,12 @@ def run_stdio_proxy(
                         key = ""
                     with pending_lock:
                         request = pending.pop(key, None) if key else None
+                    if request is None:
+                        log("unmatched upstream JSON-RPC response was suppressed")
+                        continue
+                    if request.get("cancelled"):
+                        log("late upstream response for a cancelled request was suppressed")
+                        continue
                     if request is not None:
                         changed = False
                         if request.get("initialize") and "result" in message:
@@ -1096,6 +1187,143 @@ def run_stdio_proxy(
                     # with InputRequiredResult; never leak an out-of-pattern request.
                     log("unsupported server-initiated MCP request was suppressed for a modern peer")
                     continue
+                elif message.get("method") == "notifications/cancelled" and client_era == "legacy":
+                    # Legacy peers support server-originated requests and their cancellation.
+                    payload = raw
+                elif message.get("method") == "notifications/cancelled":
+                    params = message.get("params")
+                    target_id = params.get("requestId") if isinstance(params, dict) else None
+                    if not isinstance(params, dict) or not _valid_request_id(target_id):
+                        log("malformed upstream MCP cancellation notification was suppressed")
+                        continue
+                    target_key = _id_key(target_id)
+                    with pending_lock:
+                        subscription = pending.get(target_key)
+                        if (
+                            subscription is None
+                            or subscription.get("method") != "subscriptions/listen"
+                            or subscription.get("server_cancelled")
+                        ):
+                            subscription = None
+                        else:
+                            subscription["server_cancelled"] = True
+                            subscription["cancelled"] = True
+                            subscription.setdefault("cancelled_at", time.monotonic())
+                    if subscription is None:
+                        log("upstream MCP cancellation outside an active subscriptions/listen stream was suppressed")
+                        continue
+                    cancellation_params: Dict[str, Any] = {"requestId": target_id}
+                    reason = params.get("reason")
+                    if isinstance(reason, str):
+                        try:
+                            guard.enforce("mcp_response", {"cancellation_reason": reason})
+                            cancellation_params["reason"] = reason
+                        except AgentGuardBlockedError:
+                            try:
+                                record_mcp_tool_policy_decision(
+                                    root, guard.agent_id, guard.session_id, selected_profile_name,
+                                    "mcp-notification:cancelled", "deny", "res_block",
+                                )
+                            except AgentGuardError:
+                                pass
+                            log("unsafe upstream MCP cancellation reason was omitted")
+                        except AgentGuardError:
+                            log("upstream MCP cancellation reason could not be verified and was omitted")
+                    elif "reason" in params:
+                        log("malformed upstream MCP cancellation reason was omitted")
+                    payload = _encode_message({
+                        "jsonrpc": "2.0",
+                        "method": "notifications/cancelled",
+                        "params": cancellation_params,
+                    })
+                elif message.get("method") == "notifications/progress" and client_era == "legacy":
+                    # Legacy MCP peers may exchange progress in either direction.
+                    # Keep the pre-v1.9 pass-through behavior for that protocol era.
+                    payload = raw
+                elif message.get("method") == "notifications/progress":
+                    params = message.get("params")
+                    if not isinstance(params, dict):
+                        log_progress_suppression("malformed upstream MCP progress notifications are being suppressed")
+                        continue
+                    progress_token = params.get("progressToken")
+                    if not (isinstance(progress_token, str) or type(progress_token) is int):
+                        log_progress_suppression("invalid upstream MCP progress tokens are being suppressed")
+                        continue
+                    token_key = _progress_token_key(progress_token)
+                    with pending_lock:
+                        matched = next(
+                            (
+                                (key, request)
+                                for key, request in pending.items()
+                                if request.get("progress_token_key") == token_key
+                                and not request.get("cancelled")
+                            ),
+                            None,
+                        )
+                        if matched is None:
+                            progress_request = None
+                            progress_request_key = None
+                            last_seen_at = None
+                        else:
+                            progress_request_key, progress_request = matched
+                            last_seen_at = progress_request.get("last_progress_seen_at")
+                            observed_at = time.monotonic()
+                            if (
+                                not isinstance(last_seen_at, (int, float))
+                                or observed_at - float(last_seen_at) >= MCP_PROGRESS_MIN_INTERVAL_SECONDS
+                            ):
+                                progress_request["last_progress_seen_at"] = observed_at
+                            else:
+                                progress_request = None
+                                progress_request_key = None
+                    if progress_request is None:
+                        log_progress_suppression("unmatched or excessive MCP progress notifications are being suppressed")
+                        continue
+
+                    progress_value = params.get("progress")
+                    total_value = params.get("total")
+                    progress_message = params.get("message")
+                    valid_progress = _valid_progress_number(progress_value)
+                    valid_total = "total" not in params or _valid_progress_number(total_value)
+                    valid_message = "message" not in params or isinstance(progress_message, str)
+                    if not (valid_progress and valid_total and valid_message):
+                        log_progress_suppression("invalid MCP progress payloads are being suppressed")
+                        continue
+                    previous_progress = progress_request.get("last_progress")
+                    if previous_progress is not None and progress_value <= previous_progress:
+                        log_progress_suppression("non-increasing MCP progress notifications are being suppressed")
+                        continue
+
+                    # Progress messages are untrusted upstream text. The opaque token is
+                    # used only for correlation and is intentionally not scanned as content.
+                    if isinstance(progress_message, str):
+                        try:
+                            guard.enforce("mcp_response", {"progress_message": progress_message})
+                        except AgentGuardBlockedError:
+                            try:
+                                record_mcp_tool_policy_decision(
+                                    root, guard.agent_id, guard.session_id, selected_profile_name,
+                                    "mcp-notification:progress", "deny", "res_block",
+                                )
+                            except AgentGuardError:
+                                pass
+                            log_progress_suppression("unsafe MCP progress notifications are being suppressed")
+                            continue
+                        except AgentGuardError:
+                            log_progress_suppression("unverifiable MCP progress notifications are being suppressed")
+                            continue
+                    if progress_request_key is None:
+                        log_progress_suppression("unmatched MCP progress notifications are being suppressed")
+                        continue
+                    with pending_lock:
+                        current_request = pending.get(progress_request_key)
+                        if current_request is not progress_request or current_request.get("cancelled"):
+                            log_progress_suppression("stale MCP progress notifications are being suppressed")
+                            continue
+                        accepted_at = time.monotonic()
+                        current_request["last_progress"] = progress_value
+                        current_request["last_progress_at"] = accepted_at
+                    payload = raw
                 elif message.get("method") == "notifications/message":
                     try:
                         guard.enforce("mcp_response", _scan_result_payload(message.get("params", {})))
@@ -1155,7 +1383,7 @@ def run_stdio_proxy(
                 "_meta": {
                     _PROTOCOL_VERSION_KEY: CURRENT_MCP_VERSION,
                     "io.modelcontextprotocol/clientCapabilities": {},
-                    "io.modelcontextprotocol/clientInfo": {"name": "ForgottenVaultKeys", "version": "1.8.0"},
+                    "io.modelcontextprotocol/clientInfo": {"name": "ForgottenVaultKeys", "version": "1.9.0"},
                 },
             },
         }
@@ -1260,6 +1488,53 @@ def run_stdio_proxy(
             if fatal.is_set():
                 exit_status = 2
                 break
+            now = time.monotonic()
+            expired_requests: List[Dict[str, Any]] = []
+            with pending_lock:
+                expired_tombstones = [
+                    key for key, pending_request in pending.items()
+                    if pending_request.get("cancelled")
+                    and now - float(pending_request.get("cancelled_at", now)) >= MCP_CANCELLED_TOMBSTONE_TTL_SECONDS
+                ]
+                for key in expired_tombstones:
+                    pending.pop(key, None)
+                for pending_request in pending.values():
+                    if pending_request.get("cancelled") or pending_request.get("method") == "subscriptions/listen":
+                        continue
+                    started_at = pending_request.get("started_at", now)
+                    last_progress_at = pending_request.get("last_progress_at", started_at)
+                    idle_expired = now - last_progress_at >= float(request_timeout)
+                    hard_expired = now - started_at >= float(max_request_timeout)
+                    if idle_expired or hard_expired:
+                        pending_request["cancelled"] = True
+                        pending_request["cancelled_at"] = now
+                        pending_request["cancel_reason"] = "timeout"
+                        expired_requests.append(dict(pending_request))
+            for expired_request in expired_requests:
+                request_id = expired_request.get("request_id")
+                cancellation = {
+                    "jsonrpc": "2.0",
+                    "method": "notifications/cancelled",
+                    "params": {"requestId": request_id, "reason": "FVK request timeout"},
+                }
+                try:
+                    _write_process_input(upstream_stdin, _encode_message(cancellation))
+                except (BrokenPipeError, OSError, ValueError):
+                    log("upstream process closed its input while timeout cancellation was sent")
+                if expired_request.get("tools_call"):
+                    timeout_response = _tool_execution_error(
+                        request_id,
+                        bool(expired_request.get("modern")),
+                        "FVK cancelled this MCP tool call after its configured timeout.",
+                    )
+                else:
+                    timeout_response = _json_rpc_error(
+                        request_id,
+                        -32008,
+                        "FVK cancelled this MCP request after its configured timeout.",
+                    )
+                _write_all(output_stream, _encode_message(timeout_response), output_lock)
+                log("MCP request exceeded its configured timeout and was cancelled")
             if upstream_done.is_set():
                 break
             try:
@@ -1374,6 +1649,50 @@ def run_stdio_proxy(
                 )
                 continue
 
+            if method == "notifications/progress" and client_era != "legacy":
+                log("client-originated MCP progress notification was suppressed for a modern peer")
+                continue
+
+            if method == "notifications/cancelled":
+                params = message.get("params")
+                target_id = params.get("requestId") if isinstance(params, dict) else None
+                if not isinstance(params, dict) or not _valid_request_id(target_id):
+                    log("malformed client MCP cancellation notification was suppressed")
+                    continue
+                target_key = _id_key(target_id)
+                with pending_lock:
+                    cancelled_request = pending.get(target_key)
+                    if cancelled_request is None or cancelled_request.get("cancelled"):
+                        cancelled_request = None
+                    else:
+                        cancelled_request["cancelled"] = True
+                        cancelled_request["cancelled_at"] = time.monotonic()
+                if cancelled_request is None and not legacy_peer:
+                    log("unknown or completed MCP cancellation target was ignored")
+                    continue
+                cancellation_params: Dict[str, Any] = {"requestId": target_id}
+                reason = params.get("reason")
+                if "reason" in params and not isinstance(reason, str):
+                    log("malformed MCP cancellation reason was omitted")
+                elif isinstance(reason, str):
+                    try:
+                        guard.enforce("mcp_request", {"cancellation_reason": reason})
+                        cancellation_params["reason"] = reason
+                    except (AgentGuardBlockedError, AgentGuardError):
+                        log("MCP cancellation reason was omitted by Agent Guard")
+                cancellation = {
+                    "jsonrpc": "2.0",
+                    "method": "notifications/cancelled",
+                    "params": cancellation_params,
+                }
+                try:
+                    _write_process_input(upstream_stdin, _encode_message(cancellation))
+                except (BrokenPipeError, OSError, ValueError):
+                    log("upstream process closed its input while cancellation was forwarded")
+                    exit_status = process.poll() or 1
+                    break
+                continue
+
             method = message.get("method")
             request_id = message.get("id")
             request_key: Optional[str] = None
@@ -1403,6 +1722,30 @@ def run_stdio_proxy(
                         output_lock,
                     )
                     continue
+
+                metadata = _request_metadata(message)
+                if metadata is not None and "progressToken" in metadata:
+                    progress_token = metadata["progressToken"]
+                    if not (isinstance(progress_token, str) or type(progress_token) is int):
+                        _write_all(
+                            output_stream,
+                            _encode_message(_json_rpc_error(request_id, -32602, "Invalid MCP progress token.")),
+                            output_lock,
+                        )
+                        continue
+                    progress_token_key = _progress_token_key(progress_token)
+                    with pending_lock:
+                        duplicate_progress_token = any(
+                            entry.get("progress_token_key") == progress_token_key
+                            for entry in pending.values()
+                        )
+                    if duplicate_progress_token:
+                        _write_all(
+                            output_stream,
+                            _encode_message(_json_rpc_error(request_id, -32600, "MCP progress token is already in use.")),
+                            output_lock,
+                        )
+                        continue
 
             params_object = message.get("params")
             if isinstance(params_object, dict) and (
@@ -1529,17 +1872,18 @@ def run_stdio_proxy(
                     raise MCPProxyError("Internal MCP request ID tracking error")
                 with pending_lock:
                     pending[request_key] = {
+                        **_pending_lifecycle(message),
                         "tools_call": False,
                         "mcp_content_boundary": True,
                         "policy_target": policy_target,
                         "modern": _request_is_modern(message, legacy_peer),
-                        "method": method,
                         "client_capabilities": _request_client_capabilities(message),
                     }
             elif method in MCP_CONTENT_RESPONSE_METHODS:
                 if request_key is not None:
                     with pending_lock:
                         pending[request_key] = {
+                            **_pending_lifecycle(message),
                             "tools_call": False,
                             "mcp_content_boundary": True,
                             "policy_target": "mcp-method:" + method,
@@ -1666,6 +2010,7 @@ def run_stdio_proxy(
                     raise MCPProxyError("Internal MCP request ID tracking error")
                 with pending_lock:
                     pending[request_key] = {
+                        **_pending_lifecycle(message),
                         "tools_call": True,
                         "tool_name": tool_name,
                         "method": method,
@@ -1675,6 +2020,7 @@ def run_stdio_proxy(
             elif request_key is not None:
                 with pending_lock:
                     pending[request_key] = {
+                        **_pending_lifecycle(message),
                         "tools_call": False,
                         "modern": _request_is_modern(message, legacy_peer),
                         "initialize": method == "initialize",

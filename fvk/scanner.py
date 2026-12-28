@@ -1,5 +1,5 @@
 """
-ForgottenVaultKeys (fvk) v1.8.0 — Zero-dependency secret scanner, ML bigram
+ForgottenVaultKeys (fvk) v1.9.0 — Zero-dependency secret scanner, ML bigram
 false-positive suppressor, AST blast-radius analyzer, runtime vault injector,
 and cryptographic commit shield.
 """
@@ -902,7 +902,11 @@ def main(argv: Optional[List[str]] = None) -> None:
     subcmd = arguments[0] if arguments else ""
 
     if subcmd == "mcp-proxy":
-        from fvk.mcp_proxy import run_stdio_proxy
+        from fvk.mcp_proxy import (
+            DEFAULT_MCP_MAX_REQUEST_TIMEOUT_SECONDS,
+            DEFAULT_MCP_REQUEST_TIMEOUT_SECONDS,
+            run_stdio_proxy,
+        )
 
         proxy_parser = argparse.ArgumentParser(
             prog="fvk mcp-proxy",
@@ -913,6 +917,14 @@ def main(argv: Optional[List[str]] = None) -> None:
         proxy_parser.add_argument("--profile", help="Named [agent_guard.profiles.NAME] policy; defaults to agent_guard.default_profile")
         proxy_parser.add_argument("--session", help="Opaque session label for audit correlation")
         proxy_parser.add_argument("--shutdown-timeout", type=float, default=5.0)
+        proxy_parser.add_argument(
+            "--request-timeout", type=float, default=DEFAULT_MCP_REQUEST_TIMEOUT_SECONDS,
+            metavar="SECONDS", help="Inactivity timeout, reset by valid progress (default: 300)",
+        )
+        proxy_parser.add_argument(
+            "--max-request-timeout", type=float, default=DEFAULT_MCP_MAX_REQUEST_TIMEOUT_SECONDS,
+            metavar="SECONDS", help="Hard lifetime cap regardless of progress (default: 1800)",
+        )
         proxy_parser.add_argument("command", nargs=argparse.REMAINDER, help="Upstream server argv after --; no shell is used")
         proxy_args = proxy_parser.parse_args(arguments[1:])
         command = list(proxy_args.command)
@@ -928,6 +940,8 @@ def main(argv: Optional[List[str]] = None) -> None:
                 profile_name=proxy_args.profile,
                 session_id=proxy_args.session,
                 shutdown_timeout=proxy_args.shutdown_timeout,
+                request_timeout=proxy_args.request_timeout,
+                max_request_timeout=proxy_args.max_request_timeout,
             )
         )
 
