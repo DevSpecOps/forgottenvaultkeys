@@ -1,0 +1,25 @@
+# ForgottenVaultKeys documentation index
+
+## Product direction
+
+- [ForgottenVaultKeys 2.0.0 Agent Security Gateway RFC](rfcs/0001-agent-security-gateway-v2.md) — proposed product promise, architecture, threat model, security invariants, migration and major-release acceptance contract.
+- [v2.0.0 staged roadmap](roadmap-v2.md) — substantive candidate milestones from 1.10.0 through 1.19.0 and the 2.0.0 release checkpoint.
+
+## Architecture decisions for v2
+
+- [ADR 0001 — Transport-neutral policy engine](architecture/adr/0001-transport-neutral-policy-engine.md)
+- [ADR 0002 — Capability leases and default deny](architecture/adr/0002-capability-leases-and-default-deny.md)
+- [ADR 0003 — Policy trust root and v1 migration](architecture/adr/0003-policy-trust-root-and-migration.md)
+- [ADR 0004 — Exact-action approval](architecture/adr/0004-exact-action-approval.md)
+- [ADR 0005 — Streamable HTTP and credentials](architecture/adr/0005-streamable-http-and-credentials.md)
+- [ADR 0006 — Descriptor pins and action ledger](architecture/adr/0006-descriptor-pins-and-action-ledger.md)
+
+## Existing implementation and operations
+
+- [Agent Security and Event Protocol](agent-security.md)
+- [Agent Runtime Adapters](agent-adapters.md)
+- [Agent Audit Integrity](agent-audit-integrity.md)
+- [MCP stdio proxy](mcp-proxy.md)
+- [Policy ledger lifecycle](policy-ledger-lifecycle.md)
+- [Release and CI policy](release-policy.md)
+- [Pre-major forward-compatibility audit template](release-audits/TEMPLATE.md)

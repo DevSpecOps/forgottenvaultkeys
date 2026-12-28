@@ -11,6 +11,8 @@ ForgottenVaultKeys scans source trees, staged Git changes and Git history; detec
 
 > **Zero-Dependency is a release invariant:** `dependencies = []` in package metadata and the `fvk` runtime imports only the Python standard library. Build and development tools are separate from runtime requirements.
 
+Project documentation and the proposed v2.0.0 Agent Security Gateway architecture are indexed in [docs/README.md](docs/README.md). The v2.0.0 material is a proposal, not a description of currently released functionality.
+
 ## Why FVK
 
 - **No runtime dependency tree.** It does not install or import NumPy, PyYAML, Click, Pydantic, or other third-party runtime packages.

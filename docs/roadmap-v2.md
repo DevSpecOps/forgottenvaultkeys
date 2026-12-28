@@ -1,0 +1,45 @@
+# ForgottenVaultKeys 2.0.0 — staged product roadmap
+
+This roadmap decomposes [RFC 0001](rfcs/0001-agent-security-gateway-v2.md) into substantive implementation increments. The `1.10.0`–`1.19.0` entries are candidate internal milestones, not public PyPI/GitHub releases. Each milestone must end with a working, tested capability and operator documentation. Do not ship a version number bump with only refactoring or placeholders; merge coherent increments under the current intermediate-release policy. Adjust boundaries when engineering evidence requires it, but preserve the product contract and acceptance gates.
+
+| Milestone | Proposed product increment | User value and exit evidence |
+|---|---|---|
+| **1.10.0 — Policy Engine Core** | Extract current policy evaluation from the stdio proxy into a pure transport-neutral module; preserve v1 profile semantics behind explicit compatibility fixtures. | One independently testable decision engine; stdio regression parity; no change to default v1 runtime behavior in this milestone. |
+| **1.11.0 — Policy-as-Code Tooling** | Add versioned policy schema, `validate`, `test`, `explain` and deterministic JSON reports; define a bounded argument-constraint grammar. | Operators can test policy decisions before deployment and understand exactly why an action is allowed/denied. |
+| **1.12.0 — Trusted Policy Store** | Operator-controlled policy path, safe loader, policy digest/pinning, permission/symlink checks and strict-mode preflight. | Policy in the agent's writable workspace is no longer treated as a strict trust root; deployment checks expose degraded trust. |
+| **1.13.0 — Capability Leases** | Introduce task-scoped expiring grants, argument constraints, use/rate budgets, revocation and attenuation-only delegation. | Agents receive bounded authority rather than a reusable broad role; expiry and child-agent restrictions are testable. |
+| **1.14.0 — Exact-Action Approval** | Provider interface, one-use invocation-bound approval objects, anti-replay and one production-safe provider for strict deployments; optional TTY convenience is development-only unless isolated from the agent. | Sensitive operations pause until the exact validated invocation receives independent approval. |
+| **1.15.0 — Action Receipt Ledger** | Versioned intent/outcome receipt schema, policy/lease/approval references, HMAC request/response digests, an independently controlled checkpoint sink, operator-side verifier and crash recovery. | Operators can reconstruct what was authorized and whether the action completed without retaining payload secrets. |
+| **1.16.0 — MCP Tool Integrity** | Canonical tool descriptor digests, pin/unpin/review workflow, drift detection and emergency revocation. | Tool description/schema changes become visible and block use until reviewed. |
+| **1.17.0 — Streamable HTTP Gateway** | Add MCP Streamable HTTP transport adapter using the shared engine; stateless POST lifecycle, required header/body checks, JSON/SSE, `resultType`/MRTR, cache metadata and `subscriptions/listen`. | HTTP-connected MCP users can run through the same policy engine as stdio users; lifecycle conformance tests pass. |
+| **1.18.0 — HTTP Security & Credential Providers** | Origin/Host and listener hardening, audience-bound upstream credential provider, downstream/upstream auth separation, negative security tests. | Gateway can be deployed safely in documented local and explicitly configured remote topologies without arbitrary bearer-token forwarding. |
+| **1.19.0 — Migration, Operations & RC Readiness** | v1 policy dry-run migration, legacy compatibility controls/deprecation plan, incident remediation planner, end-to-end operations/recovery docs, performance baselines and full internal integration. | A v1 operator can plan a safe upgrade; v2 workflows are end-to-end usable; release evidence is ready for the major audit. |
+| **2.0.0 — Agent Security Gateway** | Freeze interoperable policy, capabilities, approvals, stdio/HTTP, descriptor pins, receipts, migration and remediation into one supported product. | All RFC acceptance criteria, full compatibility audit, internal gate and complete hosted platform/security matrix pass. |
+
+## Milestone rules
+
+1. Every milestone has a user-visible capability, tests, documentation and an explicit verification record.
+2. Refactoring is allowed when it is necessary to deliver the next capability, but a refactor-only milestone is not sufficient product value.
+3. Preserve Python `>=3.9`, zero runtime dependencies, old event-schema verification and current scanner/Agent Guard behavior unless a documented major-version migration explicitly changes it.
+4. Keep the complete OS/CPU/Python/security matrix. A hosted runner allocation issue is infrastructure failure; diagnose/retry without dropping coverage.
+5. Intermediate PRs use the full local/internal validation gate and do not receive tags, GitHub Releases or PyPI uploads.
+6. The `2.0.0` PR receives the `major-release` label only after feature freeze, the full internal gate and the dedicated dated forward-compatibility audit. Then run the unchanged full hosted matrix.
+7. No `v2.0.0` tag/publication before merge, post-merge validation and final release proof.
+
+## Dependencies and critical path
+
+The critical dependency chain is policy engine → policy schema/trust root → leases → approvals → action receipts → descriptor pins → HTTP adapter/hardening → migration and end-to-end freeze. The secret remediation planner can proceed in parallel after the existing finding/explain interfaces are stabilized, but it cannot delay or weaken the gateway security gates.
+
+A milestone may split if the implementation is too large for a safe review. A split must still produce a working increment and must not change the stated security invariants. A milestone may be reordered only when its prerequisites and the RFC acceptance contract remain intact.
+
+## Exit evidence per milestone
+
+Each PR must provide:
+
+- scope and threat-boundary summary;
+- tests on Python 3.9/3.11/3.13 through the internal gate;
+- relevant adversarial/negative tests and regression cases;
+- compatibility implications and dated primary sources where the protocol/API changes;
+- measured performance/memory evidence for new hot paths;
+- updated examples, operational recovery and changelog notes;
+- a `.workstate` checkpoint/log entry with exact commands and results.
