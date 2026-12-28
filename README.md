@@ -313,6 +313,6 @@ The package also exposes the existing AST blast-radius analysis, local Markov pr
 
 ## Development and release validation
 
-The GitHub CI matrix exercises Python 3.9 and 3.13 on Linux, Windows and macOS, verifies that installed package metadata declares no runtime requirements, runs tests and static/security checks, builds wheel and source distributions, installs the wheel with `--no-deps`, and self-scans into SARIF. Build/test/lint tools are development dependencies only.
+The GitHub CI matrix exercises Python 3.9 and 3.13 on Linux, Windows, macOS Intel (`x86_64`) and macOS Apple Silicon (`arm64`). The macOS jobs assert the runner architecture before testing. CI also verifies that installed package metadata declares no runtime requirements, runs tests and static/security checks, builds wheel and source distributions, installs the wheel with `--no-deps`, and self-scans into SARIF. Build/test/lint tools are development dependencies only.
 
 See [CHANGELOG.md](CHANGELOG.md) for release history. Released under the [MIT License](LICENSE).

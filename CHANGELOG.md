@@ -14,6 +14,10 @@ All notable changes to ForgottenVaultKeys are documented here.
 - Agent Guard API, threat model, adapter examples and cross-platform tests.
 - Release workflow now validates that the pushed tag matches package metadata and checks wheel contents before publishing.
 
+### Validation
+
+- CI now tests both macOS Intel (`x86_64`) and Apple Silicon (`arm64`) runners on Python 3.9 and 3.13, with an explicit runtime architecture assertion.
+
 ### Security notes
 
 - Agent Guard is a local secret-leak gate, not a prompt-injection classifier, sandbox or comprehensive secret detector.
