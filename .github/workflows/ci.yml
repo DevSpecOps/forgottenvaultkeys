@@ -36,7 +36,13 @@ jobs:
           python -c "import importlib.metadata as m; d=m.distribution('forgottenvaultkeys'); assert not d.requires, d.requires; print('Runtime dependencies: []')"
           python -m pip check
       - name: Run unit tests
-        run: python -m pytest -q
+        shell: bash
+        run: |
+          if [[ "${{ runner.os }}" == "Windows" ]]; then
+            python -m pytest -vv -s
+          else
+            python -m pytest -q
+          fi
 
   quality-and-wheel:
     name: Static Quality, Security and Wheel Validation

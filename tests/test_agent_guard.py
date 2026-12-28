@@ -312,6 +312,7 @@ class TestAgentGuardPolicyAndLedger(unittest.TestCase):
         env["PYTHONPATH"] = os.pathsep.join(
             item for item in (str(project_root), current_pythonpath) if item
         )
+        print("AGENT_GUARD_MP: starting four independent writer processes", flush=True)
         processes = [
             subprocess.Popen(
                 [sys.executable, str(writer), str(self.root), str(index)],
@@ -323,14 +324,21 @@ class TestAgentGuardPolicyAndLedger(unittest.TestCase):
             )
             for index in range(4)
         ]
-        for process in processes:
+        print("AGENT_GUARD_MP: all processes spawned", flush=True)
+        for index, process in enumerate(processes):
+            print("AGENT_GUARD_MP: collecting process {0}".format(index), flush=True)
             try:
                 stdout, stderr = process.communicate(timeout=20)
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.communicate()
                 self.fail("Agent Guard subprocess writer did not finish")
+            print(
+                "AGENT_GUARD_MP: process {0} exit={1}".format(index, process.returncode),
+                flush=True,
+            )
             self.assertEqual(process.returncode, 0, "stdout={0} stderr={1}".format(stdout, stderr))
+        print("AGENT_GUARD_MP: verifying chain", flush=True)
         report = verify_agent_audit_log(self.root)
         self.assertTrue(report["valid"], report)
         self.assertEqual(report["events"], len(processes))
