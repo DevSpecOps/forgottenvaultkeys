@@ -2,6 +2,25 @@
 
 All notable changes to ForgottenVaultKeys are documented here.
 
+## [1.12.0] — 2026-12-29
+
+### Added
+
+- Operator-controlled immutable policy bundles through `fvk policy trust install` and `fvk policy trust verify`, with a strict versioned manifest, bounded policy input and SHA-256 content digest.
+- Independently pinned strict MCP stdio startup via `--trusted-policy-store`, `--trusted-policy-sha256` and `--require-trusted-policy`; startup validates the complete trust boundary before spawning the upstream process.
+- Read-only store installation (setgid directory `2550`, policy/manifest `0440`, shared operator GID), no-symlink path traversal checks, same-owner/group consistency, separate operator/runtime identity checks, non-root runtime requirement, protected ancestor checks and Linux/macOS extended-ACL detection. Unsupported platforms and unverifiable ACL metadata fail closed.
+- Strict bundles require explicit agent-guard mode/profile selection and explicit agent/tool/resource/prompt allow-lists, preventing legacy wildcard defaults from being inherited silently. Explicit wildcard entries remain an operator-selected v1 behavior.
+- Trust-store install accepts the full project root and refuses stores inside it; strict CLI verification requires the project root instead of silently omitting the workspace-boundary check.
+- A packaged `fvk.policy-trust-manifest.v1` JSON Schema and adversarial tests for digest/manifest tampering, writable paths, symlinks, in-workspace stores, identity separation and strict startup refusal.
+
+### Security and compatibility notes
+
+- Strict trusted-policy mode loads the entire `.fvk.toml` policy from the external bundle, including the archive setting used during MCP policy-ledger rotation. It does not consult the agent-writable workspace config for authorization or that rotation setting.
+- The installer creates a new immutable store and refuses to overwrite an existing one. Policy updates use a new store path and a new independently provisioned SHA-256 pin.
+- The manifest is not a signature. Strict mode trusts the digest only because the operator supplies it independently through a protected launcher. HMAC/public-signature/non-repudiation claims are not made.
+- Strict mode requires Linux or macOS with no extended ACL on the store/ancestor paths, a read-only bundle owned by an identity different from the non-root agent runtime, and a protected parent chain outside the project root. Windows is explicitly unsupported until native ACL verification is implemented. Legacy workspace policy mode remains available for compatibility but is not strict mode.
+- Python >=3.9, zero runtime dependencies. Version 1.12.0 is an internal milestone and is not individually tagged or published.
+
 ## [1.11.0] — 2026-12-29
 
 ### Added

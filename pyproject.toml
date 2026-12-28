@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "forgottenvaultkeys"
-version = "1.11.0"
-description = "Zero-dependency secret scanning, policy-as-code tooling, transport-neutral agent policy engine and MCP stdio policy proxy for Python 3.9+"
+version = "1.12.0"
+description = "Zero-dependency secret scanning, policy-as-code tooling, trusted policy store, transport-neutral agent policy engine and MCP stdio policy proxy for Python 3.9+"
 readme = "README.md"
 requires-python = ">=3.9"
 license = "MIT"

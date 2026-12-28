@@ -180,6 +180,24 @@ fvk agent-guard export \
 
 The archive/checkpoint pairs are security metadata and must be retained together, in chronological order, along with access to the matching Agent Guard key. A local HMAC proves integrity relative to that key; it is not remote immutability. A same-OS-user attacker who can read the key and replace local state may be able to forge local metadata. Store the archive set and key backup independently of the agent's security context, preferably off-host or in immutable/append-only storage. FVK never automatically deletes archived segments. A periodic active-segment checkpoint must also be retained independently: without one, a local HMAC chain cannot detect removal of valid trailing events from the active segment. `policy-verify-checkpoint` without `--ledger` compares a saved checkpoint to the live active ledger prefix. If the key is lost, the HMAC chain cannot be verified; do not generate a replacement key and treat it as the old one.
 
+## Strict operator-controlled policy
+
+For deployments where an agent can edit its project workspace, do not treat that workspace's `.fvk.toml` as the strict policy authority. v1.12 supports an external immutable policy bundle and independent digest pin:
+
+```bash
+fvk mcp-proxy \
+  --root /srv/agent-project \
+  --agent codex \
+  --trusted-policy-store /etc/fvk/policies/production-2026-12-29 \
+  --trusted-policy-sha256 <64-lowercase-hex-digest> \
+  --require-trusted-policy \
+  -- python -m example_mcp_server
+```
+
+The complete strict-mode installation, permission, ACL and identity requirements are documented in [Trusted Policy Store](policy-trust-store.md). The operator pin must come from a protected launcher/configuration outside the agent workspace. The gateway refuses to spawn the upstream server if any trust check fails. Linux and macOS are supported for strict checks; Windows and unsupported POSIX platforms fail closed pending native ACL verification. Run the gateway as a dedicated non-root service account distinct from the policy-store owner.
+
+Without these flags, the v1 project-local policy behavior remains available for compatibility. That mode should not be described as a trusted policy root when the agent can write the same workspace.
+
 ## Trust model and limitations
 
 This bridge is a content-inspection and policy gate, not a sandbox, prompt-injection classifier, tool authorization server, user-consent workflow or rollback system. It cannot undo side effects performed by the upstream server before returning a result. It cannot prevent an agent from launching the upstream executable directly unless the surrounding host/client configuration enforces use of the FVK command. Protect the FVK executable, policy file and audit key from the agent's security context, and run hostile tools under a separate OS/container/VM identity with least privilege.

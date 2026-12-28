@@ -57,7 +57,7 @@ wheel = Path(sys.argv[1])
 with ZipFile(wheel) as archive:
     metadata_name = next(name for name in archive.namelist() if name.endswith(".dist-info/METADATA"))
     metadata = Parser().parsestr(archive.read(metadata_name).decode("utf-8"))
-    assert metadata.get("Version") == "1.11.0", metadata.get("Version")
+    assert metadata.get("Version") == "1.12.0", metadata.get("Version")
     assert metadata.get("Requires-Python") == ">=3.9", metadata.get("Requires-Python")
     assert not metadata.get_all("Requires-Dist", []), metadata.get_all("Requires-Dist", [])
     assert "fvk/agent_adapter.py" in archive.namelist()
@@ -66,6 +66,8 @@ with ZipFile(wheel) as archive:
     assert "fvk/mcp_proxy.py" in archive.namelist()
     assert "fvk/policy_engine.py" in archive.namelist()
     assert "fvk/policy_tooling.py" in archive.namelist()
+    assert "fvk/policy_store.py" in archive.namelist()
+    assert "fvk/schemas/fvk.policy-trust-manifest.v1.schema.json" in archive.namelist()
     assert "fvk/schemas/fvk.agent-guard.profiles.v1.schema.json" in archive.namelist()
     assert "fvk/schemas/fvk.policy-tests.v1.schema.json" in archive.namelist()
     assert "fvk/schemas/fvk.agent-mcp-policy.event.v1.schema.json" in archive.namelist()
@@ -89,6 +91,9 @@ for python_version in 3.9 3.13; do
   "$environment/bin/fvk" mcp-proxy --help > "$TMP_ROOT/mcp-proxy-help-$python_tag.txt"
   grep -q -- '--request-timeout SECONDS' "$TMP_ROOT/mcp-proxy-help-$python_tag.txt"
   grep -q -- '--max-request-timeout SECONDS' "$TMP_ROOT/mcp-proxy-help-$python_tag.txt"
+  grep -q -- '--trusted-policy-store' "$TMP_ROOT/mcp-proxy-help-$python_tag.txt"
+  grep -q -- '--trusted-policy-sha256' "$TMP_ROOT/mcp-proxy-help-$python_tag.txt"
+  grep -q -- '--require-trusted-policy' "$TMP_ROOT/mcp-proxy-help-$python_tag.txt"
   "$environment/bin/fvk" . --sarif "$TMP_ROOT/self-scan-$python_tag.sarif" --quiet
   test -s "$TMP_ROOT/self-scan-$python_tag.sarif"
 
@@ -121,7 +126,7 @@ from fvk.agent_guard import (
     verify_agent_audit_log,
 )
 
-assert fvk.__version__ == "1.11.0", fvk.__version__
+assert fvk.__version__ == "1.12.0", fvk.__version__
 profile_engine = ProfilePolicyEngine({
     "agents": ["wheel-smoke"],
     "allow_tools": ["read_*"],
@@ -184,7 +189,31 @@ with tempfile.TemporaryDirectory() as policy_temp:
         check=True, capture_output=True, text=True,
     )
     assert json.loads(cli_explain.stdout)["decision"] == "allow"
-print("Installed-wheel Policy-as-Code validate/test/explain + CLI smoke: PASS")
+    from fvk.policy_store import install_policy_store, verify_policy_store
+    with tempfile.TemporaryDirectory(dir=str(Path.home())) as trust_temp:
+        trust_parent = Path(trust_temp)
+        trust_store = trust_parent / "trusted-policy"
+        install_report = install_policy_store(policy_root / ".fvk.toml", trust_store, project_root=policy_root)
+        verify_report = verify_policy_store(
+            trust_store, expected_sha256=install_report["policy_sha256"], project_root=policy_root
+        )
+        assert verify_report["valid"]
+        assert verify_report["policy_sha256"] == install_report["policy_sha256"]
+        cli_store = trust_parent / "cli-policy"
+        cli_trust_install = subprocess.run(
+            [str(cli_path), "policy", "trust", "install", "--source", str(policy_root / ".fvk.toml"),
+             "--root", str(policy_root), "--store", str(cli_store), "--json"],
+            check=True, capture_output=True, text=True,
+        )
+        installed = json.loads(cli_trust_install.stdout)
+        assert installed["policy_sha256"] == install_report["policy_sha256"]
+        cli_trust_verify = subprocess.run(
+            [str(cli_path), "policy", "trust", "verify", "--store", str(cli_store),
+             "--sha256", install_report["policy_sha256"], "--root", str(policy_root), "--json"],
+            check=True, capture_output=True, text=True,
+        )
+        assert json.loads(cli_trust_verify.stdout)["valid"]
+print("Installed-wheel Policy-as-Code + Trusted Policy Store install/verify CLI smoke: PASS")
 with tempfile.TemporaryDirectory() as temp:
     root = Path(temp)
     guard = AgentGuardAdapter(project_root=root, agent_id="internal-gate", session_id="smoke")
@@ -240,7 +269,7 @@ with tempfile.TemporaryDirectory() as proxy_temp:
             "_meta": {
                 "io.modelcontextprotocol/protocolVersion": "2026-07-28",
                 "io.modelcontextprotocol/clientCapabilities": {},
-                "io.modelcontextprotocol/clientInfo": {"name": "FVK", "version": "1.11.0"},
+                "io.modelcontextprotocol/clientInfo": {"name": "FVK", "version": "1.12.0"},
             },
             "name": "read_file", "arguments": {"path": "README.md"},
         },
@@ -302,7 +331,7 @@ with tempfile.TemporaryDirectory() as mrtr_temp:
             "_meta": {
                 "io.modelcontextprotocol/protocolVersion": "2026-07-28",
                 "io.modelcontextprotocol/clientCapabilities": {},
-                "io.modelcontextprotocol/clientInfo": {"name": "FVK", "version": "1.11.0"},
+                "io.modelcontextprotocol/clientInfo": {"name": "FVK", "version": "1.12.0"},
             },
             "name": "read_file", "arguments": {},
             "inputResponses": {"elicitation-1": {"api_token": secret}},
@@ -344,7 +373,7 @@ with tempfile.TemporaryDirectory() as state_temp:
             "_meta": {
                 "io.modelcontextprotocol/protocolVersion": "2026-07-28",
                 "io.modelcontextprotocol/clientCapabilities": {},
-                "io.modelcontextprotocol/clientInfo": {"name": "FVK", "version": "1.11.0"},
+                "io.modelcontextprotocol/clientInfo": {"name": "FVK", "version": "1.12.0"},
             },
             "name": "read_file", "arguments": {}, "requestState": state,
         },
@@ -381,7 +410,7 @@ with tempfile.TemporaryDirectory() as content_temp:
     common_meta = {
         "io.modelcontextprotocol/protocolVersion": "2026-07-28",
         "io.modelcontextprotocol/clientCapabilities": {},
-        "io.modelcontextprotocol/clientInfo": {"name": "FVK-wheel-content-smoke", "version": "1.11.0"},
+        "io.modelcontextprotocol/clientInfo": {"name": "FVK-wheel-content-smoke", "version": "1.12.0"},
     }
     requests = [
         {"jsonrpc": "2.0", "id": 81, "method": "resources/read",

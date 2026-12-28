@@ -771,6 +771,7 @@ def record_mcp_tool_policy_decision(
     tool_name: str,
     decision: str,
     reason: str,
+    config_override: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Append one payload-free and HMAC-authenticated MCP tool policy decision."""
     root = Path(project_root).resolve()
@@ -819,7 +820,7 @@ def record_mcp_tool_policy_decision(
             if len(existing) + len(encoded) > MAX_AUDIT_LOG_BYTES:
                 try:
                     from fvk.config import FVKConfigError, load_config
-                    config = load_config(root)
+                    config = config_override if config_override is not None else load_config(root)
                     configured_dir = config["agent_guard"].get("policy_archive_dir")
                 except FVKConfigError as exc:
                     raise AgentGuardError("Invalid MCP policy archive configuration; refusing the tool call") from exc

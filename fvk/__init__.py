@@ -1,10 +1,10 @@
 """
-ForgottenVaultKeys (fvk) v1.11.0 — Zero-dependency secret scanner, AI-agent
-security adapter, Policy-as-Code tooling, transport-neutral agent policy engine,
-MCP stdio policy proxy, HMAC audit tooling, adaptive Markov
+ForgottenVaultKeys (fvk) v1.12.0 — Zero-dependency secret scanner, AI-agent
+security adapter, Policy-as-Code tooling, immutable trusted policy store,
+transport-neutral agent policy engine, MCP stdio policy proxy, HMAC audit tooling, adaptive Markov
 false-positive suppressor, AST blast-radius analyzer and Merkle commit shield.
 """
-__version__ = "1.11.0"
+__version__ = "1.12.0"
 
 from fvk.adaptive_ml import load_local_markov_profile, train_local_markov_profile
 from fvk.agent_adapter import AgentGuardAdapter, AgentGuardBlockedError
@@ -43,6 +43,12 @@ from fvk.mcp_proxy import MCPProxyError, run_stdio_proxy
 from fvk.ml_filter import is_likely_secret, length_normalized_entropy, markov_log_likelihood
 from fvk.policy import audit_suppressions, filter_suppressions
 from fvk.policy_engine import PolicyEngineError, PolicyEvaluation, ProfilePolicyEngine
+from fvk.policy_store import (
+    PolicyStoreError,
+    install_policy_store,
+    load_policy_store,
+    verify_policy_store,
+)
 from fvk.pqc_auditor import audit_crypto_agility
 from fvk.runtime import load_vault_env, run_with_vault
 from fvk.scanner import (
@@ -92,6 +98,10 @@ __all__ = [
     "PolicyEngineError",
     "PolicyEvaluation",
     "ProfilePolicyEngine",
+    "PolicyStoreError",
+    "install_policy_store",
+    "load_policy_store",
+    "verify_policy_store",
     "run_stdio_proxy",
     "POLICY_EVENT_SCHEMA",
     "record_mcp_tool_policy_decision",
