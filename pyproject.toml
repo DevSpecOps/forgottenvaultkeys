@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "forgottenvaultkeys"
-version = "1.1.0"
-description = "Zero-dependency secret scanning, explainable findings, and policy governance for Python 3.9+"
+version = "1.2.0"
+description = "Zero-dependency secret scanning and local AI-agent security guard for Python 3.9+"
 readme = "README.md"
 requires-python = ">=3.9"
 license = "MIT"
@@ -26,6 +26,9 @@ keywords = [
     "ai-agents",
     "policy-governance",
     "explainable-security",
+    "ai-agent-security",
+    "agent-guard",
+    "jsonl-audit",
 ]
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -58,6 +61,9 @@ fvk = "fvk.scanner:main"
 [tool.setuptools.packages.find]
 include = ["fvk*"]
 exclude = ["tests*"]
+
+[tool.setuptools.package-data]
+fvk = ["schemas/*.json"]
 
 [tool.ruff]
 target-version = "py39"

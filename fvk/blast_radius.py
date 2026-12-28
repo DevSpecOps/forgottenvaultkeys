@@ -14,7 +14,7 @@ from collections import defaultdict, deque
 from pathlib import Path
 
 IGNORED_DIRS = {
-    ".git", ".mycodex", ".venv", "venv", "node_modules", "__pycache__",
+    ".git", ".mycodex", ".workstate", ".fvk-cache", ".venv", "venv", "node_modules", "__pycache__",
     ".idea", ".vscode", "dist", "build", "tests",
 }
 

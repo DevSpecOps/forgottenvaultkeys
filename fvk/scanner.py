@@ -1,5 +1,5 @@
 """
-ForgottenVaultKeys (fvk) v1.1.0 — Zero-dependency secret scanner, ML bigram
+ForgottenVaultKeys (fvk) v1.2.0 — Zero-dependency secret scanner, ML bigram
 false-positive suppressor, AST blast-radius analyzer, runtime vault injector,
 and cryptographic commit shield.
 """
@@ -37,6 +37,7 @@ from fvk.runtime import run_with_vault
 IGNORED_DIRS = {
     ".git",
     ".mycodex",
+    ".workstate",
     ".venv",
     "venv",
     "node_modules",
@@ -294,7 +295,6 @@ def scan_file(
     start_line: int = 1,
 ) -> List[Dict[str, Any]]:
     """Scan a UTF-8 text file; binary, oversized and ignored content is skipped safely."""
-    findings: List[Dict[str, Any]] = []
     scan_config = (config or {}).get("scan", config or {})
     max_file_size = int(scan_config.get("max_file_size", DEFAULT_CONFIG["scan"]["max_file_size"]))
     try:
@@ -302,22 +302,91 @@ def scan_file(
     except OSError as exc:
         raise OSError("Unable to read scan target {0}: {1}".format(filepath, exc)) from exc
     if not raw or len(raw) > max_file_size or b"\x00" in raw:
-        return findings
+        return []
     try:
         content = raw.decode("utf-8-sig")
     except UnicodeDecodeError:
-        return findings
+        return []
+    if project_root is None:
+        project_root = filepath.parent
+    return _scan_text_content(
+        content,
+        filepath=filepath,
+        entropy_threshold=entropy_threshold,
+        ll_threshold=ll_threshold,
+        config=config,
+        project_root=project_root,
+        display_path=display_path,
+        start_line=start_line,
+        honor_inline_ignores=True,
+        use_adaptive_profile=True,
+    )
 
+
+def scan_content(
+    content: str,
+    display_path: str = "memory.txt",
+    entropy_threshold: float = 4.6,
+    ll_threshold: float = -4.45,
+    config: Optional[Dict[str, Any]] = None,
+    project_root: Optional[Path] = None,
+    honor_inline_ignores: bool = True,
+    use_adaptive_profile: bool = True,
+) -> List[Dict[str, Any]]:
+    """Scan in-memory UTF-8 text without creating a temporary file on disk."""
+    if not isinstance(content, str):
+        raise TypeError("content must be a string")
+    scan_config = (config or {}).get("scan", config or {})
+    max_file_size = int(scan_config.get("max_file_size", DEFAULT_CONFIG["scan"]["max_file_size"]))
+    if not content or len(content) > max_file_size:
+        return []
+    raw = content.encode("utf-8")
+    if len(raw) > max_file_size or b"\x00" in raw:
+        return []
+    if project_root is None:
+        project_root = Path.cwd()
+    return _scan_text_content(
+        content,
+        filepath=Path(display_path),
+        entropy_threshold=entropy_threshold,
+        ll_threshold=ll_threshold,
+        config=config,
+        project_root=project_root,
+        display_path=display_path,
+        start_line=1,
+        honor_inline_ignores=honor_inline_ignores,
+        use_adaptive_profile=use_adaptive_profile,
+    )
+
+
+def _scan_text_content(
+    content: str,
+    filepath: Path,
+    entropy_threshold: float,
+    ll_threshold: float,
+    config: Optional[Dict[str, Any]],
+    project_root: Optional[Path],
+    display_path: Optional[str],
+    start_line: int,
+    honor_inline_ignores: bool,
+    use_adaptive_profile: bool,
+) -> List[Dict[str, Any]]:
+    """Shared detection core for file-backed and in-memory content."""
+    findings: List[Dict[str, Any]] = []
+    scan_config = (config or {}).get("scan", config or {})
     if project_root is None:
         project_root = filepath.parent
     path_label = _relative_label(filepath, project_root, display_path)
-    from fvk.adaptive_ml import load_local_markov_profile
-    custom_profile = load_local_markov_profile(project_root) if project_root is not None else None
+    custom_profile = None
+    if use_adaptive_profile and project_root is not None:
+        from fvk.adaptive_ml import load_local_markov_profile
+
+        custom_profile = load_local_markov_profile(project_root)
     python_context = _collect_python_context(content) if filepath.suffix.lower() in {".py", ".pyw"} else {}
 
     for offset, line in enumerate(content.splitlines()):
         line_num = start_line + offset
-        if IGNORE_DIRECTIVE_RE.search(line):
+        if honor_inline_ignores and IGNORE_DIRECTIVE_RE.search(line):
             continue
 
         for rule in RULES:
@@ -832,6 +901,77 @@ def main(argv: Optional[List[str]] = None) -> None:
     arguments = list(sys.argv[1:] if argv is None else argv)
     subcmd = arguments[0] if arguments else ""
 
+    if subcmd == "agent-guard":
+        from fvk.agent_guard import AgentGuardError, inspect_agent_payload, verify_agent_audit_log
+
+        guard_parser = argparse.ArgumentParser(
+            prog="fvk agent-guard", description="Inspect AI-agent payloads and verify the local HMAC audit ledger."
+        )
+        guard_commands = guard_parser.add_subparsers(dest="guard_command")
+        inspect_parser = guard_commands.add_parser("inspect", help="Inspect UTF-8 content supplied on stdin.")
+        inspect_parser.add_argument("--stage", required=True, choices=(
+            "input_context", "tool_arguments", "tool_result", "command_output"
+        ))
+        inspect_parser.add_argument("--agent", default="generic")
+        inspect_parser.add_argument("--session")
+        inspect_parser.add_argument("--root", default=".")
+        inspect_parser.add_argument("--json", action="store_true")
+        verify_parser = guard_commands.add_parser("verify", help="Verify the local JSONL audit chain.")
+        verify_parser.add_argument("--root", default=".")
+        verify_parser.add_argument("--json", action="store_true")
+        guard_args = guard_parser.parse_args(arguments[1:])
+        if guard_args.guard_command is None:
+            guard_parser.error("choose a command: inspect or verify")
+        root = Path(guard_args.root).resolve()
+        try:
+            if guard_args.guard_command == "inspect":
+                config = load_config(root)
+                max_bytes = int(config["agent_guard"]["max_payload_bytes"])
+                source = getattr(sys.stdin, "buffer", sys.stdin)
+                raw = source.read(max_bytes + 1)
+                if isinstance(raw, str):
+                    raw = raw.encode("utf-8")
+                if len(raw) > max_bytes:
+                    raise AgentGuardError("Agent payload exceeds agent_guard.max_payload_bytes")
+                try:
+                    payload = raw.decode("utf-8-sig")
+                except UnicodeDecodeError as exc:
+                    raise AgentGuardError("Agent payload must be valid UTF-8 text") from exc
+                report = inspect_agent_payload(
+                    payload,
+                    stage=guard_args.stage,
+                    agent_id=guard_args.agent,
+                    session_id=guard_args.session,
+                    project_root=root,
+                    config=config,
+                )
+                if guard_args.json:
+                    print(json.dumps(report, indent=2, sort_keys=True))
+                else:
+                    print(
+                        "[FVK AGENT GUARD] {decision}: {finding_count} finding(s); event={event_id}".format(
+                            **report
+                        )
+                    )
+                    for finding in report["findings"]:
+                        print("  - [{rule_id}#{id}] line {line} ({confidence})".format(**finding))
+                    print("  Raw payload persisted: no")
+                sys.exit(1 if report["blocked"] else 0)
+
+            report = verify_agent_audit_log(root)
+            if guard_args.json:
+                print(json.dumps(report, indent=2, sort_keys=True))
+            else:
+                print("[FVK AGENT GUARD] {message}".format(**report))
+                if report.get("events"):
+                    print("  Verified events: {0}".format(report["events"]))
+                if report.get("error"):
+                    print("  Error: {0}".format(report["error"]))
+            sys.exit(0 if report["valid"] else 1)
+        except (AgentGuardError, FVKConfigError, OSError, RuntimeError, ValueError) as exc:
+            print("[FVK AGENT GUARD ERROR] {0}".format(exc), file=sys.stderr)
+            sys.exit(2)
+
     if subcmd == "policy":
         from fvk.policy import audit_suppressions
 
@@ -1204,6 +1344,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         epilog=(
             "Commands: init [path], baseline [path], explain <finding-id> [path], "
             "explain --why-not <file> [--root <project>], policy audit [path], "
+            "agent-guard inspect --stage <stage> (stdin), agent-guard verify, "
             "train [path], attest [path], verify <attestation>, drift <baseline> <candidate>, "
             "shield, canary, crypto-audit [path]."
         ),

@@ -32,6 +32,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     },
     "baseline": {"path": ".fvk-baseline.json"},
     "suppressions": [],
+    "agent_guard": {"mode": "block", "max_payload_bytes": 1_000_000},
 }
 
 _CONFIG_KEYS = {
@@ -46,6 +47,7 @@ _CONFIG_KEYS = {
         "exclude_files",
     },
     "baseline": {"path"},
+    "agent_guard": {"mode", "max_payload_bytes"},
 }
 
 
@@ -254,6 +256,13 @@ def _validate_config(raw: Dict[str, Any]) -> Dict[str, Any]:
     baseline_path = config["baseline"]["path"]
     if not isinstance(baseline_path, str) or not baseline_path.strip():
         raise FVKConfigError("baseline.path must be a non-empty string")
+
+    agent_guard = config["agent_guard"]
+    if not isinstance(agent_guard["mode"], str) or agent_guard["mode"] not in {"block", "warn", "audit"}:
+        raise FVKConfigError("agent_guard.mode must be one of: block, warn, audit")
+    payload_limit = agent_guard["max_payload_bytes"]
+    if isinstance(payload_limit, bool) or not isinstance(payload_limit, int) or not 1 <= payload_limit <= 10_000_000:
+        raise FVKConfigError("agent_guard.max_payload_bytes must be an integer between 1 and 10000000")
     return config
 
 
@@ -297,7 +306,7 @@ def initialize_project(project_root: Path) -> List[str]:
         "workers = 0\n"
         "parallel_threshold = 128\n"
         "max_file_size = 2000000\n"
-        'exclude_dirs = [".git", ".mycodex", ".venv", "venv", "node_modules", ".fvk-cache", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", ".nox"]\n'
+        'exclude_dirs = [".git", ".mycodex", ".workstate", ".venv", "venv", "node_modules", ".fvk-cache", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", ".nox"]\n'
         'exclude_files = [".fvk-baseline.json"]\n\n'
         "[baseline]\n"
         'path = ".fvk-baseline.json"\n\n'
@@ -306,7 +315,10 @@ def initialize_project(project_root: Path) -> List[str]:
         '# fingerprint = "<64 lowercase SHA-256 hex characters>"\n'
         '# reason = "Documented non-production fixture"\n'
         '# owner = "team-name"\n'
-        '# expires = "2027-03-01"\n',
+        '# expires = "2027-03-01"\n\n'
+        "[agent_guard]\n"
+        'mode = "block" # block, warn, or audit\n'
+        "max_payload_bytes = 1000000\n",
     )
     created.append(str(config_path.relative_to(root)))
 
@@ -322,7 +334,7 @@ def initialize_project(project_root: Path) -> List[str]:
     hook_config = root / ".pre-commit-config.yaml"
     hook_block = (
         "  - repo: https://github.com/DevSpecOps/forgottenvaultkeys\n"
-        "    rev: v1.1.0\n"
+        "    rev: v1.2.0\n"
         "    hooks:\n"
         "      - id: forgotten-vault-keys\n"
         "        args: [--quiet]\n"

@@ -2,6 +2,28 @@
 
 All notable changes to ForgottenVaultKeys are documented here.
 
+## [1.2.0] — 2026-12-28
+
+### Added
+
+- Local AI-agent security gate with a versioned JSONL event schema for incoming context, tool arguments, tool results and command output.
+- `scan_content()` to inspect UTF-8 strings entirely in memory without temporary files; Agent Guard ignores untrusted inline suppression directives.
+- `fvk agent-guard inspect` with default block, optional warn/audit policy, strict payload-size limits and secret-safe JSON output.
+- Local HMAC-SHA256 payload correlation and tamper-evident chained event records; `fvk agent-guard verify` validates event order, schema and authentication. The guard disables user-trained adaptive profiles and ignores untrusted inline suppression comments.
+- Local 32-byte audit key under `.fvk-cache/`, restrictive POSIX permissions, cross-process file locking and no raw agent payload in the JSONL log.
+- Agent Guard API, threat model, adapter examples and cross-platform tests.
+- Release workflow now validates that the pushed tag matches package metadata and checks wheel contents before publishing.
+
+### Validation
+
+- CI tests macOS Intel (`x86_64`) and Apple Silicon (`arm64`) on Python 3.9 and 3.13 with explicit native-architecture assertions; both Apple Silicon Python suites run sequentially on one native M1 runner, requiring only one hosted ARM runner allocation per workflow run.
+
+### Security notes
+
+- Agent Guard is a local secret-leak gate, not a prompt-injection classifier, sandbox or comprehensive secret detector.
+- The audit HMAC key is local to the OS user; an attacker with equivalent user privileges may bypass or forge the local guard. OS isolation remains necessary for hostile agents.
+- Payload content is not persisted, but in-memory strings cannot be guaranteed to be securely erased by Python.
+
 ## [1.1.0] — 2026-12-28
 
 ### Added
