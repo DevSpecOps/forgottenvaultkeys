@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "forgottenvaultkeys"
-version = "1.0.0"
-description = "Zero-dependency secret scanning, developer security policies, and Git-aware CI enforcement"
+version = "1.1.0"
+description = "Zero-dependency secret scanning, explainable findings, and policy governance for Python 3.9+"
 readme = "README.md"
 requires-python = ">=3.9"
 license = "MIT"
@@ -23,6 +23,9 @@ keywords = [
     "sarif",
     "entropy",
     "markov-model",
+    "ai-agents",
+    "policy-governance",
+    "explainable-security",
 ]
 classifiers = [
     "Development Status :: 4 - Beta",

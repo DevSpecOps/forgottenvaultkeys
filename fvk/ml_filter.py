@@ -38,6 +38,12 @@ UUID_V4_RE = re.compile(
 HEX_DIGEST_RE = re.compile(r"^(?:sha256:)?(?:[0-9a-f]{40}|[0-9a-f]{64})$", re.IGNORECASE)
 
 
+def known_token_prefix(token: str) -> Optional[str]:
+    """Return a recognized public provider marker without exposing its payload."""
+    match = TOKEN_PREFIX_RE.match(token)
+    return match.group(0) if match else None
+
+
 def strip_known_prefix(token: str) -> str:
     """Remove a known provider marker before measuring its random payload."""
     return TOKEN_PREFIX_RE.sub("", token, count=1)

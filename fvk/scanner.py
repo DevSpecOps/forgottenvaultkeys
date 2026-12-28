@@ -1,5 +1,5 @@
 """
-ForgottenVaultKeys (fvk) v1.0.0 — Zero-dependency secret scanner, ML bigram
+ForgottenVaultKeys (fvk) v1.1.0 — Zero-dependency secret scanner, ML bigram
 false-positive suppressor, AST blast-radius analyzer, runtime vault injector,
 and cryptographic commit shield.
 """
@@ -36,6 +36,7 @@ from fvk.runtime import run_with_vault
 
 IGNORED_DIRS = {
     ".git",
+    ".mycodex",
     ".venv",
     "venv",
     "node_modules",
@@ -327,6 +328,7 @@ def scan_file(
                     if match.lastindex and match.lastindex >= 1
                     else "SECRET_VALUE"
                 )
+                fingerprint = _finding_fingerprint(path_label, rule["id"], line)
                 findings.append(
                     {
                         "file": str(filepath),
@@ -337,13 +339,20 @@ def scan_file(
                         "roast": rule["roast"],
                         "snippet": _redact_snippet(line),
                         "var_name": var_name.upper(),
-                        "fingerprint": _finding_fingerprint(path_label, rule["id"], line),
+                        "finding_id": fingerprint[:12],
+                        "evidence": {
+                            "kind": "deterministic_pattern",
+                            "confidence": "high",
+                            "signals": ["Matched the built-in detector: {0}.".format(rule["name"])],
+                        },
+                        "fingerprint": fingerprint,
                     }
                 )
 
         for jwt_match in JWT_PATTERN.findall(line):
             for issue in inspect_jwt(jwt_match):
                 rule_id = "FVK-JWT"
+                fingerprint = _finding_fingerprint(path_label, rule_id, line, issue)
                 findings.append(
                     {
                         "file": str(filepath),
@@ -354,7 +363,13 @@ def scan_file(
                         "roast": "Hardcoded JWT tokens age like milk — keep them out of source control.",
                         "snippet": _redact_snippet(line),
                         "var_name": "JWT_TOKEN",
-                        "fingerprint": _finding_fingerprint(path_label, rule_id, line, issue),
+                        "finding_id": fingerprint[:12],
+                        "evidence": {
+                            "kind": "jwt_hygiene",
+                            "confidence": "high",
+                            "signals": [issue],
+                        },
+                        "fingerprint": fingerprint,
                     }
                 )
 
@@ -369,7 +384,7 @@ def scan_file(
 
         candidate_tokens = [match.group(1) for match in TOKEN_RE.finditer(candidate_line)]
         candidate_tokens.extend(match.group(2) for match in UNQUOTED_TOKEN_RE.finditer(candidate_line))
-        from fvk.ml_filter import is_noise_token, strip_known_prefix
+        from fvk.ml_filter import is_noise_token, known_token_prefix, strip_known_prefix
         for token in dict.fromkeys(candidate_tokens):
             if is_noise_token(token):
                 continue
@@ -389,8 +404,12 @@ def scan_file(
                 ),
                 context_hint=context_hint,
             ):
-                ll_score = markov_log_likelihood(token, custom_profile=custom_profile)
+                ll_score = markov_log_likelihood(payload, custom_profile=custom_profile)
                 normalized = length_normalized_entropy(payload, entropy)
+                fingerprint = _finding_fingerprint(path_label, "FVK-ENT", line, token)
+                normalized_threshold = float(
+                    scan_config.get("normalized_entropy_threshold", DEFAULT_CONFIG["scan"]["normalized_entropy_threshold"])
+                )
                 findings.append(
                     {
                         "file": str(filepath),
@@ -403,7 +422,23 @@ def scan_file(
                         "roast": "The candidate has high normalized entropy and an unlikely bigram sequence.",
                         "snippet": _redact_snippet(line),
                         "var_name": variable_name,
-                        "fingerprint": _finding_fingerprint(path_label, "FVK-ENT", line, token),
+                        "finding_id": fingerprint[:12],
+                        "evidence": {
+                            "kind": "statistical_entropy_markov",
+                            "confidence": "medium",
+                            "payload_length": len(payload),
+                            "provider_prefix": known_token_prefix(token),
+                            "signals": {
+                                "shannon_entropy_bits_per_char": round(entropy, 4),
+                                "length_normalized_entropy": round(normalized, 4),
+                                "normalized_entropy_threshold": normalized_threshold,
+                                "markov_bigram_log_likelihood": round(ll_score, 4),
+                                "effective_markov_ll_max": round(ll_threshold + (0.25 if context_hint else 0.0), 4),
+                                "sensitive_variable_context": context_hint,
+                                "variable_name": variable_name,
+                            },
+                        },
+                        "fingerprint": fingerprint,
                     }
                 )
 
@@ -746,6 +781,8 @@ def export_sarif(findings: list[dict], output_path: Path) -> None:
             }
         )
 
+    from fvk import __version__
+
     sarif_log = {
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
         "version": "2.1.0",
@@ -754,7 +791,7 @@ def export_sarif(findings: list[dict], output_path: Path) -> None:
                 "tool": {
                     "driver": {
                         "name": "ForgottenVaultKeys",
-                        "version": "1.0.0",
+                        "version": __version__,
                         "informationUri": "https://github.com/DevSpecOps/forgottenvaultkeys",
                         "rules": rules_metadata,
                     }
@@ -794,6 +831,187 @@ def main(argv: Optional[List[str]] = None) -> None:
 
     arguments = list(sys.argv[1:] if argv is None else argv)
     subcmd = arguments[0] if arguments else ""
+
+    if subcmd == "policy":
+        from fvk.policy import audit_suppressions
+
+        policy_parser = argparse.ArgumentParser(prog="fvk policy", description="Audit FVK suppression governance.")
+        policy_commands = policy_parser.add_subparsers(dest="policy_command")
+        audit_parser = policy_commands.add_parser("audit", help="Report expired, expiring and stale suppressions.")
+        audit_parser.add_argument("path", nargs="?", default=".")
+        audit_parser.add_argument("--warning-days", type=int, default=30)
+        audit_parser.add_argument("--strict", action="store_true", help="Fail on expiring or stale suppressions too")
+        audit_parser.add_argument("--json", action="store_true", help="Write a machine-readable audit report")
+        policy_args = policy_parser.parse_args(arguments[1:])
+        if policy_args.policy_command != "audit":
+            policy_parser.error("choose a policy command: audit")
+        target = Path(policy_args.path).resolve()
+        project_root = target if target.is_dir() else target.parent
+        try:
+            config = load_config(project_root)
+            scan_config = config["scan"]
+            findings = scan_directory(
+                target,
+                entropy_threshold=float(scan_config["entropy_threshold"]),
+                ll_threshold=float(scan_config["ll_threshold"]),
+                config=config,
+            )
+            report = audit_suppressions(
+                findings,
+                config.get("suppressions", []),
+                warning_days=policy_args.warning_days,
+                strict=policy_args.strict,
+            )
+        except (FVKConfigError, OSError, RuntimeError, ValueError) as exc:
+            print("[FVK ERROR] {0}".format(exc), file=sys.stderr)
+            sys.exit(2)
+        if policy_args.json:
+            print(json.dumps(report, indent=2, sort_keys=True))
+        else:
+            summary = report["summary"]
+            print("[FVK POLICY] active={active} expiring={expiring} expired={expired} stale={stale}".format(**summary))
+            for entry in report["suppressions"]:
+                print(
+                    "[{status}] {id} owner={owner} expires={expires} occurrences={current_occurrences}: {reason}".format(
+                        **entry
+                    )
+                )
+            if not report["suppressions"]:
+                print("[OK] No policy suppressions are configured.")
+        sys.exit(report["exit_code"])
+
+    if subcmd == "explain":
+        from fvk.explain import explain_finding, explain_why_not
+        from fvk.policy import active_suppression_fingerprints
+
+        if len(arguments) > 1 and arguments[1] == "--why-not":
+            explain_parser = argparse.ArgumentParser(
+                prog="fvk explain --why-not", description="Explain scan coverage and suppression for one file."
+            )
+            explain_parser.add_argument("--why-not", dest="filepath", required=True)
+            explain_parser.add_argument("--root", default=".", help="Project root containing .fvk.toml and baseline")
+            explain_parser.add_argument("--json", action="store_true")
+            explain_args = explain_parser.parse_args(arguments[1:])
+            root = Path(explain_args.root).resolve()
+            try:
+                config = load_config(root)
+                report = explain_why_not(Path(explain_args.filepath), root, config)
+            except (FVKConfigError, OSError, RuntimeError, ValueError) as exc:
+                print("[FVK ERROR] {0}".format(exc), file=sys.stderr)
+                sys.exit(2)
+            if explain_args.json:
+                print(json.dumps(report, indent=2, sort_keys=True))
+            else:
+                print("[FVK EXPLAIN] {0}: {1}".format(report["file"], report["status"]))
+                for reason in report.get("reasons", []):
+                    print("  - {0}".format(reason))
+                reason_lines = set(report.get("inline_ignore_reason_lines", []))
+                for line_number in report.get("inline_ignored_lines", []):
+                    reason_status = "reason supplied" if line_number in reason_lines else "MISSING REASON"
+                    print("  - inline fvk:ignore on line {0} ({1})".format(line_number, reason_status))
+                for item in report.get("findings", []):
+                    print("  - finding {id} [{rule_id}] at line {line}".format(
+                        id=item["id"], rule_id=item["rule_id"], line=item["location"]["line"]
+                    ))
+                for item in report.get("suppressed_findings", []):
+                    print("  - finding {id} hidden by {hidden_by}".format(**item))
+                print("  {0}".format(report.get("disclaimer", "")))
+            sys.exit(0)
+
+        explain_parser = argparse.ArgumentParser(prog="fvk explain", description="Explain a current finding by ID.")
+        explain_parser.add_argument("finding_id")
+        explain_parser.add_argument("path", nargs="?", default=".")
+        explain_parser.add_argument("--root", help="Explicit project root for file paths and policy lookup")
+        explain_parser.add_argument("--json", action="store_true")
+        explain_args = explain_parser.parse_args(arguments[1:])
+        target = Path(explain_args.path).resolve()
+        if explain_args.root:
+            root = Path(explain_args.root).resolve()
+        elif target.is_dir():
+            root = target
+        else:
+            candidate_root = next(
+                (
+                    parent
+                    for parent in target.parents
+                    if (parent / ".fvk.toml").is_file() or (parent / ".git").exists()
+                ),
+                None,
+            )
+            if candidate_root is None:
+                working_root = Path.cwd().resolve()
+                try:
+                    target.relative_to(working_root)
+                    candidate_root = working_root
+                except ValueError:
+                    candidate_root = target.parent
+            root = candidate_root
+        try:
+            config = load_config(root)
+            entropy_threshold = float(config["scan"]["entropy_threshold"])
+            ll_threshold = float(config["scan"]["ll_threshold"])
+            findings = (
+                scan_file(
+                    target,
+                    entropy_threshold=entropy_threshold,
+                    ll_threshold=ll_threshold,
+                    config=config,
+                    project_root=root,
+                )
+                if target.is_file()
+                else scan_directory(
+                    target,
+                    entropy_threshold=entropy_threshold,
+                    ll_threshold=ll_threshold,
+                    config=config,
+                )
+            )
+            needle = explain_args.finding_id.lower()
+            matches = [
+                item for item in findings
+                if str(item.get("fingerprint", "")).lower() == needle
+                or str(item.get("finding_id", "")).lower().startswith(needle)
+            ]
+            if not matches:
+                print("[FVK] No current finding matches ID {0}; try `fvk explain --why-not <file>`.".format(needle))
+                sys.exit(1)
+            if len(matches) > 1:
+                raise FVKConfigError("Finding ID is ambiguous; use more characters from the finding ID")
+            report = explain_finding(matches[0])
+            fingerprint = report["fingerprint"]
+            suppression = next(
+                (item for item in config.get("suppressions", []) if item["fingerprint"] == fingerprint), None
+            )
+            if suppression:
+                suppression_status = (
+                    "active"
+                    if fingerprint in active_suppression_fingerprints(config.get("suppressions", []))
+                    else "expired"
+                )
+                report["suppression"] = {
+                    "status": suppression_status,
+                    "owner": suppression["owner"],
+                    "reason": suppression["reason"],
+                    "expires": suppression["expires"],
+                }
+            baseline_path = _configured_baseline_path(root, config)
+            if fingerprint in load_baseline(baseline_path):
+                report["baseline"] = "present"
+        except (FVKConfigError, OSError, RuntimeError, ValueError) as exc:
+            print("[FVK ERROR] {0}".format(exc), file=sys.stderr)
+            sys.exit(2)
+        if explain_args.json:
+            print(json.dumps(report, indent=2, sort_keys=True))
+        else:
+            print("[FVK EXPLAIN] {id} [{rule_id}] {title}".format(**report))
+            print("  Location: {file}:{line}".format(**report["location"]))
+            print("  Evidence: {0}".format(json.dumps(report["evidence"], sort_keys=True)))
+            if report.get("suppression"):
+                print("  Policy suppression: {0}".format(json.dumps(report["suppression"], sort_keys=True)))
+            if report.get("baseline"):
+                print("  Baseline: {0}".format(report["baseline"]))
+            print("  Recommendation: {0}".format(report["recommendation"]))
+        sys.exit(0)
 
     if subcmd == "init":
         init_parser = argparse.ArgumentParser(prog="fvk init", description="Initialize FVK policy and integrations.")
@@ -983,6 +1201,12 @@ def main(argv: Optional[List[str]] = None) -> None:
     parser = argparse.ArgumentParser(
         prog="fvk",
         description="ForgottenVaultKeys {0} — zero-dependency secret scanner and developer security toolkit.".format(__version__),
+        epilog=(
+            "Commands: init [path], baseline [path], explain <finding-id> [path], "
+            "explain --why-not <file> [--root <project>], policy audit [path], "
+            "train [path], attest [path], verify <attestation>, drift <baseline> <candidate>, "
+            "shield, canary, crypto-audit [path]."
+        ),
     )
     parser.add_argument("paths", nargs="*", default=["."])
     parser.add_argument("--version", action="version", version="%(prog)s {0}".format(__version__))
@@ -1068,6 +1292,9 @@ def main(argv: Optional[List[str]] = None) -> None:
                 if args.git_history and target.is_dir() and (target / ".git").exists():
                     all_findings.extend(scan_git_history(target, entropy_threshold, ll_threshold))
 
+        from fvk.policy import filter_suppressions
+        all_findings = filter_suppressions(all_findings, config.get("suppressions", []))
+
         if not args.no_baseline:
             baseline_path = _configured_baseline_path(project_root, config)
             all_findings = filter_baseline(all_findings, load_baseline(baseline_path))
@@ -1088,7 +1315,9 @@ def main(argv: Optional[List[str]] = None) -> None:
         if not args.quiet:
             print("[ALERT] ForgottenVaultKeys: Detected {0} new issue(s)\n".format(len(all_findings)))
             for item in all_findings:
-                print("[{0}] {1} -> {2}:{3}".format(item["rule_id"], item["name"], item["file"], item["line"]))
+                print("[{0}#{1}] {2} -> {3}:{4}".format(
+                    item["rule_id"], item.get("finding_id", "unknown"), item["name"], item["file"], item["line"]
+                ))
                 print("    Snippet: {0}".format(item["snippet"]))
                 if args.roast:
                     print("    Comment: {0}".format(item["roast"]))

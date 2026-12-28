@@ -5,9 +5,9 @@
 [![Python](https://img.shields.io/pypi/pyversions/forgottenvaultkeys)](https://pypi.org/project/forgottenvaultkeys/)
 [![License](https://img.shields.io/pypi/l/forgottenvaultkeys)](LICENSE)
 
-**A zero-runtime-dependency secret scanner and developer security toolkit for Python 3.9+.**
+**A zero-runtime-dependency secret scanner, explainable findings engine and policy governance toolkit for Python 3.9+.**
 
-ForgottenVaultKeys scans source trees, staged Git changes and Git history; detects hardcoded credentials and high-entropy values; provides local policy, secret-free finding baselines, SARIF output, pre-commit integration and a ready-to-use GitHub Action.
+ForgottenVaultKeys scans source trees, staged Git changes and Git history; detects hardcoded credentials and high-entropy values; provides local policy governance, explainable finding evidence, secret-free finding baselines, SARIF output, pre-commit integration and a ready-to-use GitHub Action.
 
 > **Zero-Dependency is a release invariant:** `dependencies = []` in package metadata and the `fvk` runtime imports only the Python standard library. Build and development tools are separate from runtime requirements.
 
@@ -68,7 +68,7 @@ ll_threshold = -4.45
 workers = 0                 # 0 = automatic, bounded to 8 processes
 parallel_threshold = 128
 max_file_size = 2000000
-exclude_dirs = [".git", ".venv", "venv", "node_modules", ".fvk-cache"]
+exclude_dirs = [".git", ".mycodex", ".venv", "venv", "node_modules", ".fvk-cache"]
 exclude_files = [".fvk-baseline.json"]
 
 [baseline]
@@ -85,7 +85,31 @@ Suppress a line with a visible source comment:
 TEST_API_TOKEN = "synthetic-fixture-value"  # fvk:ignore reason="non-production test fixture"
 ```
 
-The directive is also recognized in common `//`, `--` and HTML comment forms. Include a short reason so code review can distinguish an intentional fixture from an accidental suppression.
+The directive is also recognized in common `//`, `--` and HTML comment forms. Include a short reason so code review can distinguish an intentional fixture from an accidental suppression. `fvk explain --why-not path/to/file.py` reports ignored line numbers and flags directives that do not provide a reason; it never echoes the comment text.
+
+### Time-bounded policy suppressions
+
+For exceptions that need to be shared and reviewed, add a `[[suppressions]]` entry to `.fvk.toml`:
+
+```toml
+[[suppressions]]
+fingerprint = "<64 lowercase SHA-256 hex characters>"
+reason = "Documented non-production integration fixture"
+owner = "platform-security"
+expires = "2027-03-01"
+```
+
+All four fields are mandatory. Copy the full fingerprint from `fvk . --json` or `fvk explain <finding-id> --json`; the normal human-readable output intentionally shows only the short ID. An exception remains active through its expiry date and stops suppressing findings the following day. Duplicate fingerprints, unknown keys and invalid dates are rejected. The Python 3.9–3.10 fallback parser supports these documented array tables without adding a TOML dependency.
+
+Audit exceptions against the current repository:
+
+```bash
+fvk policy audit .
+fvk policy audit . --strict --warning-days 30
+fvk policy audit . --json
+```
+
+The audit reports expired, expiring and stale entries. Expired entries fail with exit code `1` and no longer hide their findings. By default, expiring and stale entries are warnings; `--strict` makes them fail too. Invalid policy or scan errors return `2`.
 
 ## Safe baseline for existing repositories
 
@@ -120,6 +144,25 @@ The default normalized-entropy gate applies to candidates of at least 12 charact
 
 FVK skips binary files (including files containing NUL bytes), known binary extensions and files above the configured size limit. An unreadable file or failed Git operation is an error (`2`), not a clean result.
 
+## Explainable findings and scan coverage
+
+Human-readable scan output includes a short deterministic finding ID. Explain the evidence and recommended action without printing the candidate value:
+
+```bash
+fvk .
+fvk explain <finding-id>
+fvk explain <finding-id> src/settings.py --root . --json
+```
+
+For a file where a value was expected to be detected, ask FVK why it was not reported:
+
+```bash
+fvk explain --why-not path/to/settings.py --root .
+fvk explain --why-not path/to/settings.py --root . --json
+```
+
+Coverage explanations distinguish configured exclusions, known binary extensions, NUL bytes, invalid UTF-8, size limits, inline ignores, baseline matches and active policy suppressions. A clean result means only that the configured detectors did not report a finding; **it is not proof that a file or repository contains no secrets**. Statistical evidence includes entropy, normalized entropy, Markov likelihood and context indicators, but never includes the candidate payload. Confidence labels are qualitative triage signals, not calibrated probabilities or an accuracy guarantee. SHA-256 fingerprints remain security metadata and may be vulnerable to offline guessing when derived from weak values.
+
 ## Incremental Git scanning
 
 ```bash
@@ -147,7 +190,7 @@ SARIF uses version `2.1.0` and repository-relative artifact paths. Finding snipp
 
 ## GitHub Action
 
-After the `v1.0.0` tag is published, add this workflow to a consuming repository:
+After the `v1.1.0` tag is published, add this workflow to a consuming repository:
 
 ```yaml
 name: Secret Scan
@@ -162,8 +205,8 @@ jobs:
   fvk:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: DevSpecOps/forgottenvaultkeys@v1.0.0
+      - uses: actions/checkout@v7
+      - uses: DevSpecOps/forgottenvaultkeys@v1.1.0
         with:
           scan-path: .
           sarif-file: fvk-results.sarif
@@ -179,7 +222,7 @@ The composite action installs the checked-out package with `pip install --no-dep
 ```yaml
 repos:
   - repo: https://github.com/DevSpecOps/forgottenvaultkeys
-    rev: v1.0.0
+    rev: v1.1.0
     hooks:
       - id: forgotten-vault-keys
 ```
@@ -207,7 +250,14 @@ A second single-process run with seed `43` also measured 100.00% precision and 1
 
 ```python
 from pathlib import Path
-from fvk import scan_directory, export_sarif, length_normalized_entropy
+from fvk import (
+    scan_directory,
+    export_sarif,
+    length_normalized_entropy,
+    explain_finding,
+    explain_why_not,
+    audit_suppressions,
+)
 
 findings = scan_directory(Path("./service"))
 if findings:
