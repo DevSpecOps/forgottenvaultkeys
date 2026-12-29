@@ -2,6 +2,26 @@
 
 All notable changes to ForgottenVaultKeys are documented here.
 
+## [1.14.0] — 2026-12-29
+
+### Added
+
+- Independent invocation-bound operator approval for capability leases marked `approval = "required"`, through an `ApprovalProvider` interface and the strict POSIX `FileApprovalProvider` used by the MCP stdio gateway.
+- Separate operator-owned approval store bound to the trusted policy digest, capability-store manifest digest, gateway UID and one persistent gateway runtime-state path and device/inode identity. The store uses a sticky gateway-writable request inbox, operator-only decision writes, strict POSIX ownership/group/mode/ACL/symlink checks and immutable request/decision records.
+- Operator CLI commands `fvk approval store-init|list|approve|deny|prune`. Approve/deny requires an interactive operator TTY and explicit typing of the complete invocation SHA-256; no `--yes` flag or agent-facing approval endpoint exists.
+- Invocation challenges bind the lease ID/digest, policy digest, principal, all four OS identities, task/session/server, `mcp-stdio` transport, the `fvk.file-approval-store.v1` provider identity, exact MCP method/target/scalar arguments, lease expiry and a digest of the semantic MCP request context (excluding only the progress-correlation token). Three Draft 2020-12 schemas define the store, request and decision records.
+- Bounded approval wait (`--approval-timeout`, 1–600 seconds; default 120), immutable decisions tied to exact request bytes, nonce, invocation digest and operator UID, and a durable one-use consumption marker in gateway-private runtime state.
+- Two-phase authorization: the gateway releases the capability-registry shared lock while waiting for the operator, reacquires it after approval, revalidates the full policy/lease ancestry/revocation/time/action boundary, and only then consumes the grant and reserves budgets before holding the lock through upstream forwarding.
+- Operator-facing argument redaction for common credential fields, bearer tokens and credential-bearing URLs.
+
+### Security and compatibility notes
+
+- Agent-originated `inputResponses`, Elicitation responses, chat text and `requestState` are never approval signals. `inputResponses`, `requestState` and other semantic MCP parameters are bound through a context digest but their raw values are not printed in the operator summary; the summary shows their parameter keys and digest. Operators must decline when that hidden context prevents an adequately informed decision.
+- Denial, timeout, malformed/mismatched/replayed/expired approval and lease revocation during the human wait fail closed without reserving use/rate budgets. A successful approval is one-use and is not reusable for a retry or a changed invocation.
+- Strict approval requires distinct operator, gateway, agent and upstream-server UIDs and a protected operator-controlled process/TTY boundary. The TTY is the operator's separate CLI terminal, not the agent's MCP stdio. Unsupported platforms fail closed.
+- The approval store and runtime one-use markers are local POSIX trust records, not public-key signatures or the future independently checkpointed action-receipt ledger. v1.14 approval is limited to MCP stdio and the file-backed operator provider. Keep gateway runtime state persistent; one marker is retained per successful approval.
+- Python >=3.9, zero runtime dependencies. Version 1.14.0 is an internal milestone and is not individually tagged or published.
+
 ## [1.13.0] — 2026-12-29
 
 ### Added

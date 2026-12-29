@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import os
+import secrets
 import stat
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -500,8 +503,95 @@ class CapabilityLeaseStoreTests(unittest.TestCase):
         required = self._issue(_spec(self.agent_uid, approval="required"))
         context, chain = self._budget_context(required, max_uses=20, approval="required")
         with self._authorization_mocks(context, chain):
-            with self.assertRaisesRegex(CapabilityLeaseDenied, "requires an approval provider"):
+            with self.assertRaisesRegex(CapabilityLeaseDenied, "requires an operator approval store or an independent provider"):
                 authorize_capability_invocation(context, "tools/call", "read_file", {"path": "/workspace/docs/a"})
+
+    def test_operator_revocation_wins_while_human_approval_is_pending(self):
+        from dataclasses import replace
+
+        from fvk.approval import ApprovalGrant
+        from fvk.capability_leases import _invocation_digest
+
+        issued = self._issue(_spec(self.agent_uid, approval="required", max_uses=4))
+        context, chain = self._budget_context(issued, max_uses=4, approval="required")
+        actual_uid = os.geteuid()
+        context = replace(context, gateway_uid=1003 if actual_uid == 0 else actual_uid)
+        manifest = {"owner_uid": context.owner_uid, "owner_gid": context.owner_gid}
+        registry = {"lease_digests": {context.lease_id: "a" * 64}}
+        loader_calls = {"count": 0}
+
+        def load_chain(*_args, **_kwargs):
+            loader_calls["count"] += 1
+            if loader_calls["count"] == 1:
+                return manifest, chain, registry, Path("/unused")
+            persisted = json.loads((self.capability_store / "registry.json").read_text(encoding="utf-8"))
+            if context.lease_id in persisted["revoked"]:
+                raise CapabilityLeaseDenied("capability lease or an ancestor has been revoked")
+            return manifest, chain, registry, Path("/unused")
+
+        revoke_finished = threading.Event()
+        revoke_errors: List[BaseException] = []
+
+        test_case = self
+
+        class RevokingApprovalProvider:
+            provider_id = "test.revoking-provider.v1"
+            def request_approval(self, invocation):
+                def revoke() -> None:
+                    try:
+                        with mock.patch(
+                            "fvk.capability_leases.os.geteuid",
+                            return_value=test_case.store_report["owner_uid"],
+                        ):
+                            revoke_capability_lease(
+                                test_case.capability_store, test_case.project, issued["lease_id"]
+                            )
+                    except BaseException as exc:  # surfaced in the main thread below
+                        revoke_errors.append(exc)
+                    finally:
+                        revoke_finished.set()
+
+                worker = threading.Thread(target=revoke, name="revoke-during-approval", daemon=True)
+                worker.start()
+                if not revoke_finished.wait(timeout=2):
+                    raise AssertionError("human approval wait retained the capability registry shared lock")
+                worker.join(timeout=1)
+                if revoke_errors:
+                    raise revoke_errors[0]
+                return ApprovalGrant(
+                    request_id="b" * 32,
+                    request_sha256="c" * 64,
+                    invocation_sha256=_invocation_digest(invocation),
+                    nonce="d" * 64,
+                    approver_uid=context.owner_uid,
+                    decided_at=issued["issued_at"] + 1,
+                    expires_at=issued["expires_at"],
+                )
+
+        provider = RevokingApprovalProvider()
+        # The provider revokes while no shared lock is held. The subsequent
+        # locked revalidation observes the persisted revocation and rejects it.
+        with mock.patch("fvk.capability_leases.os.geteuid", return_value=context.gateway_uid):
+            with mock.patch("fvk.capability_leases._load_chain_by_id", side_effect=load_chain):
+                with mock.patch(
+                    "fvk.capability_leases.verify_policy_store",
+                    return_value={"owner_uid": context.owner_uid, "owner_gid": context.owner_gid},
+                ):
+                    with mock.patch("fvk.capability_leases._assert_untrusted_uid_excluded_from_operator_groups"):
+                        with mock.patch("fvk.capability_leases._check_protected_parent_chain"):
+                            with mock.patch("fvk.capability_leases._reserve_uses") as reserve:
+                                with mock.patch("fvk.capability_leases.time.time", return_value=issued["issued_at"] + 1):
+                                    with self.assertRaisesRegex(CapabilityLeaseDenied, "revoked"):
+                                        authorize_capability_invocation(
+                                            context, "tools/call", "read_file",
+                                            {"path": "/workspace/docs/a"},
+                                            approval_provider=provider,
+                                        )
+        self.assertEqual(loader_calls["count"], 2)
+        reserve.assert_not_called()
+        self.assertTrue(revoke_finished.is_set())
+        state_path = context.state_dir / (issued["lease_id"] + ".json")
+        self.assertFalse(state_path.exists(), "a revoked pending invocation must not consume use budget")
 
     def test_revoking_parent_invalidates_every_descendant(self):
         parent = self._issue(_spec(self.agent_uid, ttl=500, max_uses=10))
@@ -526,6 +616,243 @@ class CapabilityLeaseStoreTests(unittest.TestCase):
         lock_path.unlink()
         with self.assertRaisesRegex(CapabilityLeaseError, "coordination lock is missing or unsafe"):
             issue_capability_lease(self.capability_store, self.project, self.base_spec)
+
+    def test_approval_grant_is_bound_to_exact_invocation_and_reserved_only_after_approval(self):
+        from fvk.approval import ApprovalGrant
+        from fvk.capability_leases import _invocation_digest
+
+        issued = self._issue(_spec(self.agent_uid, approval="required", max_uses=3))
+        context, chain = self._budget_context(issued, max_uses=3, approval="required")
+        now = issued["issued_at"] + 2
+        grants = []
+
+        class ApprovalProvider:
+            provider_id = "test.approval-provider.v1"
+            def request_approval(self, invocation):
+                grant = ApprovalGrant(
+                    request_id="b" * 32,
+                    request_sha256="c" * 64,
+                    invocation_sha256=_invocation_digest(invocation),
+                    nonce="d" * 64,
+                    approver_uid=context.owner_uid,
+                    decided_at=now - 1,
+                    expires_at=issued["expires_at"],
+                )
+                grants.append(grant)
+                return grant
+
+        with self._authorization_mocks(context, chain):
+            report = authorize_capability_invocation(
+                context, "tools/call", "read_file", {"path": "/workspace/docs/approved.md"},
+                now=now, approval_provider=ApprovalProvider(),
+            )
+        self.assertTrue(report["allowed"])
+        self.assertTrue(report["approval_required"])
+        self.assertEqual(len(grants), 1)
+        state = json.loads((context.state_dir / (issued["lease_id"] + ".json")).read_text(encoding="utf-8"))
+        self.assertEqual(state["uses"], 1)
+
+    def test_approval_challenge_expiry_after_provider_return_fails_before_budget(self):
+        from fvk.approval import ApprovalGrant
+        from fvk.capability_leases import _invocation_digest
+
+        issued = self._issue(_spec(self.agent_uid, approval="required", max_uses=3))
+        context, chain = self._budget_context(issued, max_uses=3, approval="required")
+        now = issued["issued_at"] + 2
+
+        class ExpiredAfterWaitProvider:
+            provider_id = "test.expired-provider.v1"
+            def request_approval(self, invocation):
+                return ApprovalGrant(
+                    request_id="e" * 32,
+                    request_sha256="f" * 64,
+                    invocation_sha256=_invocation_digest(invocation),
+                    nonce="a" * 64,
+                    approver_uid=context.owner_uid,
+                    decided_at=now - 1,
+                    expires_at=now,
+                )
+
+        with self._authorization_mocks(context, chain):
+            with self.assertRaisesRegex(CapabilityLeaseDenied, "does not match this live invocation"):
+                authorize_capability_invocation(
+                    context, "tools/call", "read_file", {"path": "/workspace/docs/expired.md"},
+                    now=now, approval_provider=ExpiredAfterWaitProvider(),
+                )
+        self.assertFalse(any(context.state_dir.glob(".approval-*.json")))
+        self.assertFalse((context.state_dir / (issued["lease_id"] + ".json")).exists())
+
+    def test_approval_grant_is_atomically_one_time_even_when_provider_replays_it(self):
+        from fvk.approval import ApprovalGrant
+        from fvk.capability_leases import _invocation_digest
+
+        issued = self._issue(_spec(self.agent_uid, approval="required", max_uses=3))
+        context, chain = self._budget_context(issued, max_uses=3, approval="required")
+        now = issued["issued_at"] + 2
+
+        class ReplayingApprovalProvider:
+            provider_id = "test.replaying-provider.v1"
+            def __init__(self):
+                self.grant = None
+
+            def request_approval(self, invocation):
+                if self.grant is None:
+                    self.grant = ApprovalGrant(
+                        request_id="e" * 32,
+                        request_sha256="f" * 64,
+                        invocation_sha256=_invocation_digest(invocation),
+                        nonce="a" * 64,
+                        approver_uid=context.owner_uid,
+                        decided_at=now - 1,
+                        expires_at=issued["expires_at"],
+                    )
+                return self.grant
+
+        provider = ReplayingApprovalProvider()
+        with self._authorization_mocks(context, chain):
+            first = authorize_capability_invocation(
+                context, "tools/call", "read_file", {"path": "/workspace/docs/one-time.md"},
+                now=now, approval_provider=provider,
+            )
+            self.assertTrue(first["allowed"])
+            with self.assertRaisesRegex(CapabilityLeaseDenied, "already been consumed"):
+                authorize_capability_invocation(
+                    context, "tools/call", "read_file", {"path": "/workspace/docs/one-time.md"},
+                    now=now, approval_provider=provider,
+                )
+        state = json.loads((context.state_dir / (issued["lease_id"] + ".json")).read_text(encoding="utf-8"))
+        self.assertEqual(state["uses"], 1)
+        markers = list(context.state_dir.glob(".approval-*.json"))
+        self.assertEqual(len(markers), 1)
+        marker = json.loads(markers[0].read_text(encoding="utf-8"))
+        self.assertEqual(marker["request_id"], provider.grant.request_id)
+
+    def test_agent_mrtr_input_responses_never_count_as_operator_approval(self):
+        issued = self._issue(_spec(self.agent_uid, approval="required", max_uses=3))
+        context, chain = self._budget_context(issued, max_uses=3, approval="required")
+        request_context = {
+            "name": "read_file",
+            "arguments": {"path": "/workspace/docs/input.md"},
+            "inputResponses": {"operator-approved": True, "response": {"approve": True}},
+            "requestState": "opaque-server-owned-state",
+        }
+        with self._authorization_mocks(context, chain):
+            with self.assertRaisesRegex(CapabilityLeaseDenied, "requires an operator approval store or an independent provider"):
+                authorize_capability_invocation(
+                    context, "tools/call", "read_file", request_context["arguments"],
+                    request_context=request_context,
+                )
+        self.assertFalse((context.state_dir / (issued["lease_id"] + ".json")).exists())
+        self.assertFalse(any(context.state_dir.glob(".approval-*.json")))
+
+    def test_approval_digest_binds_mrtr_context_and_operator_gateway_identities(self):
+        from fvk.approval import ApprovalGrant
+        from fvk.capability_leases import _invocation_digest
+
+        issued = self._issue(_spec(self.agent_uid, approval="required", max_uses=5))
+        context, chain = self._budget_context(issued, max_uses=5, approval="required")
+        now = issued["issued_at"] + 2
+        captured = []
+
+        class ContextBindingProvider:
+            provider_id = "test.context-provider.v1"
+            def request_approval(self, invocation):
+                captured.append(dict(invocation))
+                return ApprovalGrant(
+                    request_id=secrets.token_hex(16),
+                    request_sha256="f" * 64,
+                    invocation_sha256=_invocation_digest(invocation),
+                    nonce=secrets.token_hex(32),
+                    approver_uid=context.owner_uid,
+                    decided_at=now - 1,
+                    expires_at=issued["expires_at"],
+                )
+
+        provider = ContextBindingProvider()
+        base = {
+            "name": "read_file",
+            "arguments": {"path": "/workspace/docs/context.md"},
+            "requestState": "opaque-state-one",
+            "inputResponses": {"elicitation": "answer-one"},
+            "_meta": {"progress" + "T" + "oken": "progress-A", "version": "2026-07-28"},
+        }
+        changed = {
+            **base,
+            "requestState": "opaque-state-two",
+            "inputResponses": {"elicitation": "answer-two"},
+            "_meta": {"progress" + "T" + "oken": "progress-B", "version": "2026-07-28"},
+        }
+        with self._authorization_mocks(context, chain):
+            authorize_capability_invocation(
+                context, "tools/call", "read_file", base["arguments"], now=now,
+                approval_provider=provider, request_context=base,
+            )
+            authorize_capability_invocation(
+                context, "tools/call", "read_file", changed["arguments"], now=now,
+                approval_provider=provider, request_context=changed,
+            )
+        self.assertEqual(len(captured), 2)
+        self.assertEqual(captured[0]["operator_uid"], context.owner_uid)
+        self.assertEqual(captured[0]["gateway_uid"], context.gateway_uid)
+        self.assertEqual(captured[0]["transport"], "mcp-stdio")
+        self.assertEqual(captured[0]["approval_provider_id"], "test.context-provider.v1")
+        self.assertEqual(captured[0]["agent_uid"], context.agent_uid)
+        self.assertEqual(captured[0]["server_uid"], context.server_uid)
+        self.assertNotEqual(captured[0]["mcp_context_sha256"], captured[1]["mcp_context_sha256"])
+        self.assertEqual(captured[0]["mcp_context_keys"], captured[1]["mcp_context_keys"])
+        self.assertEqual(len(set(captured[0][key] for key in ("operator_uid", "gateway_uid", "agent_uid", "server_uid"))), 4)
+        changed_provider = dict(captured[0])
+        changed_provider["approval_provider_id"] = "test.alternate-provider.v1"
+        self.assertNotEqual(_invocation_digest(captured[0]), _invocation_digest(changed_provider))
+
+    def test_provider_without_a_stable_identity_fails_closed_before_wait_or_budget(self):
+        issued = self._issue(_spec(self.agent_uid, approval="required", max_uses=1))
+        context, chain = self._budget_context(issued, max_uses=1, approval="required")
+
+        class UnidentifiedProvider:
+            def request_approval(self, invocation):
+                raise AssertionError("provider must not be called without a stable identity")
+
+        with self._authorization_mocks(context, chain):
+            with self.assertRaisesRegex(CapabilityLeaseDenied, "stable provider_id"):
+                authorize_capability_invocation(
+                    context, "tools/call", "read_file", {"path": "/workspace/docs/no-provider.md"},
+                    approval_provider=UnidentifiedProvider(),
+                )
+        self.assertFalse(any(context.state_dir.glob(".approval-*.json")))
+        self.assertFalse((context.state_dir / (issued["lease_id"] + ".json")).exists())
+
+    def test_stale_approval_grant_cannot_authorize_changed_arguments_or_consume_budget(self):
+        from fvk.approval import ApprovalGrant
+        from fvk.capability_leases import _invocation_digest
+
+        issued = self._issue(_spec(self.agent_uid, approval="required", max_uses=3))
+        context, chain = self._budget_context(issued, max_uses=3, approval="required")
+        now = issued["issued_at"] + 2
+
+        class StaleApprovalProvider:
+            provider_id = "test.stale-provider.v1"
+            def request_approval(self, invocation):
+                original = dict(invocation)
+                original["arguments"] = {"path": "/workspace/docs/not-the-current-file.md", "recursive": False}
+                return ApprovalGrant(
+                    request_id="b" * 32,
+                    request_sha256="c" * 64,
+                    invocation_sha256=_invocation_digest(original),
+                    nonce="d" * 64,
+                    approver_uid=context.owner_uid,
+                    decided_at=now - 1,
+                    expires_at=issued["expires_at"],
+                )
+
+        with self._authorization_mocks(context, chain):
+            with self.assertRaisesRegex(CapabilityLeaseDenied, "does not match this live invocation"):
+                authorize_capability_invocation(
+                    context, "tools/call", "read_file", {"path": "/workspace/docs/current.md"},
+                    now=now, approval_provider=StaleApprovalProvider(),
+                )
+        state_path = context.state_dir / (issued["lease_id"] + ".json")
+        self.assertFalse(state_path.exists(), "a mismatched approval must not consume the lease budget")
 
     def test_operator_revocation_waits_until_an_admitted_invocation_is_forwarded(self):
         issued = self._issue()
@@ -782,7 +1109,7 @@ class CapabilityLeaseStoreTests(unittest.TestCase):
         base_meta = {
             "io.modelcontextprotocol/protocolVersion": "2026-07-28",
             "io.modelcontextprotocol/clientCapabilities": {},
-            "io.modelcontextprotocol/clientInfo": {"name": "FVK-capability-test", "version": "1.13.0"},
+            "io.modelcontextprotocol/clientInfo": {"name": "FVK-capability-test", "version": "1.14.0"},
         }
         requests = [
             {"jsonrpc": "2.0", "id": 71, "method": "tools/call", "params": {"_meta": base_meta, "name": "read_file", "arguments": {"path": "/workspace/docs/readme.md"}}},
@@ -832,20 +1159,349 @@ class CapabilityLeaseStoreTests(unittest.TestCase):
         state = json.loads((state_dir / (issued["lease_id"] + ".json")).read_text(encoding="utf-8"))
         self.assertEqual(state["uses"], 1, "denied invocations must not consume lease budget")
 
+    def test_mcp_proxy_requires_independent_provider_and_binds_forwarded_mrtr_context(self):
+        from dataclasses import replace
+
+        from fvk.approval import ApprovalGrant
+        from fvk.capability_leases import _invocation_digest
+        from fvk.mcp_proxy import run_stdio_proxy
+
+        issued = self._issue(_spec(self.agent_uid, approval="required", max_uses=3))
+        context, chain = self._budget_context(issued, max_uses=3, approval="required")
+        runtime_uid = os.geteuid() + 3001 if os.geteuid() != 3001 else 3002
+        os.chown(context.state_dir, runtime_uid, os.getegid())
+        context = replace(context, gateway_uid=runtime_uid, approval_store_context=object())
+        marker = self.base / "approval-proxy-upstream.txt"
+        upstream = (
+            "import json,os,sys\n"
+            "for line in sys.stdin:\n"
+            " m=json.loads(line); method=m.get('method')\n"
+            " if method == 'server/discover':\n"
+            "  result={'resultType':'complete','supportedVersions':['2026-07-28'],'capabilities':{},'ttlMs':30000,'cacheScope':'private'}\n"
+            " elif method == 'tools/call':\n"
+            "  open(os.environ['FVK_APPROVAL_MARKER'],'a').write(m['params']['name']+'|'+m['params']['requestState'])\n"
+            "  result={'resultType':'complete','content':[{'type':'text','text':'executed'}],'isError':False}\n"
+            " else: result={'resultType':'complete'}\n"
+            " if m.get('id') is not None: print(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':result}),flush=True)\n"
+        )
+        meta = {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {"name": "FVK-approval-test", "version": "1.14.0"},
+            "progress" + "T" + "oken": "request-only-correlation",
+        }
+        params = {
+            "_meta": meta,
+            "name": "read_file",
+            "arguments": {"path": "/workspace/docs/approval.md"},
+            "inputResponses": {"elicitation-1": {"approve": True, "reason": "agent supplied text"}},
+            "requestState": "opaque-server-owned-state",
+        }
+        wire = (json.dumps({"jsonrpc": "2.0", "id": 88, "method": "tools/call", "params": params}) + "\n").encode()
+        output = io.BytesIO()
+        errors = io.StringIO()
+        captured = []
+
+        class IndependentApprovalProvider:
+            provider_id = "fvk.file-approval-store.v1"
+            def __init__(self, _store_context, _timeout):
+                pass
+
+            def request_approval(self, invocation):
+                captured.append(dict(invocation))
+                now = int(time.time())
+                return ApprovalGrant(
+                    request_id=secrets.token_hex(16),
+                    request_sha256="f" * 64,
+                    invocation_sha256=_invocation_digest(invocation),
+                    nonce=secrets.token_hex(32),
+                    approver_uid=context.owner_uid,
+                    decided_at=now,
+                    expires_at=min(now + 60, issued["expires_at"]),
+                )
+
+        with mock.patch.dict(os.environ, {"FVK_APPROVAL_MARKER": str(marker)}):
+            with mock.patch("fvk.mcp_proxy.load_capability_lease_context", return_value=context):
+                with mock.patch("fvk.capability_leases.FileApprovalProvider", IndependentApprovalProvider):
+                    with self._authorization_mocks(context, chain):
+                      with mock.patch("fvk.capability_leases.os.geteuid", return_value=runtime_uid):
+                        status = run_stdio_proxy(
+                            [sys.executable, "-c", upstream],
+                            self.project,
+                            agent_id="codex",
+                            session_id="session-001",
+                            stdin=io.BytesIO(wire),
+                            stdout=output,
+                            stderr=errors,
+                            trusted_policy_store=self.policy_store,
+                            trusted_policy_sha256=self.policy_report["policy_sha256"],
+                            require_trusted_policy=True,
+                            capability_store=self.capability_store,
+                            capability_lease_id=issued["lease_id"],
+                            capability_state_dir=context.state_dir,
+                            task_id="review-task",
+                            server_id="workspace-files",
+                            agent_uid=self.agent_uid,
+                            server_uid=self.server_uid,
+                        )
+        self.assertEqual(status, 0, errors.getvalue())
+        self.assertEqual(marker.read_text(encoding="utf-8"), "read_file|opaque-server-owned-state")
+        self.assertEqual(len(captured), 1, "MRTR inputResponses must not bypass the independent approval provider")
+        invocation = captured[0]
+        self.assertEqual(invocation["mcp_context_keys"], ["_meta", "arguments", "inputResponses", "name", "requestState"])
+        self.assertEqual(invocation["gateway_uid"], context.gateway_uid)
+        self.assertEqual(invocation["transport"], "mcp-stdio")
+        self.assertEqual(invocation["approval_provider_id"], "fvk.file-approval-store.v1")
+        self.assertEqual(invocation["operator_uid"], context.owner_uid)
+        self.assertNotIn("request-only-correlation", json.dumps(invocation))
+        self.assertEqual(invocation["mcp_context_sha256"], hashlib.sha256(
+            json.dumps(
+                {**params, "_meta": {key: value for key, value in meta.items() if key != "progressToken"}},
+                sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False,
+            ).encode("utf-8") + b"\n"
+        ).hexdigest())
+        usage = json.loads((context.state_dir / (issued["lease_id"] + ".json")).read_text(encoding="utf-8"))
+        self.assertEqual(usage["uses"], 1)
+        self.assertEqual(len(list(context.state_dir.glob(".approval-*.json"))), 1)
+        response = json.loads(output.getvalue().decode("utf-8").splitlines()[-1])
+        self.assertEqual(response["id"], 88)
+        self.assertFalse(response["result"]["isError"])
+
+    def test_mcp_proxy_waits_for_separate_operator_decision_before_forwarding_required_approval(self):
+        from dataclasses import replace
+
+        from fvk.approval import (
+            ApprovalError,
+            ApprovalStoreContext,
+            _read_request,
+            _write_operator_file,
+            decide_approval_request,
+        )
+        from fvk.config import load_config
+        from fvk.mcp_proxy import run_stdio_proxy
+
+        real_check_file = __import__("fvk.approval", fromlist=["_check_file"])._check_file
+
+        for operator_decision in ("approve", "deny"):
+            with self.subTest(operator_decision=operator_decision):
+                issued = self._issue(_spec(self.agent_uid, approval="required", max_uses=3))
+                context, chain = self._budget_context(issued, max_uses=3, approval="required")
+                # Strict authorization requires a positive, non-root gateway UID.
+                # This privileged test runner can model one while retaining real
+                # ownership checks; unprivileged POSIX runners use their own UID.
+                actual_uid = os.geteuid()
+                gateway_uid = 1003 if actual_uid == 0 else actual_uid
+                if actual_uid == 0:
+                    os.chown(context.state_dir, gateway_uid, os.getegid())
+                context = replace(context, gateway_uid=gateway_uid)
+                approval_root = self.base / ("proxy-approval-" + operator_decision)
+                approval_root.mkdir(mode=0o2710)
+                approval_root.chmod(0o2710)
+                requests_dir = approval_root / "requests"
+                decisions_dir = approval_root / "decisions"
+                requests_dir.mkdir(mode=0o3730)
+                decisions_dir.mkdir(mode=0o2710)
+                requests_dir.chmod(0o3730)
+                decisions_dir.chmod(0o2710)
+                approval_context = ApprovalStoreContext(
+                    store_dir=approval_root,
+                    requests_dir=requests_dir,
+                    decisions_dir=decisions_dir,
+                    capability_store=self.capability_store,
+                    policy_sha256=self.policy_report["policy_sha256"],
+                    owner_uid=context.owner_uid,
+                    owner_gid=context.owner_gid,
+                    gateway_uid=context.gateway_uid,
+                    capability_manifest_sha256="d" * 64,
+                    runtime_state_dir=context.state_dir,
+                    project_root=self.project,
+                )
+                context = replace(
+                    context, approval_store_context=approval_context, approval_timeout_seconds=5,
+                )
+                marker = self.base / ("approval-proxy-" + operator_decision + ".json")
+                upstream = (
+                    "import json,os,sys\n"
+                    "for line in sys.stdin:\n"
+                    " m=json.loads(line); method=m.get('method')\n"
+                    " if method == 'server/discover':\n"
+                    "  result={'resultType':'complete','supportedVersions':['2026-07-28'],'capabilities':{},'ttlMs':30000,'cacheScope':'private'}\n"
+                    " elif method == 'tools/call':\n"
+                    "  with open(os.environ['FVK_APPROVAL_PROXY_MARKER'],'w') as f: json.dump(m['params'],f)\n"
+                    "  result={'resultType':'complete','content':[{'type':'text','text':'executed'}],'isError':False}\n"
+                    " else:\n"
+                    "  result={'resultType':'complete'}\n"
+                    " if m.get('id') is not None: print(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':result}),flush=True)\n"
+                )
+                request = {
+                    "jsonrpc": "2.0", "id": 811, "method": "tools/call",
+                    "params": {
+                        "_meta": {
+                            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                            "io.modelcontextprotocol/clientCapabilities": {},
+                            "io.modelcontextprotocol/clientInfo": {"name": "FVK-approval-test", "version": "1.14.0"},
+                        },
+                        "name": "read_file",
+                        "arguments": {"path": "/workspace/docs/approval-review.md"},
+                        "inputResponses": {"elicitation-1": {"decision": "accept"}},
+                        "requestState": "opaque-server-state-bound-to-the-challenge",
+                    },
+                }
+                wire = json.dumps(request, separators=(",", ":")).encode("utf-8") + b"\n"
+                output = io.BytesIO()
+                errors = io.StringIO()
+                operator_errors: List[BaseException] = []
+                def operator_decide(
+                    requests_dir=requests_dir, marker=marker, approval_context=approval_context,
+                    approval_root=approval_root, operator_decision=operator_decision,
+                    operator_errors=operator_errors,
+                ) -> None:
+                    deadline = time.monotonic() + 3.0
+                    try:
+                        request_files: List[Path] = []
+                        while time.monotonic() < deadline:
+                            request_files = list(requests_dir.glob("[0-9a-f]" * 32 + ".json"))
+                            if request_files:
+                                break
+                            time.sleep(0.01)
+                        if len(request_files) != 1:
+                            raise AssertionError("gateway did not create exactly one approval challenge")
+                        self.assertFalse(marker.exists(), "upstream received the tool call before operator review")
+                        challenge, _ = _read_request(approval_context, request_files[0].stem)
+                        fake_stdin = mock.Mock()
+                        fake_stdout = mock.Mock()
+                        fake_stdin.isatty.return_value = True
+                        fake_stdout.isatty.return_value = True
+                        with mock.patch("fvk.approval._operator_store_context", return_value=approval_context):
+                            with mock.patch("fvk.approval.sys.stdin", fake_stdin):
+                                with mock.patch("fvk.approval.sys.stdout", fake_stdout):
+                                    decide_approval_request(
+                                        approval_root, self.project, request_files[0].stem,
+                                        operator_decision, challenge["invocation_sha256"],
+                                    )
+                    except BaseException as exc:
+                        operator_errors.append(exc)
+
+                operator = threading.Thread(target=operator_decide, name="separate-approval-operator", daemon=True)
+                operator.start()
+                real_operator_writer = _write_operator_file
+
+                def portable_operator_writer(path, content, owner_uid, owner_gid):
+                    descriptor = os.open(
+                        str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o440
+                    )
+                    try:
+                        view = memoryview(content)
+                        while view:
+                            written = os.write(descriptor, view)
+                            if written <= 0:
+                                raise OSError("short operator decision write")
+                            view = view[written:]
+                        os.fchmod(descriptor, 0o440)
+                        os.fsync(descriptor)
+                    finally:
+                        os.close(descriptor)
+
+                def portable_decision_file_check(
+                    path, uid, gid, mode, label, real_check_file=real_check_file
+                ):
+                    if label == "operator approval decision":
+                        details = path.lstat()
+                        if not stat.S_ISREG(details.st_mode) or stat.S_IMODE(details.st_mode) != mode:
+                            raise ApprovalError("test decision file has an invalid type or mode")
+                        return None
+                    return real_check_file(path, uid, gid, mode, label)
+
+                with mock.patch.dict(os.environ, {"FVK_APPROVAL_PROXY_MARKER": str(marker)}):
+                    with contextlib.ExitStack() as uid_patches:
+                        if actual_uid == 0:
+                            uid_patches.enter_context(mock.patch("fvk.capability_leases.os.geteuid", return_value=gateway_uid))
+                            uid_patches.enter_context(mock.patch("fvk.approval.os.geteuid", return_value=gateway_uid))
+                        with self._authorization_mocks(context, chain):
+                            with mock.patch("fvk.approval._validate_gateway_store_context"):
+                                with mock.patch("fvk.mcp_proxy.load_capability_lease_context", return_value=context):
+                                    with mock.patch(
+                                            "fvk.mcp_proxy.load_policy_store",
+                                        return_value=(load_config(self.project), {
+                                            "policy_sha256": self.policy_report["policy_sha256"],
+                                            "owner_uid": context.owner_uid,
+                                        }),
+                                    ):
+                                        if actual_uid == 0:
+                                            portable_writer_patch = mock.patch("fvk.approval._write_operator_file", wraps=real_operator_writer)
+                                            decision_check_patch = mock.patch("fvk.approval._check_file", wraps=real_check_file)
+                                        else:
+                                            portable_writer_patch = mock.patch("fvk.approval._write_operator_file", side_effect=portable_operator_writer)
+                                            decision_check_patch = mock.patch("fvk.approval._check_file", side_effect=portable_decision_file_check)
+                                        with portable_writer_patch, decision_check_patch:
+                                            status = run_stdio_proxy(
+                                                [sys.executable, "-c", upstream],
+                                                self.project,
+                                                agent_id="codex",
+                                                session_id="session-001",
+                                                stdin=io.BytesIO(wire),
+                                                stdout=output,
+                                                stderr=errors,
+                                                trusted_policy_store=self.policy_store,
+                                                trusted_policy_sha256=self.policy_report["policy_sha256"],
+                                                require_trusted_policy=True,
+                                                capability_store=self.capability_store,
+                                                capability_lease_id=issued["lease_id"],
+                                                capability_state_dir=context.state_dir,
+                                                task_id="review-task",
+                                                server_id="workspace-files",
+                                                agent_uid=self.agent_uid,
+                                                server_uid=self.server_uid,
+                                                approval_store=approval_root,
+                                                approval_timeout_seconds=5,
+                                            )
+                operator.join(timeout=3)
+                self.assertFalse(
+                    operator.is_alive(),
+                    "operator decision helper did not finish; errors={!r}; status={!r}; stderr={!r}; response={!r}".format(
+                        operator_errors, status, errors.getvalue(), output.getvalue().decode("utf-8", errors="replace")
+                    ),
+                )
+                self.assertEqual(
+                    operator_errors, [],
+                    "operator helper errors; status={!r}; stderr={!r}; response={!r}".format(
+                        status, errors.getvalue(), output.getvalue().decode("utf-8", errors="replace")
+                    ),
+                )
+                self.assertEqual(status, 0, errors.getvalue())
+                responses = [json.loads(line) for line in output.getvalue().decode("utf-8").splitlines()]
+                response = next(item for item in responses if item.get("id") == 811)
+                if operator_decision == "approve":
+                    self.assertTrue(marker.exists(), "approved invocation never reached upstream")
+                    forwarded_params = json.loads(marker.read_text(encoding="utf-8"))
+                    self.assertEqual(forwarded_params["inputResponses"], request["params"]["inputResponses"])
+                    self.assertEqual(forwarded_params["requestState"], request["params"]["requestState"])
+                    self.assertFalse(response["result"]["isError"])
+                    state_path = context.state_dir / (issued["lease_id"] + ".json")
+                    self.assertEqual(json.loads(state_path.read_text(encoding="utf-8"))["uses"], 1)
+                    self.assertEqual(len(list(context.state_dir.glob(".approval-*.json"))), 1)
+                else:
+                    self.assertFalse(marker.exists(), "denied invocation reached upstream")
+                    self.assertTrue(response["result"]["isError"])
+                    self.assertFalse((context.state_dir / (issued["lease_id"] + ".json")).exists())
+                    self.assertFalse(list(context.state_dir.glob(".approval-*.json")))
+
     @contextlib.contextmanager
     def _authorization_mocks(self, context: CapabilityLeaseContext, chain: List[Dict[str, Any]]):
         manifest = {"owner_uid": context.owner_uid, "owner_gid": context.owner_gid}
-        with mock.patch(
-            "fvk.capability_leases._load_chain_by_id",
-            return_value=(manifest, chain, {}, Path("/unused")),
-        ):
+        registry = {"lease_digests": {context.lease_id: "a" * 64}}
+        with mock.patch("fvk.capability_leases.os.geteuid", return_value=context.gateway_uid):
             with mock.patch(
-                "fvk.capability_leases.verify_policy_store",
-                return_value={"owner_uid": context.owner_uid, "owner_gid": context.owner_gid},
+                "fvk.capability_leases._load_chain_by_id",
+                return_value=(manifest, chain, registry, Path("/unused")),
             ):
-                with mock.patch("fvk.capability_leases._assert_untrusted_uid_excluded_from_operator_groups"):
-                    with mock.patch("fvk.capability_leases._check_protected_parent_chain"):
-                        yield
+                with mock.patch(
+                    "fvk.capability_leases.verify_policy_store",
+                    return_value={"owner_uid": context.owner_uid, "owner_gid": context.owner_gid},
+                ):
+                    with mock.patch("fvk.capability_leases._assert_untrusted_uid_excluded_from_operator_groups"):
+                        with mock.patch("fvk.capability_leases._check_protected_parent_chain"):
+                            yield
 
     def _budget_context(self, issued: Dict[str, Any], max_uses: int, rate: Any = None, approval: str = "never"):
         from fvk.capability_leases import _validate_spec
@@ -875,6 +1531,9 @@ class CapabilityLeaseStoreTests(unittest.TestCase):
         }
         state_dir = self.base / ("runtime-state-" + issued["lease_id"][:8])
         state_dir.mkdir(mode=0o700)
+        gateway_uid = os.geteuid() + 3001 if os.geteuid() == 0 else os.geteuid()
+        if os.geteuid() == 0:
+            os.chown(state_dir, gateway_uid, os.getegid())
         context = CapabilityLeaseContext(
             store_dir=self.capability_store,
             state_dir=state_dir,
@@ -888,6 +1547,7 @@ class CapabilityLeaseStoreTests(unittest.TestCase):
             server_id=spec["server_id"],
             agent_uid=self.agent_uid,
             server_uid=self.server_uid,
+            gateway_uid=gateway_uid,
             owner_uid=os.geteuid() + 1000,
             owner_gid=os.getegid(),
         )

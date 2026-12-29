@@ -142,7 +142,7 @@ class TestMCPProxy(unittest.TestCase):
                     metadata.update(nested_metadata)
                 metadata.setdefault("io.modelcontextprotocol/protocolVersion", "2026-07-28")
                 metadata.setdefault("io.modelcontextprotocol/clientCapabilities", {})
-                metadata.setdefault("io.modelcontextprotocol/clientInfo", {"name": "FVK-test", "version": "1.13.0"})
+                metadata.setdefault("io.modelcontextprotocol/clientInfo", {"name": "FVK-test", "version": "1.14.0"})
                 params["_meta"] = metadata
                 item["params"] = params
             encoded.append(json.dumps(item, separators=(",", ":")).encode("utf-8") + b"\n")
@@ -225,6 +225,27 @@ class TestMCPProxy(unittest.TestCase):
             )
         return status, client_output.getvalue(), errors.getvalue()
 
+    def test_approval_request_context_binds_mrtr_values_but_excludes_progress_token(self):
+        from fvk.mcp_proxy import _approval_request_context
+
+        original = {
+            "name": "read_file",
+            "arguments": {"path": "/workspace/docs/file.md"},
+            "inputResponses": {"elicitation-1": {"answer": "operator-like text"}},
+            "requestState": "opaque-server-state",
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "progress" + "T" + "oken": "per-request-correlation-token",
+            },
+            "vendorExtension": {"mode": "special"},
+        }
+        bound = _approval_request_context(original)
+        self.assertEqual(bound["inputResponses"], original["inputResponses"])
+        self.assertEqual(bound["requestState"], original["requestState"])
+        self.assertEqual(bound["vendorExtension"], original["vendorExtension"])
+        self.assertNotIn("progressToken", bound["_meta"])
+        self.assertIn("progressToken", original["_meta"], "the helper must not mutate forwarded params")
+
     def test_modern_per_request_metadata_is_nested_and_discovery_uses_the_same_shape(self):
         discovery_capture = self.root / "discovery-metadata.json"
         request = {
@@ -240,7 +261,7 @@ class TestMCPProxy(unittest.TestCase):
         metadata = json.loads(discovery_capture.read_text(encoding="utf-8"))
         self.assertEqual(metadata["io.modelcontextprotocol/protocolVersion"], "2026-07-28")
         self.assertIsInstance(metadata["io.modelcontextprotocol/clientCapabilities"], dict)
-        self.assertEqual(metadata["io.modelcontextprotocol/clientInfo"]["version"], "1.13.0")
+        self.assertEqual(metadata["io.modelcontextprotocol/clientInfo"]["version"], "1.14.0")
 
     def test_top_level_only_modern_metadata_is_not_accepted(self):
         request = {
@@ -1130,7 +1151,7 @@ class TestMCPProxy(unittest.TestCase):
                 "_meta": {
                     "io.modelcontextprotocol/protocolVersion": "2026-07-28",
                     "io.modelcontextprotocol/clientCapabilities": {},
-                    "io.modelcontextprotocol/clientInfo": {"name": "FVK-test", "version": "1.13.0"},
+                    "io.modelcontextprotocol/clientInfo": {"name": "FVK-test", "version": "1.14.0"},
                     self.progress_meta_key: opaque_progress_id,
                 },
                 "name": "read_file", "arguments": {},
@@ -1213,7 +1234,7 @@ class TestMCPProxy(unittest.TestCase):
                 "_meta": {
                     "io.modelcontextprotocol/protocolVersion": "2026-07-28",
                     "io.modelcontextprotocol/clientCapabilities": {},
-                    "io.modelcontextprotocol/clientInfo": {"name": "FVK-test", "version": "1.13.0"},
+                    "io.modelcontextprotocol/clientInfo": {"name": "FVK-test", "version": "1.14.0"},
                     self.progress_meta_key: opaque_progress_id,
                 },
                 "name": "read_file", "arguments": {},
@@ -1301,7 +1322,7 @@ class TestMCPProxy(unittest.TestCase):
                 "_meta": {
                     "io.modelcontextprotocol/protocolVersion": "2026-07-28",
                     "io.modelcontextprotocol/clientCapabilities": {},
-                    "io.modelcontextprotocol/clientInfo": {"name": "FVK-test", "version": "1.13.0"},
+                    "io.modelcontextprotocol/clientInfo": {"name": "FVK-test", "version": "1.14.0"},
                     self.progress_meta_key: opaque_progress_id,
                 },
                 "name": "read_file", "arguments": {},
@@ -1480,7 +1501,7 @@ class TestMCPProxy(unittest.TestCase):
                 "_meta": {
                     "io.modelcontextprotocol/protocolVersion": "2026-07-28",
                     "io.modelcontextprotocol/clientCapabilities": {},
-                    "io.modelcontextprotocol/clientInfo": {"name": "FVK-test", "version": "1.13.0"},
+                    "io.modelcontextprotocol/clientInfo": {"name": "FVK-test", "version": "1.14.0"},
                 },
                 "notifications": {"toolsListChanged": True},
             },

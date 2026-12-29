@@ -1,0 +1,238 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://forgottenvaultkeys.dev/schemas/fvk.approval-request.v1.schema.json",
+  "title": "ForgottenVaultKeys Invocation Approval Request v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "schema_version",
+    "request_id",
+    "nonce",
+    "created_at",
+    "expires_at",
+    "invocation_sha256",
+    "invocation"
+  ],
+  "properties": {
+    "schema": {
+      "const": "fvk.approval-request.v1"
+    },
+    "schema_version": {
+      "const": 1
+    },
+    "request_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{32}$"
+    },
+    "nonce": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "created_at": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "expires_at": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "invocation_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "invocation": {
+      "$ref": "#/$defs/invocation"
+    }
+  },
+  "$defs": {
+    "label": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/@+-]*$"
+    },
+    "scalar": {
+      "anyOf": [
+        {
+          "type": "string",
+          "maxLength": 1024
+        },
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        },
+        {
+          "type": "number",
+          "minimum": -1.7976931348623157e+308,
+          "maximum": 1.7976931348623157e+308
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "invocation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "lease_id",
+        "lease_sha256",
+        "policy_sha256",
+        "principal",
+        "operator_uid",
+        "gateway_uid",
+        "agent_uid",
+        "server_uid",
+        "task_id",
+        "session_id",
+        "server_id",
+        "transport",
+        "approval_provider_id",
+        "method",
+        "target",
+        "arguments",
+        "lease_expires_at",
+        "mcp_context_sha256",
+        "mcp_context_keys"
+      ],
+      "properties": {
+        "lease_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "lease_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "policy_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "principal": {
+          "$ref": "#/$defs/label"
+        },
+        "operator_uid": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "gateway_uid": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "agent_uid": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "server_uid": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "task_id": {
+          "$ref": "#/$defs/label"
+        },
+        "session_id": {
+          "$ref": "#/$defs/label"
+        },
+        "server_id": {
+          "$ref": "#/$defs/label"
+        },
+        "transport": {
+          "const": "mcp-stdio"
+        },
+        "approval_provider_id": {
+          "$ref": "#/$defs/label"
+        },
+        "method": {
+          "enum": [
+            "tools/call",
+            "resources/read",
+            "prompts/get"
+          ]
+        },
+        "target": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 8192,
+          "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+        },
+        "arguments": {
+          "type": "object",
+          "maxProperties": 64,
+          "propertyNames": {
+            "$ref": "#/$defs/label"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/scalar"
+          }
+        },
+        "lease_expires_at": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "mcp_context_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "mcp_context_keys": {
+          "type": "array",
+          "maxItems": 64,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[A-Za-z0-9_][A-Za-z0-9._:/@+-]*$"
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "method": {
+                "const": "resources/read"
+              }
+            },
+            "required": [
+              "method"
+            ]
+          },
+          "then": {
+            "properties": {
+              "target": {
+                "maxLength": 8192
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "method": {
+                "enum": [
+                  "tools/call",
+                  "prompts/get"
+                ]
+              }
+            },
+            "required": [
+              "method"
+            ]
+          },
+          "then": {
+            "properties": {
+              "target": {
+                "maxLength": 128
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

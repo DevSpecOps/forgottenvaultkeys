@@ -57,7 +57,7 @@ wheel = Path(sys.argv[1])
 with ZipFile(wheel) as archive:
     metadata_name = next(name for name in archive.namelist() if name.endswith(".dist-info/METADATA"))
     metadata = Parser().parsestr(archive.read(metadata_name).decode("utf-8"))
-    assert metadata.get("Version") == "1.13.0", metadata.get("Version")
+    assert metadata.get("Version") == "1.14.0", metadata.get("Version")
     assert metadata.get("Requires-Python") == ">=3.9", metadata.get("Requires-Python")
     assert not metadata.get_all("Requires-Dist", []), metadata.get_all("Requires-Dist", [])
     assert "fvk/agent_adapter.py" in archive.namelist()
@@ -68,12 +68,16 @@ with ZipFile(wheel) as archive:
     assert "fvk/policy_tooling.py" in archive.namelist()
     assert "fvk/policy_store.py" in archive.namelist()
     assert "fvk/capability_leases.py" in archive.namelist()
+    assert "fvk/approval.py" in archive.namelist()
     assert "fvk/schemas/fvk.policy-trust-manifest.v1.schema.json" in archive.namelist()
     assert "fvk/schemas/fvk.capability-store.v1.schema.json" in archive.namelist()
     assert "fvk/schemas/fvk.capability-registry.v1.schema.json" in archive.namelist()
     assert "fvk/schemas/fvk.capability-lease.v1.schema.json" in archive.namelist()
     assert "fvk/schemas/fvk.capability-usage.v1.schema.json" in archive.namelist()
     assert "fvk/schemas/fvk.capability-clock.v1.schema.json" in archive.namelist()
+    assert "fvk/schemas/fvk.approval-store.v1.schema.json" in archive.namelist()
+    assert "fvk/schemas/fvk.approval-request.v1.schema.json" in archive.namelist()
+    assert "fvk/schemas/fvk.approval-decision.v1.schema.json" in archive.namelist()
     assert "fvk/schemas/fvk.agent-guard.profiles.v1.schema.json" in archive.namelist()
     assert "fvk/schemas/fvk.policy-tests.v1.schema.json" in archive.namelist()
     assert "fvk/schemas/fvk.agent-mcp-policy.event.v1.schema.json" in archive.namelist()
@@ -105,6 +109,14 @@ for python_version in 3.9 3.13; do
   grep -q -- '--capability-state-dir' "$TMP_ROOT/mcp-proxy-help-$python_tag.txt"
   grep -q -- '--agent-uid' "$TMP_ROOT/mcp-proxy-help-$python_tag.txt"
   grep -q -- '--server-uid' "$TMP_ROOT/mcp-proxy-help-$python_tag.txt"
+  grep -q -- '--approval-store' "$TMP_ROOT/mcp-proxy-help-$python_tag.txt"
+  grep -q -- '--approval-timeout' "$TMP_ROOT/mcp-proxy-help-$python_tag.txt"
+  "$environment/bin/fvk" approval --help > "$TMP_ROOT/approval-help-$python_tag.txt"
+  "$environment/bin/fvk" approval store-init --help > "$TMP_ROOT/approval-store-init-help-$python_tag.txt"
+  grep -q -- '--state-dir' "$TMP_ROOT/approval-store-init-help-$python_tag.txt"
+  for approval_command in store-init list approve deny prune; do
+    grep -q "$approval_command" "$TMP_ROOT/approval-help-$python_tag.txt"
+  done
   "$environment/bin/fvk" capability --help > "$TMP_ROOT/capability-help-$python_tag.txt"
   for capability_command in store-init issue attenuate verify revoke; do
     grep -q "$capability_command" "$TMP_ROOT/capability-help-$python_tag.txt"
@@ -141,7 +153,7 @@ from fvk.agent_guard import (
     verify_agent_audit_log,
 )
 
-assert fvk.__version__ == "1.13.0", fvk.__version__
+assert fvk.__version__ == "1.14.0", fvk.__version__
 profile_engine = ProfilePolicyEngine({
     "agents": ["wheel-smoke"],
     "allow_tools": ["read_*"],
@@ -356,7 +368,7 @@ with tempfile.TemporaryDirectory() as proxy_temp:
             "_meta": {
                 "io.modelcontextprotocol/protocolVersion": "2026-07-28",
                 "io.modelcontextprotocol/clientCapabilities": {},
-                "io.modelcontextprotocol/clientInfo": {"name": "FVK", "version": "1.13.0"},
+                "io.modelcontextprotocol/clientInfo": {"name": "FVK", "version": "1.14.0"},
             },
             "name": "read_file", "arguments": {"path": "README.md"},
         },
@@ -418,7 +430,7 @@ with tempfile.TemporaryDirectory() as mrtr_temp:
             "_meta": {
                 "io.modelcontextprotocol/protocolVersion": "2026-07-28",
                 "io.modelcontextprotocol/clientCapabilities": {},
-                "io.modelcontextprotocol/clientInfo": {"name": "FVK", "version": "1.13.0"},
+                "io.modelcontextprotocol/clientInfo": {"name": "FVK", "version": "1.14.0"},
             },
             "name": "read_file", "arguments": {},
             "inputResponses": {"elicitation-1": {"api_token": secret}},
@@ -460,7 +472,7 @@ with tempfile.TemporaryDirectory() as state_temp:
             "_meta": {
                 "io.modelcontextprotocol/protocolVersion": "2026-07-28",
                 "io.modelcontextprotocol/clientCapabilities": {},
-                "io.modelcontextprotocol/clientInfo": {"name": "FVK", "version": "1.13.0"},
+                "io.modelcontextprotocol/clientInfo": {"name": "FVK", "version": "1.14.0"},
             },
             "name": "read_file", "arguments": {}, "requestState": state,
         },
@@ -497,7 +509,7 @@ with tempfile.TemporaryDirectory() as content_temp:
     common_meta = {
         "io.modelcontextprotocol/protocolVersion": "2026-07-28",
         "io.modelcontextprotocol/clientCapabilities": {},
-        "io.modelcontextprotocol/clientInfo": {"name": "FVK-wheel-content-smoke", "version": "1.13.0"},
+        "io.modelcontextprotocol/clientInfo": {"name": "FVK-wheel-content-smoke", "version": "1.14.0"},
     }
     requests = [
         {"jsonrpc": "2.0", "id": 81, "method": "resources/read",

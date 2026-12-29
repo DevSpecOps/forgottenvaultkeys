@@ -1,0 +1,71 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://forgottenvaultkeys.dev/schemas/fvk.approval-store.v1.schema.json",
+  "title": "ForgottenVaultKeys Operator Approval Store Manifest v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "schema_version",
+    "owner_uid",
+    "owner_gid",
+    "gateway_uid",
+    "policy_sha256",
+    "capability_store",
+    "capability_manifest_sha256",
+    "runtime_state_dir",
+    "runtime_state_dev",
+    "runtime_state_ino",
+    "created_at"
+  ],
+  "properties": {
+    "schema": {
+      "const": "fvk.approval-store.v1"
+    },
+    "schema_version": {
+      "const": 1
+    },
+    "owner_uid": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "owner_gid": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "gateway_uid": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "policy_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "capability_store": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^/"
+    },
+    "capability_manifest_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "created_at": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "runtime_state_dir": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^/"
+    },
+    "runtime_state_dev": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "runtime_state_ino": {
+      "type": "integer",
+      "minimum": 0
+    }
+  }
+}

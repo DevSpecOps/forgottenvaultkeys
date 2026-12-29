@@ -31,6 +31,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from fvk.approval import (
+    APPROVAL_TRANSPORT,
+    ApprovalError,
+    ApprovalGrant,
+    ApprovalStoreContext,
+    FileApprovalProvider,
+    load_approval_store_context,
+)
 from fvk.policy_store import (
     PolicyStoreError,
     _absolute_path_without_symlinks,
@@ -58,6 +66,8 @@ MAX_RATE_CALLS = 10_000
 MAX_RATE_WINDOW_SECONDS = 86_400
 MAX_ARGUMENT_KEYS = 64
 MAX_PROPERTY_CONSTRAINTS = 32
+MAX_APPROVAL_CONTEXT_BYTES = 1_048_576
+MAX_APPROVAL_CHALLENGE_TTL_SECONDS = 600
 _LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$")
 _LEASE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -88,8 +98,11 @@ class CapabilityLeaseContext:
     server_id: str
     agent_uid: int
     server_uid: int
+    gateway_uid: int
     owner_uid: int
     owner_gid: int
+    approval_store_context: Optional[ApprovalStoreContext] = None
+    approval_timeout_seconds: int = 120
 
 
 def _require_posix() -> None:
@@ -1310,6 +1323,8 @@ def load_capability_lease_context(
     server_id: str,
     agent_uid: int,
     server_uid: int,
+    approval_store: Optional[Path] = None,
+    approval_timeout_seconds: int = 120,
 ) -> CapabilityLeaseContext:
     """Validate operator lease and launcher bindings before an upstream process is started."""
     _require_posix()
@@ -1326,6 +1341,11 @@ def load_capability_lease_context(
     _safe_label(task_id, "task_id")
     _safe_label(session_id, "session_id")
     _safe_label(server_id, "server_id")
+    if (
+        isinstance(approval_timeout_seconds, bool) or not isinstance(approval_timeout_seconds, int)
+        or not 1 <= approval_timeout_seconds <= 600
+    ):
+        raise CapabilityLeaseError("approval timeout must be between 1 and 600 seconds")
     digest = _safe_digest(policy_sha256)
     trusted = verify_policy_store(
         trusted_policy_store,
@@ -1355,14 +1375,25 @@ def load_capability_lease_context(
     )
     if not verified["valid"]:
         raise CapabilityLeaseError("capability lease verification failed")
-    # Prove the gateway can acquire the shared side of the operator revocation lock
-    # before the MCP upstream process is spawned.
-    startup_lock = _shared_registry_lock(Path(store_dir))
-    release_capability_registry_lock(startup_lock)
     state_path = _validate_runtime_state_dir(
         state_dir, project_root, store_dir, trusted_policy_store,
         agent_uid, server_uid, trusted["owner_uid"],
     )
+    approval_context: Optional[ApprovalStoreContext] = None
+    if approval_store is not None:
+        try:
+            approval_context = load_approval_store_context(
+                approval_store, project_root, store_dir, digest,
+                trusted["owner_uid"], trusted["owner_gid"], runtime_uid, state_path,
+            )
+        except ApprovalError as exc:
+            raise CapabilityLeaseError("strict approval store validation failed: {0}".format(exc)) from exc
+    if verified.get("approval") == "required" and approval_context is None:
+        raise CapabilityLeaseError("capability lease requires --approval-store; refusing startup without an independent operator approval provider")
+    # Prove the gateway can acquire the shared side of the operator revocation lock
+    # before the MCP upstream process is spawned.
+    startup_lock = _shared_registry_lock(Path(store_dir))
+    release_capability_registry_lock(startup_lock)
     return CapabilityLeaseContext(
         store_dir=Path(store_dir).resolve(strict=True),
         state_dir=state_path,
@@ -1376,8 +1407,11 @@ def load_capability_lease_context(
         server_id=server_id,
         agent_uid=agent_uid,
         server_uid=server_uid,
+        gateway_uid=runtime_uid,
         owner_uid=manifest["owner_uid"],
         owner_gid=manifest["owner_gid"],
+        approval_store_context=approval_context,
+        approval_timeout_seconds=approval_timeout_seconds,
     )
 
 
@@ -1534,14 +1568,131 @@ def _write_state_clock(state_dir: Path, temporary: Path, now: int) -> None:
             pass
 
 
+def _approval_invocation_record(
+    context: CapabilityLeaseContext,
+    leaf: Mapping[str, Any],
+    registry: Mapping[str, Any],
+    method: str,
+    target: str,
+    arguments: Mapping[str, Any],
+    request_context: Optional[Mapping[str, Any]] = None,
+    approval_provider_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Build an exact invocation envelope, including all non-progress MCP params."""
+    mcp_context = {} if request_context is None else dict(request_context)
+    try:
+        context_bytes = _canonical_json(mcp_context)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise CapabilityLeaseDenied("MCP request context cannot be safely bound to approval") from exc
+    if len(context_bytes) > MAX_APPROVAL_CONTEXT_BYTES:
+        raise CapabilityLeaseDenied("MCP request context exceeds the 1 MiB approval binding bound")
+    if not isinstance(approval_provider_id, str) or _LABEL_RE.fullmatch(approval_provider_id) is None:
+        raise CapabilityLeaseDenied(
+            "capability invocation requires an operator approval store or an independent provider with a stable provider_id"
+        )
+    context_keys = sorted(mcp_context)
+    if not all(isinstance(key, str) and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._:/@+-]{0,127}", key) for key in context_keys):
+        raise CapabilityLeaseDenied("MCP request context contains an invalid parameter key")
+    return {
+        "lease_id": leaf["lease_id"],
+        "lease_sha256": registry["lease_digests"][leaf["lease_id"]],
+        "policy_sha256": context.policy_sha256,
+        "principal": context.principal,
+        "operator_uid": context.owner_uid,
+        "gateway_uid": context.gateway_uid,
+        "agent_uid": context.agent_uid,
+        "server_uid": context.server_uid,
+        "task_id": context.task_id,
+        "session_id": context.session_id,
+        "server_id": context.server_id,
+        "transport": APPROVAL_TRANSPORT,
+        "approval_provider_id": approval_provider_id,
+        "method": method,
+        "target": target,
+        "arguments": dict(arguments),
+        "lease_expires_at": leaf["expires_at"],
+        "mcp_context_sha256": hashlib.sha256(context_bytes).hexdigest(),
+        "mcp_context_keys": context_keys,
+    }
+
+
+def _invocation_digest(invocation: Mapping[str, Any]) -> str:
+    encoded = (
+        json.dumps(invocation, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False) + "\n"
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _consume_approval_grant(
+    context: CapabilityLeaseContext,
+    grant: ApprovalGrant,
+    now: int,
+) -> None:
+    """Atomically consume one approval challenge in gateway-owned runtime state."""
+    request_id = grant.request_id
+    if re.fullmatch(r"[0-9a-f]{32}", request_id) is None:
+        raise CapabilityLeaseDenied("operator approval request ID is invalid")
+    if now >= grant.expires_at:
+        raise CapabilityLeaseDenied("operator approval challenge expired before forwarding")
+    path = context.state_dir / (".approval-{0}.json".format(request_id))
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    record = {
+        "schema": "fvk.approval-consumption.v1",
+        "request_id": request_id,
+        "request_sha256": grant.request_sha256,
+        "invocation_sha256": grant.invocation_sha256,
+        "nonce": grant.nonce,
+        "approver_uid": grant.approver_uid,
+        "decided_at": grant.decided_at,
+        "expires_at": grant.expires_at,
+        "consumed_at": now,
+    }
+    encoded = _canonical_json(record)
+    descriptor = -1
+    try:
+        descriptor = os.open(str(path), flags, 0o600)
+        details = os.fstat(descriptor)
+        if not stat.S_ISREG(details.st_mode):
+            raise CapabilityLeaseDenied("approval consumption marker has an invalid file type")
+        if details.st_uid != os.geteuid() or details.st_gid != os.getegid():
+            os.fchown(descriptor, os.geteuid(), os.getegid())
+            details = os.fstat(descriptor)
+        if details.st_uid != os.geteuid() or details.st_gid != os.getegid():
+            raise CapabilityLeaseDenied("approval consumption marker has an invalid runtime owner/group")
+        os.fchmod(descriptor, 0o600)
+        view = memoryview(encoded)
+        while view:
+            written = os.write(descriptor, view)
+            if written <= 0:
+                raise CapabilityLeaseDenied("could not persist approval consumption marker")
+            view = view[written:]
+        os.fsync(descriptor)
+    except FileExistsError as exc:
+        raise CapabilityLeaseDenied("operator approval challenge has already been consumed") from exc
+    except OSError as exc:
+        raise CapabilityLeaseDenied("could not safely consume operator approval challenge") from exc
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+    try:
+        _fsync_directory(context.state_dir)
+    except OSError as exc:
+        raise CapabilityLeaseDenied("could not durably persist approval consumption") from exc
+
+
 def _authorize_capability_invocation_locked(
     context: CapabilityLeaseContext,
     method: str,
     target: str,
     arguments: Mapping[str, Any],
     now: Optional[int] = None,
+    approval_grant: Optional[ApprovalGrant] = None,
+    request_context: Optional[Mapping[str, Any]] = None,
+    approval_provider_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Re-check revocation, ancestry, time, exact action and budgets before forwarding."""
+    """Re-check the lease; required approval is a pending result until a bound grant exists."""
     current = int(time.time()) if now is None else now
     if isinstance(current, bool) or not isinstance(current, int) or current < 0:
         raise CapabilityLeaseError("capability authorization time must be a non-negative integer epoch timestamp")
@@ -1553,8 +1704,8 @@ def _authorize_capability_invocation_locked(
         expected_policy_sha256=context.policy_sha256,
         runtime_uid=os.geteuid(),
     )
-    if len({os.geteuid(), context.owner_uid, context.agent_uid, context.server_uid}) != 4:
-        raise CapabilityLeaseDenied("operator, gateway, agent and server must remain separate OS identities")
+    if os.geteuid() != context.gateway_uid or len({context.gateway_uid, context.owner_uid, context.agent_uid, context.server_uid}) != 4:
+        raise CapabilityLeaseDenied("operator, gateway, agent and server must remain four separate OS identities")
     if manifest["owner_uid"] != context.owner_uid or manifest["owner_gid"] != context.owner_gid:
         raise CapabilityLeaseDenied("capability store owner changed after startup")
     try:
@@ -1588,13 +1739,64 @@ def _authorize_capability_invocation_locked(
     action = next((item for item in leaf["actions"] if item["method"] == method and item["target"] == target), None)
     if action is None:
         raise CapabilityLeaseDenied("capability lease does not grant this exact MCP action")
-    if leaf["approval"] == "required":
-        raise CapabilityLeaseDenied("capability lease requires an approval provider; v1.13 fails closed")
     if not _arguments_match(arguments, action["constraints"]):
         raise CapabilityLeaseDenied("MCP arguments do not satisfy the capability lease constraints")
+
+    approval_required = leaf["approval"] == "required"
+    invocation: Optional[Dict[str, Any]] = None
+    if approval_required:
+        invocation = _approval_invocation_record(
+            context, leaf, registry, method, target, arguments,
+            request_context=request_context, approval_provider_id=approval_provider_id,
+        )
+        expected_digest = _invocation_digest(invocation)
+        if approval_grant is None:
+            return {
+                "allowed": False,
+                "approval_required": True,
+                "approval_invocation": invocation,
+                "approval_invocation_sha256": expected_digest,
+                "lease_id": leaf["lease_id"],
+                "parent_chain": [item["lease_id"] for item in chain],
+            }
+        if (
+            not isinstance(approval_grant, ApprovalGrant)
+            or not isinstance(approval_grant.request_id, str)
+            or re.fullmatch(r"[0-9a-f]{32}", approval_grant.request_id) is None
+            or not isinstance(approval_grant.request_sha256, str)
+            or re.fullmatch(r"[0-9a-f]{64}", approval_grant.request_sha256) is None
+            or not isinstance(approval_grant.nonce, str)
+            or re.fullmatch(r"[0-9a-f]{64}", approval_grant.nonce) is None
+            or approval_grant.invocation_sha256 != expected_digest
+            or isinstance(approval_grant.approver_uid, bool)
+            or not isinstance(approval_grant.approver_uid, int)
+            or approval_grant.approver_uid != context.owner_uid
+            or isinstance(approval_grant.decided_at, bool)
+            or not isinstance(approval_grant.decided_at, int)
+            or approval_grant.decided_at < 0
+            or approval_grant.decided_at > current
+            or isinstance(approval_grant.expires_at, bool)
+            or not isinstance(approval_grant.expires_at, int)
+            or approval_grant.expires_at <= max(current, int(time.time()))
+            or approval_grant.decided_at >= approval_grant.expires_at
+            or approval_grant.expires_at - approval_grant.decided_at > MAX_APPROVAL_CHALLENGE_TTL_SECONDS
+            or approval_grant.expires_at > leaf["expires_at"]
+            or approval_grant.decided_at >= leaf["expires_at"]
+        ):
+            raise CapabilityLeaseDenied("operator approval grant does not match this live invocation")
+    elif approval_grant is not None:
+        raise CapabilityLeaseDenied("unexpected approval grant supplied for an invocation that does not require approval")
+
+    # The request ID is a one-time challenge. Consume it atomically in gateway
+    # state before reserving budgets; a provider cannot replay the same grant.
+    if approval_required and approval_grant is not None:
+        _consume_approval_grant(context, approval_grant, current)
+    # The use budget is reserved only after all policy/lease checks and, where
+    # required, after the independent operator approval has been verified.
     _reserve_uses(context, chain, current)
     return {
         "allowed": True,
+        "approval_required": approval_required,
         "lease_id": leaf["lease_id"],
         "parent_chain": [item["lease_id"] for item in chain],
         "approval": leaf["approval"],
@@ -1608,24 +1810,68 @@ def authorize_capability_invocation(
     arguments: Mapping[str, Any],
     now: Optional[int] = None,
     hold_registry_lock: bool = False,
+    approval_provider: Optional[Any] = None,
+    request_context: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Authorize and reserve budgets; optionally retain a shared lock until upstream write.
+    """Authorize/reserve use; hold the registry lock only after any human wait.
 
-    Holding the shared registry lock across the actual upstream pipe write gives
-    revocation a clear linearization point: operator mutations wait for already
-    admitted calls to cross the forwarding boundary, and subsequent calls see
-    the atomically replaced registry.
+    For `approval=required`, the first shared-lock phase validates the invocation
+    but does not reserve budgets. The lock is released while the operator acts.
+    After an approved, invocation-bound grant arrives, the gateway reacquires the
+    lock and revalidates the entire lease chain before reserving budgets. Thus a
+    revoke during the human wait takes effect and no denied/expired request burns
+    a use. A successful descriptor may be held until the upstream pipe write.
     """
     if not isinstance(hold_registry_lock, bool):
         raise CapabilityLeaseError("hold_registry_lock must be a boolean")
-    descriptor = _shared_registry_lock(context.store_dir)
+    provider = approval_provider
+    if provider is None and context.approval_store_context is not None:
+        provider = FileApprovalProvider(
+            context.approval_store_context, context.approval_timeout_seconds
+        )
+    provider_id = getattr(provider, "provider_id", None) if provider is not None else None
+    if provider_id is not None and (
+        not isinstance(provider_id, str) or _LABEL_RE.fullmatch(provider_id) is None
+    ):
+        raise CapabilityLeaseDenied("configured approval provider has an invalid stable provider_id")
+    descriptor: Optional[int] = _shared_registry_lock(context.store_dir)
     try:
-        report = _authorize_capability_invocation_locked(context, method, target, arguments, now)
-    except Exception:
+        report = _authorize_capability_invocation_locked(
+            context, method, target, arguments, now,
+            request_context=request_context, approval_provider_id=provider_id,
+        )
+        if report.get("approval_required"):
+            if descriptor is None:
+                raise CapabilityLeaseDenied("capability registry lock was not acquired")
+            release_capability_registry_lock(descriptor)
+            descriptor = None
+            if provider is None:
+                raise CapabilityLeaseDenied("capability invocation requires an independent approval provider; request denied")
+            try:
+                grant = provider.request_approval(report["approval_invocation"])
+                if getattr(provider, "provider_id", None) != provider_id:
+                    raise CapabilityLeaseDenied("approval provider identity changed while the request was pending")
+            except ApprovalError as exc:
+                raise CapabilityLeaseDenied(str(exc)) from exc
+            except (OSError, ValueError, TypeError) as exc:
+                raise CapabilityLeaseDenied("operator approval provider failed closed") from exc
+            descriptor = _shared_registry_lock(context.store_dir)
+            report = _authorize_capability_invocation_locked(
+                context, method, target, arguments, now,
+                approval_grant=grant, request_context=request_context,
+                approval_provider_id=provider_id,
+            )
+            if not report.get("allowed"):
+                raise CapabilityLeaseDenied("operator approval did not authorize this capability invocation")
+        if descriptor is None:
+            raise CapabilityLeaseDenied("capability registry lock was not acquired")
+        if hold_registry_lock:
+            report["_registry_lock_fd"] = descriptor
+            return report
         release_capability_registry_lock(descriptor)
-        raise
-    if hold_registry_lock:
-        report["_registry_lock_fd"] = descriptor
+        descriptor = None
         return report
-    release_capability_registry_lock(descriptor)
-    return report
+    except Exception:
+        if descriptor is not None:
+            release_capability_registry_lock(descriptor)
+        raise

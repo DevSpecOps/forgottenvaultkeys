@@ -1,5 +1,5 @@
 """
-ForgottenVaultKeys (fvk) v1.13.0 — Zero-dependency secret scanner, ML bigram
+ForgottenVaultKeys (fvk) v1.14.0 — Zero-dependency secret scanner, ML bigram
 false-positive suppressor, AST blast-radius analyzer, runtime vault injector,
 and cryptographic commit shield.
 """
@@ -901,6 +901,143 @@ def main(argv: Optional[List[str]] = None) -> None:
     arguments = list(sys.argv[1:] if argv is None else argv)
     subcmd = arguments[0] if arguments else ""
 
+    if subcmd == "approval":
+        from fvk.approval import (
+            ApprovalError,
+            decide_approval_request,
+            initialize_approval_store,
+            list_approval_requests,
+            prune_approval_requests,
+            redact_approval_arguments,
+        )
+
+        approval_parser = argparse.ArgumentParser(
+            prog="fvk approval",
+            description="Review and decide invocation-bound MCP capability approval requests as the trusted operator.",
+        )
+        approval_commands = approval_parser.add_subparsers(dest="approval_command")
+        init_parser = approval_commands.add_parser("store-init", help="Create a gateway-writable/operator-readable approval inbox.")
+        init_parser.add_argument("--store", required=True, type=Path)
+        init_parser.add_argument("--root", required=True, type=Path)
+        init_parser.add_argument("--trusted-policy-store", required=True, type=Path)
+        init_parser.add_argument("--trusted-policy-sha256", required=True)
+        init_parser.add_argument("--capability-store", required=True, type=Path)
+        init_parser.add_argument("--gateway-uid", required=True, type=int)
+        init_parser.add_argument("--state-dir", required=True, type=Path, help="Persistent gateway-owned mode-0700 budget and replay state directory")
+        init_parser.add_argument("--json", action="store_true")
+
+        list_parser = approval_commands.add_parser("list", help="List pending and completed approval challenges.")
+        list_parser.add_argument("--store", required=True, type=Path)
+        list_parser.add_argument("--root", required=True, type=Path)
+        list_parser.add_argument("--json", action="store_true")
+
+        for command_name, description in (
+            ("approve", "Approve one exact invocation after interactive digest confirmation."),
+            ("deny", "Deny one exact invocation after interactive digest confirmation."),
+        ):
+            decision_parser = approval_commands.add_parser(command_name, help=description)
+            decision_parser.add_argument("--store", required=True, type=Path)
+            decision_parser.add_argument("--root", required=True, type=Path)
+            decision_parser.add_argument("--request-id", required=True)
+
+        prune_parser = approval_commands.add_parser("prune", help="Remove old approval request/decision records.")
+        prune_parser.add_argument("--store", required=True, type=Path)
+        prune_parser.add_argument("--root", required=True, type=Path)
+        prune_parser.add_argument("--older-than", type=int, default=86400, help="Retention age in seconds (default: 86400)")
+        prune_parser.add_argument("--json", action="store_true")
+
+        approval_args = approval_parser.parse_args(arguments[1:])
+        if approval_args.approval_command is None:
+            approval_parser.error("choose a command: store-init, list, approve, deny or prune")
+        try:
+            if approval_args.approval_command == "store-init":
+                report = initialize_approval_store(
+                    approval_args.store, approval_args.root, approval_args.trusted_policy_store,
+                    approval_args.trusted_policy_sha256, approval_args.capability_store,
+                    approval_args.gateway_uid,
+                    approval_args.state_dir,
+                )
+            elif approval_args.approval_command == "list":
+                requests = list_approval_requests(approval_args.store, approval_args.root)
+                report = {
+                    "schema": "fvk.approval-list.v1",
+                    "requests": [
+                        {
+                            **item,
+                            "invocation": {
+                                **item["invocation"],
+                                "arguments": redact_approval_arguments(item["invocation"]["arguments"]),
+                            },
+                        }
+                        for item in requests
+                    ],
+                }
+            elif approval_args.approval_command == "prune":
+                report = {"schema": "fvk.approval-prune.v1", **prune_approval_requests(
+                    approval_args.store, approval_args.root, approval_args.older_than
+                )}
+            else:
+                if not sys.stdin.isatty() or not sys.stdout.isatty():
+                    raise ApprovalError("approve/deny requires an interactive TTY; non-interactive approval is refused")
+                request_id = approval_args.request_id
+                matches = [
+                    item for item in list_approval_requests(approval_args.store, approval_args.root)
+                    if item["request_id"] == request_id
+                ]
+                if not matches or matches[0]["status"] != "pending":
+                    raise ApprovalError("approval request is missing, expired or already decided")
+                request = matches[0]
+                invocation = request["invocation"]
+                print("FVK OPERATOR APPROVAL — review the exact MCP invocation before deciding")
+                print("Request ID: {0}".format(request_id))
+                print("Principal: {0} | Task: {1} | Session: {2}".format(
+                    invocation["principal"], invocation["task_id"], invocation["session_id"]
+                ))
+                print("OS identities: operator={0} gateway={1} agent={2} upstream-server={3}".format(
+                    invocation["operator_uid"], invocation["gateway_uid"],
+                    invocation["agent_uid"], invocation["server_uid"],
+                ))
+                print("MCP server: {0} | Transport: {1}".format(invocation["server_id"], invocation["transport"]))
+                print("Approval provider: {0} | Lease: {1}".format(invocation["approval_provider_id"], invocation["lease_id"]))
+                print("Action: {0} {1}".format(invocation["method"], invocation["target"]))
+                print("Arguments (sensitive values redacted for display; digest covers the exact originals):")
+                print(json.dumps(redact_approval_arguments(invocation["arguments"]), indent=2, sort_keys=True, ensure_ascii=False))
+                print("Additional MCP parameter keys bound: {0}".format(", ".join(invocation["mcp_context_keys"]) or "(none)"))
+                print("Full MCP request context SHA-256: {0}".format(invocation["mcp_context_sha256"]))
+                print("Opaque MRTR requestState/inputResponses values are digest-bound but not displayed as approval instructions.")
+                print("Lease SHA-256: {0}".format(invocation["lease_sha256"]))
+                print("Trusted policy SHA-256: {0}".format(invocation["policy_sha256"]))
+                print("Lease expires at: {0} | Approval request expires at: {1}".format(
+                    invocation["lease_expires_at"], request["expires_at"]
+                ))
+                print("Invocation SHA-256: {0}".format(request["invocation_sha256"]))
+                confirmed = input("Type the full invocation SHA-256 to {0}: ".format(approval_args.approval_command)).strip()
+                report = decide_approval_request(
+                    approval_args.store, approval_args.root, request_id,
+                    approval_args.approval_command, confirmed,
+                )
+        except (ApprovalError, EOFError, OSError, RuntimeError, ValueError) as exc:
+            print("[FVK APPROVAL ERROR] {0}".format(exc), file=sys.stderr)
+            sys.exit(2)
+        if getattr(approval_args, "json", False):
+            print(json.dumps(report, indent=2, sort_keys=True))
+        elif approval_args.approval_command in {"approve", "deny"}:
+            print("[FVK APPROVAL] {0} request {1} as operator UID {2}".format(
+                report["decision"], report["request_id"], report["approver_uid"]
+            ))
+        else:
+            print("[FVK APPROVAL] {0}".format(approval_args.approval_command))
+            for key in ("store", "gateway_uid", "store_mode", "requests_mode", "decisions_mode", "requests_removed", "decisions_removed"):
+                if key in report:
+                    print("  {0}: {1}".format(key, report[key]))
+            if approval_args.approval_command == "list":
+                for item in report["requests"]:
+                    inv = item["invocation"]
+                    print("  {0} {1}: {2} {3} ({4})".format(
+                        item["request_id"], item["status"], inv["method"], inv["target"], inv["principal"]
+                    ))
+        sys.exit(0)
+
     if subcmd == "capability":
         from fvk.capability_leases import (
             CapabilityLeaseError,
@@ -1056,6 +1193,8 @@ def main(argv: Optional[List[str]] = None) -> None:
         proxy_parser.add_argument("--server-id", help="Trusted configured MCP upstream identity bound to the lease")
         proxy_parser.add_argument("--agent-uid", type=int, help="Supervisor-attested downstream agent OS UID; stdio itself does not authenticate peers")
         proxy_parser.add_argument("--server-uid", type=int, help="Supervisor-attested upstream MCP server OS UID; use a privilege-dropping command wrapper")
+        proxy_parser.add_argument("--approval-store", type=Path, help="Operator-owned invocation approval inbox for approval=required leases")
+        proxy_parser.add_argument("--approval-timeout", type=int, default=120, help="Maximum operator approval wait in seconds (1..600; default: 120)")
         proxy_parser.add_argument("--shutdown-timeout", type=float, default=5.0)
         proxy_parser.add_argument(
             "--request-timeout", type=float, default=DEFAULT_MCP_REQUEST_TIMEOUT_SECONDS,
@@ -1092,6 +1231,8 @@ def main(argv: Optional[List[str]] = None) -> None:
                 server_id=proxy_args.server_id,
                 agent_uid=proxy_args.agent_uid,
                 server_uid=proxy_args.server_uid,
+                approval_store=proxy_args.approval_store,
+                approval_timeout_seconds=proxy_args.approval_timeout,
             )
         )
 

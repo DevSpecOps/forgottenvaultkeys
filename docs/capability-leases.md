@@ -1,6 +1,6 @@
-# Capability Leases (v1.13)
+# Capability Leases and Invocation-bound Operator Approval (v1.14)
 
-- **Introduced in:** 1.13.0 internal milestone
+- **Capability leases introduced in:** 1.13.0; invocation-bound approval added in 1.14.0 (both internal milestones)
 - **Runtime dependencies:** none
 - **Strict transport in this milestone:** MCP stdio
 - **Supported runtime platforms:** Linux and macOS POSIX filesystems; other platforms fail closed
@@ -187,7 +187,87 @@ The gateway takes a shared `.registry.lock` from capability verification through
 
 Every request is re-checked against the current operator registry, full parent chain, revocation list, policy digest, process identity assertions, exact action and argument constraints. Only after a successful check and budget reservation is the request forwarded. A denied capability returns a local MCP error, is recorded with reason `capability_lease_deny` in the existing FVK policy ledger, and never reaches the upstream server. Denied actions do not consume use/rate budgets. Existing raw payloads and argument values are not copied into the policy ledger.
 
-`approval = "required"` is accepted as an attenuation-only restriction in the lease record, but v1.13 has no independent approval provider yet and therefore denies such an action. v1.14 adds invocation-bound human approval; no TTY or agent-conversation approval is implied in v1.13.
+`approval = "required"` is now enforced by the v1.14 independent operator approval provider. The v1.13 behavior (no provider and fail-closed denial) remains the historical behavior of that milestone; a v1.14 gateway must be explicitly configured with `--approval-store` or it refuses startup for a required-approval lease. `approval = "never"` continues without an operator pause.
+
+## Invocation-bound operator approval (v1.14)
+
+Approval is a separate OS-level trust domain, not an MCP conversation. The gateway creates an immutable challenge after validating the exact lease action and arguments. The trusted operator reviews it from a separate interactive terminal and approves or denies by typing the complete invocation SHA-256. The MCP client, agent prompt, Elicitation form, `inputResponses` and server `requestState` cannot produce an approval.
+
+### Provision the approval store
+
+Reuse the trusted operator group (`fvk-policy`) and keep the approval store outside the project, trusted policy store and capability registry. The gateway account must be a member of `fvk-policy`; the agent and upstream MCP server accounts must not be members. The operator owns the store and decisions; the gateway can create request files and read decisions but cannot replace them.
+
+```bash
+sudo install -d -o root -g fvk-policy -m 2750 /etc/fvk/approvals
+sudo fvk approval store-init \
+  --store /etc/fvk/approvals/workspace-files \
+  --root /srv/agent-project \
+  --trusted-policy-store /etc/fvk/policies/production-2026-12-29 \
+  --trusted-policy-sha256 <64-lowercase-hex-policy-digest> \
+  --capability-store /etc/fvk/capabilities/workspace-files \
+  --gateway-uid "$(id -u fvk-gateway)" \
+  --state-dir /var/lib/fvk/gateway-state \
+  --json
+```
+
+The operator store root is mode `2710`, the request inbox is sticky mode `3730`, and the decisions directory is mode `2710`. The manifest, gateway request records and operator decision records are mode `0440`. The manifest also binds the single persistent gateway runtime-state path and its filesystem device/inode (mode `0700`, owned by `fvk-gateway`); startup refuses to attach the approval store to a different, deleted/recreated or replaced state directory. This keeps capability budgets and one-use approval markers in one persistent location. The request inbox is not listable by the gateway group; the gateway opens only the request ID it created. Parent directories must be real, protected directories with the operator group and setgid bit. Initialization refuses existing paths and binds the exact policy digest, capability manifest bytes and gateway UID. If a capability-store manifest or policy binding changes, create and review a new approval store rather than editing the immutable manifest. Linux/macOS POSIX ACL and ownership checks are enforced; unsupported platforms fail closed.
+
+### Configure the gateway
+
+Add the approval store and bounded wait to the existing strict launcher. For the earlier example, the invocation becomes:
+
+```bash
+sudo -u fvk-gateway -- fvk mcp-proxy \
+  --root /srv/agent-project \
+  --agent codex \
+  --session session-001 \
+  --trusted-policy-store /etc/fvk/policies/production-2026-12-29 \
+  --trusted-policy-sha256 <64-lowercase-hex-policy-digest> \
+  --require-trusted-policy \
+  --capability-store /etc/fvk/capabilities/workspace-files \
+  --capability-lease <opaque-lease-id> \
+  --capability-state-dir /var/lib/fvk/gateway-state \
+  --approval-store /etc/fvk/approvals/workspace-files \
+  --approval-timeout 120 \
+  --task review-task \
+  --server-id workspace-files \
+  --agent-uid 2101 \
+  --server-uid 2102 \
+  -- sudo -n -u fvk-mcp -- python -m example_mcp_server
+```
+
+`--approval-timeout` accepts 1–600 seconds (default 120). A request expires at the earlier of the configured wait deadline and its capability lease expiry. If a lease marked `required` is loaded without a valid approval store, startup fails closed before the upstream server is spawned. Do not mount or expose the approval store to the agent or MCP server.
+
+### Review and decide
+
+Run these commands as the trusted policy operator from a real interactive terminal (for example, a separate SSH operator session):
+
+```bash
+sudo fvk approval list \
+  --store /etc/fvk/approvals/workspace-files \
+  --root /srv/agent-project
+
+sudo fvk approval approve \
+  --store /etc/fvk/approvals/workspace-files \
+  --root /srv/agent-project \
+  --request-id <32-lowercase-hex-request-id>
+
+# Or explicitly reject the exact request:
+sudo fvk approval deny \
+  --store /etc/fvk/approvals/workspace-files \
+  --root /srv/agent-project \
+  --request-id <32-lowercase-hex-request-id>
+```
+
+The interactive screen shows principal/task/session, all four UIDs, server, lease and policy digests, method/target, redacted scalar arguments, MCP parameter keys, the semantic-context digest and both expiries. Common credential fields, bearer values and URL credentials are redacted; the digest always covers the original values. Raw `inputResponses`, `requestState` and vendor-specific context values are not displayed, because they may carry secrets. Their names and full-context digest are shown and the values are cryptographically bound to the approved challenge. **Do not approve a request when the undisplayed context could materially change the operation or when the visible summary is insufficient to make an informed decision.**
+
+The operator must type the complete 64-character invocation SHA-256 shown on screen. There is no `--yes` mode, no unattended approve command and no approval protocol on the agent's stdin. Approve/deny refuses non-interactive callers. A decision is immutable and bound to the exact request bytes, challenge nonce, invocation digest and operator UID. A different request, changed argument/context, expired challenge, replayed decision or wrong operator identity is denied.
+
+### Forwarding, revocation and runtime state
+
+The gateway does not hold the capability registry shared lock while a person reviews the request, so the operator can revoke a lease or ancestor during the wait. After approval, the gateway reacquires the lock and revalidates the trusted policy, complete lease ancestry, identity bindings, exact action/arguments, expiry and revocation state. Revocation during the wait wins. Only after these checks does the gateway atomically mark the challenge as consumed and reserve parent/child use/rate budgets; the shared registry lock remains held through the upstream pipe write. Denied, timed-out, expired, malformed, mismatched and replayed approvals do not reserve budgets or reach the upstream server.
+
+The private gateway runtime-state directory stores one durable mode-0600 consumption marker per successful approval, in addition to lease budget state. Keep it persistent and protected across restarts. Do not remove markers or reset the state directory while any bound lease can still be active; deleting runtime state can reset budgets and replay protection. Plan retention/retirement of a task-scoped state directory only after all leases bound to it have expired and the gateway using it is stopped. This is replay-protection state, not the independent action receipt/checkpoint system planned for v1.15.
 
 ## Security limitations
 
@@ -195,6 +275,6 @@ Every request is re-checked against the current operator registry, full parent c
 - Local OS UIDs and supplementary groups are checked at gateway startup and on each call. If the launcher lies about `agent_uid`/`server_uid`, stdio itself cannot detect that. The upstream UID is actually dropped by the protected supervisor command wrapper, not by `run_stdio_proxy`.
 - The agent-facing OS identity must not have direct access to the MCP server or bypass the gateway by launching an equivalent command. The gateway cannot prevent arbitrary execution available under the agent's own account.
 - The MCP server must not share the gateway UID or operator store group; otherwise it could interfere with private runtime usage state or read operator policy/lease files.
-- Runtime use counters are mutable by the gateway account. Root/operator/gateway compromise is outside this local permission boundary.
+- Runtime use counters and approval-consumption markers are mutable by the gateway account. One approval store binds to one persistent mode-0700 runtime-state path and filesystem identity; do not delete/recreate it or attach the store to multiple gateways/state directories. Recovery from a lost state directory requires re-provisioning the capability/approval stores and issuing new leases. Root/operator/gateway compromise is outside this local permission boundary.
 - Linux/macOS POSIX ACL checks are implemented; Windows and other POSIX variants fail closed pending native ACL/account-group support.
-- There is no exact-action approval provider, action receipt chain, tool descriptor pinning or Streamable HTTP gateway in v1.13; those are subsequent milestones.
+- v1.14 implements exact invocation approval for strict MCP stdio capability leases. The independent action receipt/checkpoint chain, tool descriptor pinning and Streamable HTTP gateway remain later milestones.
