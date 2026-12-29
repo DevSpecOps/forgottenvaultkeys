@@ -591,9 +591,9 @@ def _validate_receipt_chain(context: ActionLedgerContext) -> Tuple[List[Dict[str
         }
         if any(type(record.get(field)) is not int or record[field] != expected for field, expected in expected_identities.items()):
             raise ActionLedgerError("action receipt OS identity binding changed")
-        if record.get("transport") != "mcp-stdio" or record.get("policy_sha256") != context.policy_sha256 or record.get("decision") != "allow":
+        if not isinstance(record.get("transport"), str) or record["transport"] not in {"mcp-stdio", "mcp-streamable-http"} or record.get("policy_sha256") != context.policy_sha256 or record.get("decision") != "allow":
             raise ActionLedgerError("action receipt transport, policy or decision binding is invalid")
-        if record.get("method") not in {"tools/call", "resources/read", "prompts/get"} or record.get("reason") not in {"profile_allow", "capability_lease_allow"}:
+        if record.get("method") not in {"tools/call", "resources/read", "prompts/get", "subscriptions/listen"} or record.get("reason") not in {"profile_allow", "capability_lease_allow"}:
             raise ActionLedgerError("action receipt method or policy reason is invalid")
         for field in ("record_id", "action_id"):
             value = record.get(field)
@@ -812,7 +812,7 @@ def _action_index(records: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
             if outcome_time < intent_time:
                 raise ActionLedgerError("action outcome timestamp predates its intent")
             for field in (
-                "principal", "task_id", "session_id", "server_id", "method", "target_hmac_sha256",
+                "principal", "task_id", "session_id", "server_id", "transport", "method", "target_hmac_sha256",
                 "policy_sha256", "lease_id", "lease_sha256", "lease_expires_at", "delegation_parent_lease_ids",
                 "delegation_parent_lease_digests", "approval_provider_id", "approval_id", "approver_uid", "approved_at", "descriptor_sha256",
                 "decision", "reason", "matched_rule_hmac_sha256", "request_hmac_sha256",
@@ -946,9 +946,13 @@ def _validate_intent_metadata(context: ActionLedgerContext, metadata: Any) -> Di
         "lease_id", "lease_sha256", "lease_expires_at", "delegation_parent_lease_ids", "delegation_parent_lease_digests", "approval_provider_id", "approval_id",
         "approver_uid", "approved_at", "descriptor_sha256", "decision", "reason", "matched_rule",
     }
-    if not isinstance(metadata, dict) or set(metadata) != required:
+    if not isinstance(metadata, dict) or frozenset(metadata) not in {frozenset(required), frozenset(required | {"transport"})}:
         raise ActionLedgerError("action intent metadata has an unsupported field set")
+    transport = metadata.get("transport", "mcp-stdio")
+    if not isinstance(transport, str) or transport not in {"mcp-stdio", "mcp-streamable-http"}:
+        raise ActionLedgerError("action receipt transport is unsupported")
     clean: Dict[str, Any] = {
+        "transport": transport,
         "principal": _label(metadata["principal"], "principal"),
         "task_id": _label(metadata["task_id"], "task ID"),
         "session_id": _label(metadata["session_id"], "session ID"),
@@ -970,7 +974,7 @@ def _validate_intent_metadata(context: ActionLedgerContext, metadata: Any) -> Di
         "reason": _label(metadata["reason"], "policy reason", 64),
         "matched_rule": metadata["matched_rule"],
     }
-    if not isinstance(clean["method"], str) or clean["method"] not in {"tools/call", "resources/read", "prompts/get"}:
+    if not isinstance(clean["method"], str) or clean["method"] not in {"tools/call", "resources/read", "prompts/get", "subscriptions/listen"}:
         raise ActionLedgerError("action receipt method is unsupported")
     if clean["policy_sha256"] != context.policy_sha256 or clean["decision"] != "allow":
         raise ActionLedgerError("action receipt policy binding or decision is invalid")
@@ -1031,7 +1035,7 @@ def _append_record(context: ActionLedgerContext, body: Mapping[str, Any]) -> Dic
         "gateway_uid": context.gateway_uid,
         "agent_uid": context.agent_uid,
         "server_uid": context.server_uid,
-        "transport": "mcp-stdio",
+        "transport": receipt_body.get("transport", "mcp-stdio"),
         "previous_receipt_hmac_sha256": state.previous_receipt_hmac_sha256,
     })
     receipt = _sign(receipt_body, context.key)
@@ -1088,6 +1092,7 @@ def _append_intent(context: ActionLedgerContext, action_id: str, metadata: Dict[
                 "task_id": metadata_clean["task_id"],
                 "session_id": metadata_clean["session_id"],
                 "server_id": metadata_clean["server_id"],
+                "transport": metadata_clean["transport"],
                 "method": metadata_clean["method"],
                 "target_hmac_sha256": _hmac(context.key, "fvk.action.target.v1", metadata_clean["target"]),
                 "policy_sha256": metadata_clean["policy_sha256"],
@@ -1121,6 +1126,7 @@ def _append_intent(context: ActionLedgerContext, action_id: str, metadata: Dict[
             "task_id": metadata_clean["task_id"],
             "session_id": metadata_clean["session_id"],
             "server_id": metadata_clean["server_id"],
+            "transport": metadata_clean["transport"],
             "method": metadata_clean["method"],
             "target_hmac_sha256": _hmac(context.key, "fvk.action.target.v1", metadata_clean["target"]),
             "policy_sha256": metadata_clean["policy_sha256"],
@@ -1193,6 +1199,7 @@ def _append_outcome(context: ActionLedgerContext, action_id: str, outcome_class:
             "task_id": intent["task_id"],
             "session_id": intent["session_id"],
             "server_id": intent["server_id"],
+            "transport": intent["transport"],
             "method": intent["method"],
             "target_hmac_sha256": intent["target_hmac_sha256"],
             "policy_sha256": intent["policy_sha256"],
@@ -1606,7 +1613,7 @@ def reconcile_action(store_dir: Path, project_root: Path, action_id: str, outcom
         body = {
             "phase": "outcome", "action_id": action_id,
             "principal": intent["principal"], "task_id": intent["task_id"], "session_id": intent["session_id"],
-            "server_id": intent["server_id"], "method": intent["method"],
+            "server_id": intent["server_id"], "transport": intent["transport"], "method": intent["method"],
             "target_hmac_sha256": intent["target_hmac_sha256"], "policy_sha256": intent["policy_sha256"],
             "lease_id": intent["lease_id"], "lease_sha256": intent["lease_sha256"],
             "lease_expires_at": intent["lease_expires_at"],

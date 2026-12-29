@@ -83,7 +83,7 @@
       "minimum": 1
     },
     "transport": {
-      "const": "mcp-stdio"
+      "enum": ["mcp-stdio", "mcp-streamable-http"]
     },
     "phase": {
       "enum": [
@@ -119,7 +119,8 @@
       "enum": [
         "tools/call",
         "resources/read",
-        "prompts/get"
+        "prompts/get",
+        "subscriptions/listen"
       ]
     },
     "target_hmac_sha256": {

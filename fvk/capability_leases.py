@@ -29,10 +29,9 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from fvk.approval import (
-    APPROVAL_TRANSPORT,
     ApprovalError,
     ApprovalGrant,
     ApprovalStoreContext,
@@ -71,7 +70,7 @@ MAX_APPROVAL_CHALLENGE_TTL_SECONDS = 600
 _LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$")
 _LEASE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-_ALLOWED_METHODS = frozenset({"tools/call", "resources/read", "prompts/get"})
+_ALLOWED_METHODS = frozenset({"tools/call", "resources/read", "prompts/get", "subscriptions/listen"})
 
 
 class CapabilityLeaseError(ValueError):
@@ -140,6 +139,41 @@ def _safe_lease_id(value: Any) -> str:
     if not isinstance(value, str) or _LEASE_ID_RE.fullmatch(value) is None:
         raise CapabilityLeaseError("lease ID must be 32 lowercase hexadecimal characters")
     return value
+
+
+def subscription_filter_digest(notification_filter: Mapping[str, Any]) -> str:
+    """Return the canonical SHA-256 digest of one strict MCP subscription filter."""
+    if not isinstance(notification_filter, Mapping):
+        raise CapabilityLeaseError("subscription notification filter must be an object")
+    allowed = {"toolsListChanged", "promptsListChanged", "resourcesListChanged", "resourceSubscriptions"}
+    if set(notification_filter) - allowed:
+        raise CapabilityLeaseError("subscription filter has unknown fields")
+    clean: Dict[str, Any] = {}
+    for key in ("toolsListChanged", "promptsListChanged", "resourcesListChanged"):
+        if key in notification_filter:
+            value = notification_filter[key]
+            if not isinstance(value, bool):
+                raise CapabilityLeaseError("subscription notification flags must be booleans")
+            if value:
+                clean[key] = True
+    if "resourceSubscriptions" in notification_filter:
+        values = notification_filter["resourceSubscriptions"]
+        if not isinstance(values, list) or not 1 <= len(values) <= 64:
+            raise CapabilityLeaseError("resourceSubscriptions must contain 1..64 exact resource URIs")
+        if not all(
+            isinstance(value, str) and 1 <= len(value) <= 8192
+            and not any(ord(char) < 33 or ord(char) == 127 for char in value)
+            for value in values
+        ) or len(values) != len(set(values)):
+            raise CapabilityLeaseError("resourceSubscriptions contains an invalid or duplicate URI")
+        clean["resourceSubscriptions"] = sorted(values)
+    encoded = _canonical_json(clean)
+    return hashlib.sha256(b"fvk.mcp.subscription-filter.v1\0" + encoded).hexdigest()
+
+
+def subscription_capability_target(notification_filter: Mapping[str, Any]) -> str:
+    """Build the exact lease target for one canonical subscription filter."""
+    return "subscriptions/listen:" + subscription_filter_digest(notification_filter)
 
 
 def _safe_digest(value: Any, label: str = "policy SHA-256") -> str:
@@ -1577,8 +1611,9 @@ def _approval_invocation_record(
     arguments: Mapping[str, Any],
     request_context: Optional[Mapping[str, Any]] = None,
     approval_provider_id: Optional[str] = None,
+    transport: str = "mcp-stdio",
 ) -> Dict[str, Any]:
-    """Build an exact invocation envelope, including all non-progress MCP params."""
+    """Build an exact invocation envelope, including transport and all semantic MCP params."""
     mcp_context = {} if request_context is None else dict(request_context)
     try:
         context_bytes = _canonical_json(mcp_context)
@@ -1586,6 +1621,8 @@ def _approval_invocation_record(
         raise CapabilityLeaseDenied("MCP request context cannot be safely bound to approval") from exc
     if len(context_bytes) > MAX_APPROVAL_CONTEXT_BYTES:
         raise CapabilityLeaseDenied("MCP request context exceeds the 1 MiB approval binding bound")
+    if not isinstance(transport, str) or transport not in {"mcp-stdio", "mcp-streamable-http"}:
+        raise CapabilityLeaseDenied("capability invocation transport is unsupported")
     if not isinstance(approval_provider_id, str) or _LABEL_RE.fullmatch(approval_provider_id) is None:
         raise CapabilityLeaseDenied(
             "capability invocation requires an operator approval store or an independent provider with a stable provider_id"
@@ -1605,7 +1642,7 @@ def _approval_invocation_record(
         "task_id": context.task_id,
         "session_id": context.session_id,
         "server_id": context.server_id,
-        "transport": APPROVAL_TRANSPORT,
+        "transport": transport,
         "approval_provider_id": approval_provider_id,
         "method": method,
         "target": target,
@@ -1691,8 +1728,10 @@ def _authorize_capability_invocation_locked(
     approval_grant: Optional[ApprovalGrant] = None,
     request_context: Optional[Mapping[str, Any]] = None,
     approval_provider_id: Optional[str] = None,
+    transport: str = "mcp-stdio",
+    pre_reservation_check: Optional[Callable[[], None]] = None,
 ) -> Dict[str, Any]:
-    """Re-check the lease; required approval is a pending result until a bound grant exists."""
+    """Re-check the lease and run transport guards before consuming capability budget."""
     current = int(time.time()) if now is None else now
     if isinstance(current, bool) or not isinstance(current, int) or current < 0:
         raise CapabilityLeaseError("capability authorization time must be a non-negative integer epoch timestamp")
@@ -1748,6 +1787,7 @@ def _authorize_capability_invocation_locked(
         invocation = _approval_invocation_record(
             context, leaf, registry, method, target, arguments,
             request_context=request_context, approval_provider_id=approval_provider_id,
+            transport=transport,
         )
         expected_digest = _invocation_digest(invocation)
         if approval_grant is None:
@@ -1788,9 +1828,12 @@ def _authorize_capability_invocation_locked(
         raise CapabilityLeaseDenied("unexpected approval grant supplied for an invocation that does not require approval")
 
     # The request ID is a one-time challenge. Consume it atomically in gateway
-    # state before reserving budgets; a provider cannot replay the same grant.
+    # state before transport guards and budget reservation; a provider cannot
+    # replay an already accepted operator decision after a later guard failure.
     if approval_required and approval_grant is not None:
         _consume_approval_grant(context, approval_grant, current)
+    if pre_reservation_check is not None:
+        pre_reservation_check()
     # The use budget is reserved only after all policy/lease checks and, where
     # required, after the independent operator approval has been verified.
     _reserve_uses(context, chain, current)
@@ -1819,6 +1862,8 @@ def authorize_capability_invocation(
     hold_registry_lock: bool = False,
     approval_provider: Optional[Any] = None,
     request_context: Optional[Mapping[str, Any]] = None,
+    transport: str = "mcp-stdio",
+    pre_reservation_check: Optional[Callable[[], None]] = None,
 ) -> Dict[str, Any]:
     """Authorize/reserve use; hold the registry lock only after any human wait.
 
@@ -1831,6 +1876,10 @@ def authorize_capability_invocation(
     """
     if not isinstance(hold_registry_lock, bool):
         raise CapabilityLeaseError("hold_registry_lock must be a boolean")
+    if not isinstance(transport, str) or transport not in {"mcp-stdio", "mcp-streamable-http"}:
+        raise CapabilityLeaseError("capability invocation transport is unsupported")
+    if pre_reservation_check is not None and not callable(pre_reservation_check):
+        raise CapabilityLeaseError("pre_reservation_check must be callable")
     provider = approval_provider
     if provider is None and context.approval_store_context is not None:
         provider = FileApprovalProvider(
@@ -1846,6 +1895,7 @@ def authorize_capability_invocation(
         report = _authorize_capability_invocation_locked(
             context, method, target, arguments, now,
             request_context=request_context, approval_provider_id=provider_id,
+            transport=transport, pre_reservation_check=pre_reservation_check,
         )
         if report.get("approval_required"):
             if descriptor is None:
@@ -1867,6 +1917,7 @@ def authorize_capability_invocation(
                 context, method, target, arguments, now,
                 approval_grant=grant, request_context=request_context,
                 approval_provider_id=provider_id,
+                transport=transport, pre_reservation_check=pre_reservation_check,
             )
             if not report.get("allowed"):
                 raise CapabilityLeaseDenied("operator approval did not authorize this capability invocation")

@@ -44,6 +44,7 @@ APPROVAL_REQUEST_SCHEMA = "fvk.approval-request.v1"
 APPROVAL_DECISION_SCHEMA = "fvk.approval-decision.v1"
 APPROVAL_PROVIDER_ID = "fvk.file-approval-store.v1"
 APPROVAL_TRANSPORT = "mcp-stdio"
+APPROVAL_TRANSPORTS = frozenset({"mcp-stdio", "mcp-streamable-http"})
 APPROVAL_MANIFEST = "manifest.json"
 APPROVAL_REQUESTS_DIR = "requests"
 APPROVAL_DECISIONS_DIR = "decisions"
@@ -56,7 +57,7 @@ _ID_RE = re.compile(r"^[0-9a-f]{32}$")
 _NONCE_RE = re.compile(r"^[0-9a-f]{64}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _MCP_KEY_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._:/@+-]{0,127}$")
-_METHODS = frozenset({"tools/call", "resources/read", "prompts/get"})
+_METHODS = frozenset({"tools/call", "resources/read", "prompts/get", "subscriptions/listen"})
 
 
 class ApprovalError(ValueError):
@@ -204,7 +205,8 @@ def _validate_invocation(value: Any) -> Dict[str, Any]:
         or context_keys != sorted(set(context_keys))
     ):
         raise ApprovalError("MCP request context keys must be a sorted unique list of bounded protocol field names")
-    if value["transport"] != APPROVAL_TRANSPORT:
+    transport = value["transport"]
+    if not isinstance(transport, str) or transport not in APPROVAL_TRANSPORTS:
         raise ApprovalError("approval invocation transport is not supported by this provider")
     _safe_label(value["approval_provider_id"], "approval provider identity")
     method = value["method"]
@@ -240,7 +242,7 @@ def _validate_invocation(value: Any) -> Dict[str, Any]:
         "task_id": task_id,
         "session_id": session_id,
         "server_id": server_id,
-        "transport": APPROVAL_TRANSPORT,
+        "transport": transport,
         "approval_provider_id": _safe_label(value["approval_provider_id"], "approval provider identity"),
         "method": method,
         "target": target,

@@ -9,6 +9,7 @@ import hashlib
 import json
 import math
 import queue
+import re
 
 # The CLI launches only the explicitly configured MCP server using a discrete argv list.
 import subprocess  # nosec B404
@@ -17,7 +18,20 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, BinaryIO, Dict, List, Optional, Set, Tuple, cast
+from typing import (
+    Any,
+    BinaryIO,
+    Callable,
+    Dict,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Set,
+    Tuple,
+    cast,
+)
+from urllib.parse import urlsplit
 
 from fvk.action_ledger import ActionLedgerClient, ActionLedgerError, capability_manifest_digest
 from fvk.agent_adapter import AgentGuardAdapter, AgentGuardBlockedError
@@ -29,6 +43,7 @@ from fvk.capability_leases import (
     authorize_capability_invocation,
     load_capability_lease_context,
     release_capability_registry_lock,
+    subscription_capability_target,
 )
 from fvk.config import FVKConfigError, load_config
 from fvk.policy_engine import ProfilePolicyEngine
@@ -62,6 +77,7 @@ MCP_CONTENT_RESPONSE_METHODS = frozenset({
     "prompts/get",
     "prompts/list",
     "completion/complete",
+    "subscriptions/listen",
 })
 
 
@@ -226,6 +242,85 @@ def _mcp_request_inspection_view(params: Dict[str, Any]) -> Dict[str, Any]:
         else:
             inspected[key] = value
     return inspected
+
+
+def _validate_subscription_filter(value: Any) -> Dict[str, Any]:
+    """Validate the bounded MCP 2026-07-28 subscriptions/listen filter."""
+    if not isinstance(value, dict):
+        raise MCPProxyError("subscriptions/listen requires a notifications filter object")
+    allowed = {"toolsListChanged", "promptsListChanged", "resourcesListChanged", "resourceSubscriptions"}
+    if set(value) - allowed:
+        raise MCPProxyError("subscriptions/listen filter contains unknown fields")
+    clean: Dict[str, Any] = {}
+    for key in ("toolsListChanged", "promptsListChanged", "resourcesListChanged"):
+        if key in value:
+            if not isinstance(value[key], bool):
+                raise MCPProxyError("subscription list-change flags must be booleans")
+            if value[key]:
+                clean[key] = True
+    if "resourceSubscriptions" in value:
+        resources = value["resourceSubscriptions"]
+        if (
+            not isinstance(resources, list) or not 1 <= len(resources) <= 64
+            or not all(
+                isinstance(uri, str) and 1 <= len(uri) <= 8192
+                and not any(ord(char) < 33 or ord(char) == 127 for char in uri)
+                for uri in resources
+            )
+            or len(resources) != len(set(resources))
+        ):
+            raise MCPProxyError("resourceSubscriptions must contain 1..64 unique bounded resource URIs")
+        clean["resourceSubscriptions"] = sorted(resources)
+    return clean
+
+
+def _subscription_acknowledgement_subset(
+    value: Any, requested: Mapping[str, Any]
+) -> Optional[Dict[str, Any]]:
+    """Validate that the upstream only acknowledges requested notification types."""
+    if not isinstance(value, dict):
+        return None
+    allowed = {"toolsListChanged", "promptsListChanged", "resourcesListChanged", "resourceSubscriptions"}
+    if set(value) - allowed:
+        return None
+    clean: Dict[str, Any] = {}
+    for key in ("toolsListChanged", "promptsListChanged", "resourcesListChanged"):
+        if key in value:
+            if value[key] is not True or requested.get(key) is not True:
+                return None
+            clean[key] = True
+    if "resourceSubscriptions" in value:
+        resources = value["resourceSubscriptions"]
+        requested_resources = requested.get("resourceSubscriptions", [])
+        if (
+            not isinstance(resources, list) or len(resources) > 64
+            or not all(isinstance(uri, str) for uri in resources)
+            or len(resources) != len(set(resources))
+            or not set(resources).issubset(set(requested_resources))
+        ):
+            return None
+        if resources:
+            clean["resourceSubscriptions"] = sorted(resources)
+    return clean
+
+
+def _subscription_resource_matches(uri: str, subscriptions: Sequence[str]) -> bool:
+    """Match an exact subscribed resource or a path-segment descendant URI."""
+    try:
+        observed = urlsplit(uri)
+        for subscribed in subscriptions:
+            base = urlsplit(subscribed)
+            if (observed.scheme, observed.netloc) != (base.scheme, base.netloc):
+                continue
+            base_path = base.path.rstrip("/")
+            if uri == subscribed or (
+                base_path and observed.path.startswith(base_path + "/")
+                and not observed.query and not observed.fragment
+            ):
+                return True
+    except (TypeError, ValueError):
+        return False
+    return False
 
 
 def _approval_request_context(params: Dict[str, Any]) -> Dict[str, Any]:
@@ -448,10 +543,17 @@ def _tool_execution_error(request_id: Any, modern: bool, message: str) -> Dict[s
     return {"jsonrpc": "2.0", "id": request_id, "result": result}
 
 
-def _valid_mcp_content_result(method: str, result: Any) -> bool:
+def _valid_mcp_content_result(method: str, result: Any, request_id: Any = None) -> bool:
     """Validate the required shape of content-bearing MCP result objects."""
     if not isinstance(result, dict):
         return False
+    if method == "subscriptions/listen":
+        metadata = result.get("_meta")
+        return (
+            result.get("resultType") == "complete"
+            and isinstance(metadata, dict)
+            and metadata.get("io.modelcontextprotocol/subscriptionId") == request_id
+        )
     if method == "resources/read":
         contents = result.get("contents")
         if not isinstance(contents, list):
@@ -749,6 +851,11 @@ def run_stdio_proxy(
     action_ledger_socket: Optional[Path] = None,
     tool_descriptor_store: Optional[Path] = None,
     require_tool_descriptors: bool = False,
+    cancel_event: Optional[threading.Event] = None,
+    keep_upstream_stdin_open: bool = False,
+    action_transport: str = "mcp-stdio",
+    require_current_mcp_peer: bool = False,
+    expected_descriptor_sha256: Optional[str] = None,
 ) -> int:
     """Run an upstream MCP stdio server and guard tool, resource and prompt boundaries."""
     input_stream = cast(BinaryIO, stdin if stdin is not None else getattr(sys.stdin, "buffer", sys.stdin))
@@ -760,6 +867,25 @@ def run_stdio_proxy(
         return 2
     if not 0.1 <= shutdown_timeout <= 60.0:
         error_stream.write("[FVK MCP] shutdown timeout must be between 0.1 and 60 seconds\n")
+        return 2
+    if not isinstance(keep_upstream_stdin_open, bool):
+        error_stream.write("[FVK MCP] keep-upstream-stdin-open must be a boolean\n")
+        return 2
+    if not isinstance(require_current_mcp_peer, bool):
+        error_stream.write("[FVK MCP] require-current-mcp-peer must be a boolean\n")
+        return 2
+    if expected_descriptor_sha256 is not None and (
+        not isinstance(expected_descriptor_sha256, str)
+        or re.fullmatch(r"[0-9a-f]{64}", expected_descriptor_sha256) is None
+        or not require_tool_descriptors
+    ):
+        error_stream.write("[FVK MCP] expected descriptor digest requires strict descriptor pin enforcement and a SHA-256 value\n")
+        return 2
+    if not isinstance(action_transport, str) or action_transport not in {"mcp-stdio", "mcp-streamable-http"}:
+        error_stream.write("[FVK MCP] unsupported action receipt transport\n")
+        return 2
+    if cancel_event is not None and not isinstance(cancel_event, threading.Event):
+        error_stream.write("[FVK MCP] cancel_event must be a threading.Event\n")
         return 2
     timeout_types_valid = (
         not isinstance(request_timeout, bool)
@@ -920,8 +1046,11 @@ def run_stdio_proxy(
         def _authorize_capability(
             method_name: str, target_name: str, args: Dict[str, Any],
             request_context: Optional[Dict[str, Any]] = None,
+            pre_reservation_check: Optional[Callable[[], None]] = None,
         ) -> Tuple[bool, Optional[int], Dict[str, Any]]:
             if capability_context is None:
+                if pre_reservation_check is not None:
+                    pre_reservation_check()
                 return True, None, {}
             try:
                 report = authorize_capability_invocation(
@@ -931,10 +1060,14 @@ def run_stdio_proxy(
                     args,
                     hold_registry_lock=True,
                     request_context=request_context,
+                    transport=action_transport,
+                    pre_reservation_check=pre_reservation_check,
                 )
                 descriptor = int(report["_registry_lock_fd"])
                 active_capability_registry_locks.add(descriptor)
                 return True, descriptor, report
+            except ToolDescriptorError:
+                raise
             except (CapabilityLeaseError, OSError, KeyError, TypeError, ValueError):
                 return False, None, {}
 
@@ -971,6 +1104,7 @@ def run_stdio_proxy(
                 "task_id": capability_context.task_id,
                 "session_id": capability_context.session_id,
                 "server_id": capability_context.server_id,
+                "transport": action_transport,
                 "method": method_name,
                 "target": target_name,
                 "policy_sha256": capability_context.policy_sha256,
@@ -1044,6 +1178,7 @@ def run_stdio_proxy(
 
     # Bounded backpressure prevents a fast peer from accumulating unbounded 16 MiB frames.
     client_queue: "queue.Queue[Any]" = queue.Queue(maxsize=CLIENT_QUEUE_DEPTH)
+    client_eof = threading.Event()
     output_lock = threading.Lock()
     pending_lock = threading.Lock()
     pending: Dict[str, Dict[str, Any]] = {}
@@ -1109,9 +1244,12 @@ def run_stdio_proxy(
         try:
             while not stopped.is_set():
                 raw = input_stream.readline(MAX_MCP_LINE_BYTES + 1)
-                client_queue.put(raw)
                 if not raw:
+                    client_eof.set()
+                    if not keep_upstream_stdin_open:
+                        client_queue.put(raw)
                     return
+                client_queue.put(raw)
                 if len(raw) > MAX_MCP_LINE_BYTES or not raw.endswith(b"\n"):
                     return
         except BaseException:
@@ -1200,6 +1338,8 @@ def run_stdio_proxy(
                             if isinstance(result_obj, dict):
                                 result_type = result_obj.get("resultType")
                                 valid_result = isinstance(result_type, str) and result_type in {"complete", "input_required"}
+                                if request.get("method") == "subscriptions/listen" and not request.get("subscription_acknowledged"):
+                                    valid_result = False
                                 if valid_result and request.get("tools_call") and result_type == "complete":
                                     valid_result = (
                                         isinstance(result_obj.get("content"), list)
@@ -1217,7 +1357,7 @@ def run_stdio_proxy(
                                     and request.get("method") in MCP_CONTENT_RESPONSE_METHODS
                                 ):
                                     valid_result = _valid_mcp_content_result(
-                                        request.get("method", ""), result_obj
+                                        request.get("method", ""), result_obj, request.get("request_id")
                                     )
                                 if (
                                     valid_result
@@ -1278,7 +1418,9 @@ def run_stdio_proxy(
                             and not request.get("modern")
                             and "result" in message
                             and not changed
-                            and not _valid_mcp_content_result(request.get("method", ""), message["result"])
+                            and not _valid_mcp_content_result(
+                                request.get("method", ""), message["result"], request.get("request_id")
+                            )
                         ):
                             audit_invalid_mcp_response(request, message["result"])
                             message = _json_rpc_error(
@@ -1523,6 +1665,133 @@ def run_stdio_proxy(
                         "method": "notifications/cancelled",
                         "params": cancellation_params,
                     })
+                elif message.get("method") == "notifications/subscriptions/acknowledged":
+                    params = message.get("params")
+                    metadata = params.get("_meta") if isinstance(params, dict) else None
+                    subscription_notifications = params.get("notifications") if isinstance(params, dict) else None
+                    subscription_id = metadata.get("io.modelcontextprotocol/subscriptionId") if isinstance(metadata, dict) else None
+                    if not _valid_request_id(subscription_id):
+                        log("malformed upstream subscription acknowledgement was suppressed")
+                        continue
+                    subscription_key = _id_key(subscription_id)
+                    with pending_lock:
+                        subscription = pending.get(subscription_key)
+                        if (
+                            subscription is None
+                            or subscription.get("method") != "subscriptions/listen"
+                            or subscription.get("cancelled")
+                            or subscription.get("subscription_acknowledged")
+                        ):
+                            subscription = None
+                        else:
+                            acknowledged = _subscription_acknowledgement_subset(
+                                subscription_notifications, subscription.get("subscription_filter", {})
+                            )
+                    if subscription is None or acknowledged is None:
+                        log("unrequested, duplicate or uncorrelated upstream subscription acknowledgement was suppressed")
+                        continue
+                    try:
+                        guard.enforce("mcp_response", {"subscription_acknowledgement": acknowledged})
+                    except (AgentGuardBlockedError, AgentGuardError):
+                        log("subscription acknowledgement failed response inspection and was suppressed")
+                        continue
+                    with pending_lock:
+                        current = pending.get(subscription_key)
+                        if current is not subscription or current.get("cancelled"):
+                            log("stale subscription acknowledgement was suppressed")
+                            continue
+                        current["subscription_acknowledged"] = True
+                        current["subscription_acknowledged_filter"] = acknowledged
+                    payload = raw
+                elif message.get("method") in {
+                    "notifications/tools/list_changed",
+                    "notifications/prompts/list_changed",
+                    "notifications/resources/list_changed",
+                    "notifications/resources/updated",
+                }:
+                    params = message.get("params")
+                    metadata = params.get("_meta") if isinstance(params, dict) else None
+                    subscription_id = metadata.get("io.modelcontextprotocol/subscriptionId") if isinstance(metadata, dict) else None
+                    if not _valid_request_id(subscription_id):
+                        log("upstream subscription event without a valid subscriptionId was suppressed")
+                        continue
+                    subscription_key = _id_key(subscription_id)
+                    with pending_lock:
+                        subscription = pending.get(subscription_key)
+                        if (
+                            subscription is None
+                            or subscription.get("method") != "subscriptions/listen"
+                            or subscription.get("cancelled")
+                            or not subscription.get("subscription_acknowledged")
+                        ):
+                            subscription = None
+                            acknowledged_filter = None
+                        else:
+                            acknowledged_filter = subscription.get("subscription_acknowledged_filter")
+                    if subscription is None or not isinstance(acknowledged_filter, dict):
+                        log("upstream subscription event before acknowledgement or for an unknown subscription was suppressed")
+                        continue
+                    event_method = message.get("method")
+                    if not isinstance(event_method, str):
+                        log("malformed subscription event method was suppressed")
+                        continue
+                    resource_uri: Optional[str] = None
+                    event_key = {
+                        "notifications/tools/list_changed": "toolsListChanged",
+                        "notifications/prompts/list_changed": "promptsListChanged",
+                        "notifications/resources/list_changed": "resourcesListChanged",
+                    }.get(event_method)
+                    if event_key is not None:
+                        if acknowledged_filter.get(event_key) is not True:
+                            log("upstream subscription event outside the acknowledged filter was suppressed")
+                            continue
+                    else:
+                        resource_uri = params.get("uri") if isinstance(params, dict) else None
+                        if (
+                            not isinstance(resource_uri, str)
+                            or not _subscription_resource_matches(
+                                resource_uri, acknowledged_filter.get("resourceSubscriptions", [])
+                            )
+                        ):
+                            log("upstream resource update outside the acknowledged URI filter was suppressed")
+                            continue
+                        resource_decision = policy_engine.evaluate_resource(resource_uri)
+                        if not resource_decision.allowed:
+                            try:
+                                _record_policy_decision(
+                                    root, guard.agent_id, guard.session_id, selected_profile_name,
+                                    resource_uri, "deny", resource_decision.reason,
+                                )
+                            except AgentGuardError:
+                                pass
+                            log("upstream resource update denied by the active resource profile")
+                            continue
+                    inspection_view = {
+                        key: value for key, value in params.items() if key != "_meta"
+                    } if isinstance(params, dict) else {}
+                    try:
+                        guard.enforce("mcp_response", {"subscription_event": event_method, "params": inspection_view})
+                    except (AgentGuardBlockedError, AgentGuardError):
+                        log("unsafe or unverifiable upstream subscription event was suppressed")
+                        continue
+                    if event_method == "notifications/resources/updated":
+                        if not isinstance(resource_uri, str):
+                            log("resource update had no validated URI and was suppressed")
+                            continue
+                        try:
+                            _record_policy_decision(
+                                root, guard.agent_id, guard.session_id, selected_profile_name,
+                                resource_uri, "allow", "profile_allow",
+                            )
+                        except AgentGuardError:
+                            log("resource update allowed by profile but policy receipt failed; event was suppressed")
+                            continue
+                    with pending_lock:
+                        current = pending.get(subscription_key)
+                        if current is not subscription or current.get("cancelled") or not current.get("subscription_acknowledged"):
+                            log("stale subscription event was suppressed")
+                            continue
+                    payload = raw
                 elif message.get("method") == "notifications/progress" and client_era == "legacy":
                     # Legacy MCP peers may exchange progress in either direction.
                     # Keep the pre-v1.9 pass-through behavior for that protocol era.
@@ -1699,7 +1968,7 @@ def run_stdio_proxy(
                 "_meta": {
                     _PROTOCOL_VERSION_KEY: CURRENT_MCP_VERSION,
                     "io.modelcontextprotocol/clientCapabilities": {},
-                    "io.modelcontextprotocol/clientInfo": {"name": "ForgottenVaultKeys", "version": "1.16.0"},
+                    "io.modelcontextprotocol/clientInfo": {"name": "ForgottenVaultKeys", "version": "1.17.0"},
                 },
             },
         }
@@ -1775,6 +2044,8 @@ def run_stdio_proxy(
     stderr_thread.start()
     try:
         upstream_versions = startup_probe()
+        if require_current_mcp_peer and CURRENT_MCP_VERSION not in upstream_versions:
+            raise MCPProxyError("Streamable HTTP requires an upstream peer that advertises MCP 2026-07-28")
     except (MCPProxyError, BrokenPipeError, OSError, ValueError) as exc:
         log("upstream protocol discovery failed: {0}".format(str(exc)))
         stopped.set()
@@ -1827,7 +2098,7 @@ def run_stdio_proxy(
             metadata: Dict[str, Any] = {
                 "io.modelcontextprotocol/protocolVersion": TOOL_DESCRIPTOR_PROTOCOL_VERSION,
                 "io.modelcontextprotocol/clientCapabilities": {},
-                "io.modelcontextprotocol/clientInfo": {"name": "ForgottenVaultKeys", "version": "1.16.0"},
+                "io.modelcontextprotocol/clientInfo": {"name": "ForgottenVaultKeys", "version": "1.17.0"},
             }
             params: Dict[str, Any] = {"_meta": metadata}
             if cursor is not None:
@@ -1920,6 +2191,29 @@ def run_stdio_proxy(
             if fatal.is_set():
                 exit_status = 2
                 break
+            if cancel_event is not None and cancel_event.is_set():
+                with pending_lock:
+                    active_subscriptions = [
+                        (key, item) for key, item in pending.items()
+                        if item.get("method") == "subscriptions/listen" and not item.get("cancelled")
+                    ]
+                    for _, item in active_subscriptions:
+                        item["cancelled"] = True
+                        item["cancel_reason"] = "transport_disconnect"
+                        item["cancelled_at"] = time.monotonic()
+                for _key, item in active_subscriptions:
+                    cancellation = {
+                        "jsonrpc": "2.0",
+                        "method": "notifications/cancelled",
+                        "params": {"requestId": item.get("request_id"), "reason": "FVK downstream transport disconnected"},
+                    }
+                    try:
+                        _write_process_input(upstream_stdin, _encode_message(cancellation))
+                    except (BrokenPipeError, OSError, ValueError):
+                        pass
+                exit_status = 130
+                log("MCP request cancelled because the downstream transport disconnected")
+                break
             now = time.monotonic()
             expired_requests: List[Dict[str, Any]] = []
             with pending_lock:
@@ -1969,11 +2263,24 @@ def run_stdio_proxy(
                 log("MCP request exceeded its configured timeout and was cancelled")
             if upstream_done.is_set():
                 break
+            if keep_upstream_stdin_open and client_eof.is_set() and client_queue.empty():
+                with pending_lock:
+                    active_subscription = any(
+                        request.get("method") == "subscriptions/listen" and not request.get("cancelled")
+                        for request in pending.values()
+                    )
+                # This HTTP worker owns exactly one request. Once its subscription
+                # has produced a terminal response (or local authorization denied
+                # it), close upstream stdin so the isolated stdio process can exit.
+                if not active_subscription:
+                    break
             try:
                 item = client_queue.get(timeout=0.1)
             except queue.Empty:
                 if process.poll() is not None and upstream_done.is_set():
                     break
+                if keep_upstream_stdin_open and client_eof.is_set():
+                    continue
                 continue
             if isinstance(item, MCPProxyError):
                 fatal_messages.put(str(item))
@@ -1981,6 +2288,8 @@ def run_stdio_proxy(
                 exit_status = 2
                 break
             if item == b"":
+                if keep_upstream_stdin_open:
+                    continue
                 break
             try:
                 message = _parse_message(item, "client")
@@ -2349,6 +2658,100 @@ def run_stdio_proxy(
                     pending_record["action_receipt_id"] = action_receipt_id
                 with pending_lock:
                     pending[request_key] = pending_record
+            elif method == "subscriptions/listen":
+                if legacy_peer:
+                    _write_all(
+                        output_stream,
+                        _encode_message(_json_rpc_error(
+                            request_id, -32002,
+                            "subscriptions/listen requires MCP 2026-07-28 per-request metadata and is unavailable to legacy clients.",
+                        )),
+                        output_lock,
+                    )
+                    continue
+                if request_key is None:
+                    raise MCPProxyError("subscriptions/listen request ID tracking error")
+                params = message.get("params")
+                if not isinstance(params, dict):
+                    _write_all(output_stream, _encode_message(_json_rpc_error(request_id, -32602, "Invalid subscription parameters.")), output_lock)
+                    continue
+                try:
+                    notification_filter = _validate_subscription_filter(params.get("notifications"))
+                    subscription_target = subscription_capability_target(notification_filter)
+                    subscription_arguments = {"filter_sha256": subscription_target.split(":", 1)[1]}
+                    guard.enforce(
+                        "mcp_request",
+                        _scan_result_payload({"method": method, "notifications": notification_filter}),
+                    )
+                    target_decision = policy_engine.evaluate_tool("subscriptions/listen")
+                    if not target_decision.allowed:
+                        raise CapabilityLeaseError("profile does not allow subscriptions/listen")
+                    for resource_uri in notification_filter.get("resourceSubscriptions", []):
+                        resource_decision = policy_engine.evaluate_resource(resource_uri)
+                        if not resource_decision.allowed:
+                            raise CapabilityLeaseError("subscription resource URI is not allowed by the active profile")
+                except AgentGuardBlockedError:
+                    try:
+                        _record_policy_decision(
+                            root, guard.agent_id, guard.session_id, selected_profile_name,
+                            "subscriptions/listen", "deny", "agent_guard_block",
+                        )
+                    except AgentGuardError:
+                        pass
+                    _write_all(output_stream, _encode_message(_json_rpc_error(request_id, -32001, "FVK blocked this subscription filter.")), output_lock)
+                    continue
+                except (AgentGuardError, MCPProxyError, CapabilityLeaseError, KeyError, TypeError, ValueError):
+                    _write_all(output_stream, _encode_message(_json_rpc_error(request_id, -32001, "FVK could not validate the subscription filter and policy.")), output_lock)
+                    continue
+                capability_allowed, capability_reservation_fd, capability_report = _authorize_capability(
+                    method, subscription_target, subscription_arguments, _approval_request_context(params)
+                )
+                if not capability_allowed:
+                    try:
+                        _record_policy_decision(
+                            root, guard.agent_id, guard.session_id, selected_profile_name,
+                            "subscriptions/listen", "deny", "capability_lease_deny",
+                        )
+                    except AgentGuardError:
+                        pass
+                    _write_all(output_stream, _encode_message(_json_rpc_error(request_id, -32001, "FVK capability lease denied this subscription filter.")), output_lock)
+                    continue
+                try:
+                    _record_policy_decision(
+                        root, guard.agent_id, guard.session_id, selected_profile_name,
+                        "subscriptions/listen", "allow", "profile_allow",
+                    )
+                except AgentGuardError:
+                    _release_capability_reservation(capability_reservation_fd)
+                    capability_reservation_fd = None
+                    _write_all(output_stream, _encode_message(_json_rpc_error(request_id, -32001, "FVK could not record the subscription policy decision.")), output_lock)
+                    continue
+                try:
+                    action_receipt_id = _record_action_intent(
+                        method, subscription_target, params,
+                        target_decision,
+                        capability_report,
+                    )
+                except ActionLedgerError:
+                    _release_capability_reservation(capability_reservation_fd)
+                    capability_reservation_fd = None
+                    _write_all(output_stream, _encode_message(_json_rpc_error(request_id, -32001, "FVK could not durably record this subscription intent.")), output_lock)
+                    continue
+                pending_record = {
+                    **_pending_lifecycle(message),
+                    "tools_call": False,
+                    "mcp_content_boundary": True,
+                    "policy_target": "subscriptions/listen",
+                    "modern": True,
+                    "client_capabilities": _request_client_capabilities(message),
+                    "subscription_filter": notification_filter,
+                    "subscription_acknowledged": False,
+                    "subscription_acknowledged_filter": None,
+                }
+                if action_receipt_id is not None:
+                    pending_record["action_receipt_id"] = action_receipt_id
+                with pending_lock:
+                    pending[request_key] = pending_record
             elif method in MCP_CONTENT_RESPONSE_METHODS:
                 if request_key is not None:
                     with pending_lock:
@@ -2469,23 +2872,37 @@ def run_stdio_proxy(
                         output_lock,
                     )
                     continue
-                if require_tool_descriptors:
-                    try:
-                        _, descriptor_sha256 = _probe_live_tool_descriptor(tool_name)
-                    except ToolDescriptorError as exc:
-                        log("MCP tool invocation blocked by descriptor pin enforcement: {0}".format(str(exc)[:240]))
-                        _write_all(
-                            output_stream,
-                            _encode_message(_tool_execution_error(
-                                request_id, _request_is_modern(message, legacy_peer),
-                                "FVK blocked this tool call because its upstream descriptor is unpinned, revoked or has drifted. Operator review and re-pin are required.",
-                            )),
-                            output_lock,
+
+                def verify_live_descriptor_before_reservation(tool_name: str = tool_name) -> None:
+                    nonlocal descriptor_sha256
+                    if not require_tool_descriptors:
+                        return
+                    _, live_digest = _probe_live_tool_descriptor(tool_name)
+                    if (
+                        expected_descriptor_sha256 is not None
+                        and live_digest != expected_descriptor_sha256
+                    ):
+                        raise ToolDescriptorError(
+                            "pinned descriptor changed after HTTP Mcp-Param header validation"
                         )
-                        continue
-                capability_allowed, capability_reservation_fd, capability_report = _authorize_capability(
-                    method, tool_name, arguments, _approval_request_context(params)
-                )
+                    descriptor_sha256 = live_digest
+
+                try:
+                    capability_allowed, capability_reservation_fd, capability_report = _authorize_capability(
+                        method, tool_name, arguments, _approval_request_context(params),
+                        pre_reservation_check=(verify_live_descriptor_before_reservation if require_tool_descriptors else None),
+                    )
+                except ToolDescriptorError as exc:
+                    log("MCP tool invocation blocked by descriptor pin enforcement: {0}".format(str(exc)[:240]))
+                    _write_all(
+                        output_stream,
+                        _encode_message(_tool_execution_error(
+                            request_id, _request_is_modern(message, legacy_peer),
+                            "FVK blocked this tool call because its active descriptor changed or could not be verified. Operator review is required.",
+                        )),
+                        output_lock,
+                    )
+                    continue
                 if not capability_allowed:
                     try:
                         _record_policy_decision(
@@ -2590,6 +3007,11 @@ def run_stdio_proxy(
                 _release_capability_reservation(capability_reservation_fd)
                 capability_reservation_fd = None
 
+        # Each Streamable HTTP worker owns exactly one request. The main loop only
+        # exits while there is no active subscription, after a terminal upstream
+        # response, cancellation, or a fatal condition. In every case close stdin
+        # so the isolated upstream process can finish; an active listen remains in
+        # the loop until its terminal response or disconnect cancellation arrives.
         try:
             upstream_stdin.close()
         except OSError:

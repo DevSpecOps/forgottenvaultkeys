@@ -47,7 +47,7 @@ default_profile = "trusted"
 
 [agent_guard.profiles.trusted]
 agents = ["codex"]
-allow_tools = ["read_file", "list_files", "delete_file"]
+allow_tools = ["read_file", "list_files", "delete_file", "subscriptions/listen"]
 deny_tools = []
 allow_resources = ["file:///workspace/docs/*"]
 deny_resources = []
@@ -652,6 +652,95 @@ class CapabilityLeaseStoreTests(unittest.TestCase):
         state = json.loads((context.state_dir / (issued["lease_id"] + ".json")).read_text(encoding="utf-8"))
         self.assertEqual(state["uses"], 1)
 
+    def test_streamable_http_transport_is_bound_to_the_operator_approval_digest(self):
+        from fvk.approval import ApprovalGrant
+        from fvk.capability_leases import _invocation_digest
+
+        issued = self._issue(_spec(self.agent_uid, approval="required", max_uses=2))
+        context, chain = self._budget_context(issued, max_uses=2, approval="required")
+        now = issued["issued_at"] + 2
+        captured = []
+
+        class HTTPApprovalProvider:
+            provider_id = "test.http-approval-provider.v1"
+
+            def request_approval(self, invocation):
+                captured.append(dict(invocation))
+                return ApprovalGrant(
+                    request_id="9" * 32,
+                    request_sha256="8" * 64,
+                    invocation_sha256=_invocation_digest(invocation),
+                    nonce="7" * 64,
+                    approver_uid=context.owner_uid,
+                    decided_at=now - 1,
+                    expires_at=issued["expires_at"],
+                )
+
+        with self._authorization_mocks(context, chain):
+            report = authorize_capability_invocation(
+                context,
+                "tools/call",
+                "read_file",
+                {"path": "/workspace/docs/http-approved.md"},
+                now=now,
+                approval_provider=HTTPApprovalProvider(),
+                request_context={"name": "read_file", "arguments": {"path": "/workspace/docs/http-approved.md"}},
+                transport="mcp-streamable-http",
+            )
+        self.assertTrue(report["allowed"])
+        self.assertTrue(report["approval_required"])
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(captured[0]["transport"], "mcp-streamable-http")
+        self.assertEqual(captured[0]["approval_provider_id"], "test.http-approval-provider.v1")
+        self.assertEqual(report["approver_uid"], context.owner_uid)
+        state = json.loads((context.state_dir / (issued["lease_id"] + ".json")).read_text(encoding="utf-8"))
+        self.assertEqual(state["uses"], 1)
+
+    def test_pre_reservation_guard_runs_after_approval_but_before_use_budget(self):
+        from fvk.approval import ApprovalGrant
+        from fvk.capability_leases import _invocation_digest
+
+        issued = self._issue(_spec(self.agent_uid, approval="required", max_uses=2))
+        context, _chain = self._budget_context(issued, max_uses=2, approval="required")
+        now = issued["issued_at"] + 2
+        sequence = []
+
+        class ApprovalProvider:
+            provider_id = "test.pre-reservation-provider.v1"
+
+            def request_approval(self, invocation):
+                sequence.append("operator-approved")
+                return ApprovalGrant(
+                    request_id="6" * 32,
+                    request_sha256="5" * 64,
+                    invocation_sha256=_invocation_digest(invocation),
+                    nonce="4" * 64,
+                    approver_uid=context.owner_uid,
+                    decided_at=now - 1,
+                    expires_at=issued["expires_at"],
+                )
+
+        def fail_descriptor_guard():
+            sequence.append("descriptor-revalidated")
+            raise CapabilityLeaseDenied("pinned descriptor changed during operator approval")
+
+        state_path = context.state_dir / (issued["lease_id"] + ".json")
+        with self._authorization_mocks(context, _chain):
+            with self.assertRaisesRegex(CapabilityLeaseDenied, "descriptor changed"):
+                authorize_capability_invocation(
+                    context,
+                    "tools/call",
+                    "read_file",
+                    {"path": "/workspace/docs/guarded.md"},
+                    now=now,
+                    approval_provider=ApprovalProvider(),
+                    request_context={"name": "read_file", "arguments": {"path": "/workspace/docs/guarded.md"}},
+                    transport="mcp-streamable-http",
+                    pre_reservation_check=fail_descriptor_guard,
+                )
+        self.assertEqual(sequence, ["operator-approved", "descriptor-revalidated"])
+        self.assertFalse(state_path.exists(), "descriptor failure must happen before any capability use budget is reserved")
+
     def test_approval_challenge_expiry_after_provider_return_fails_before_budget(self):
         from fvk.approval import ApprovalGrant
         from fvk.capability_leases import _invocation_digest
@@ -1175,7 +1264,7 @@ class CapabilityLeaseStoreTests(unittest.TestCase):
         base_meta = {
             "io.modelcontextprotocol/protocolVersion": "2026-07-28",
             "io.modelcontextprotocol/clientCapabilities": {},
-            "io.modelcontextprotocol/clientInfo": {"name": "FVK-capability-test", "version": "1.16.0"},
+            "io.modelcontextprotocol/clientInfo": {"name": "FVK-capability-test", "version": "1.17.0"},
         }
         requests = [
             {"jsonrpc": "2.0", "id": 71, "method": "tools/call", "params": {"_meta": base_meta, "name": "read_file", "arguments": {"path": "/workspace/docs/readme.md"}}},
@@ -1252,7 +1341,7 @@ class CapabilityLeaseStoreTests(unittest.TestCase):
         base_meta = {
             "io.modelcontextprotocol/protocolVersion": "2026-07-28",
             "io.modelcontextprotocol/clientCapabilities": {},
-            "io.modelcontextprotocol/clientInfo": {"name": "FVK-action-receipt-test", "version": "1.16.0"},
+            "io.modelcontextprotocol/clientInfo": {"name": "FVK-action-receipt-test", "version": "1.17.0"},
         }
         request = {
             "jsonrpc": "2.0", "id": 81, "method": "tools/call",
@@ -1357,7 +1446,7 @@ class CapabilityLeaseStoreTests(unittest.TestCase):
         receipt_trace = self.base / "descriptor-receipt.jsonl"
         marker = self.base / "descriptor-pinned-call.txt"
 
-        def run_one(observed_descriptor, request_id, marker_path, legacy=False):
+        def run_one(observed_descriptor, request_id, marker_path, legacy=False, expected_descriptor_sha256=None):
             unpinned_descriptor = {
                 "name": "list_files", "description": "List files in the workspace.",
                 "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
@@ -1386,7 +1475,7 @@ class CapabilityLeaseStoreTests(unittest.TestCase):
             meta = {
                 "io.modelcontextprotocol/protocolVersion": "2026-07-28",
                 "io.modelcontextprotocol/clientCapabilities": {},
-                "io.modelcontextprotocol/clientInfo": {"name": "FVK-descriptor-pin-test", "version": "1.16.0"},
+                "io.modelcontextprotocol/clientInfo": {"name": "FVK-descriptor-pin-test", "version": "1.17.0"},
             }
             request = {
                 "jsonrpc": "2.0", "id": request_id, "method": "tools/call",
@@ -1472,6 +1561,7 @@ class CapabilityLeaseStoreTests(unittest.TestCase):
                                     action_ledger_socket=self.base / "operator-action-ledger.sock",
                                     tool_descriptor_store=descriptor_store,
                                     require_tool_descriptors=True,
+                                    expected_descriptor_sha256=expected_descriptor_sha256,
                                 )
             return status, output.getvalue(), errors.getvalue()
 
@@ -1501,9 +1591,36 @@ class CapabilityLeaseStoreTests(unittest.TestCase):
         self.assertEqual(drift_listing["result"]["tools"], [], "drifted and unpinned tools must be hidden from tools/list")
         drift_response = next(item for item in drift_responses if item["id"] == 182)
         self.assertTrue(drift_response["result"]["isError"])
-        self.assertIn("unpinned", drift_response["result"]["content"][0]["text"].lower())
+        self.assertIn("descriptor changed", drift_response["result"]["content"][0]["text"].lower())
         after_intents = len([line for line in receipt_trace.read_text(encoding="utf-8").splitlines() if '"intent"' in line])
         self.assertEqual(before_intents, after_intents, "a drifted descriptor must not create an action intent")
+
+        # Simulate the HTTP race: the ingress validated Mcp-Param headers against
+        # the previous descriptor, then an operator re-pinned a new descriptor
+        # before the shared proxy performed its live catalogue refresh. Even
+        # though the upstream now matches the new active pin, the HTTP digest
+        # binding must stop the call before capability authorization or intent.
+        previous_digest = tool_descriptor_digest("workspace-files", descriptor_document)
+        with mock.patch("fvk.tool_descriptors._account_groups", side_effect=account_groups):
+            pin_tool_descriptor(
+                descriptor_store, self.project, "workspace-files", drifted,
+                "Re-reviewed changed descriptor during HTTP request fixture",
+            )
+        repin_marker = self.base / "descriptor-repin-race-call.txt"
+        repin_before_intents = len([line for line in receipt_trace.read_text(encoding="utf-8").splitlines() if '"intent"' in line])
+        repin_status, repin_output, repin_errors = run_one(
+            drifted, 183, repin_marker, expected_descriptor_sha256=previous_digest,
+        )
+        self.assertEqual(repin_status, 0, repin_errors)
+        self.assertFalse(repin_marker.exists(), "a descriptor re-pin after HTTP header validation must block the upstream call")
+        repin_response = next(
+            item for item in [json.loads(line) for line in repin_output.decode("utf-8").splitlines()]
+            if item.get("id") == 183
+        )
+        self.assertTrue(repin_response["result"]["isError"])
+        self.assertIn("descriptor changed", repin_response["result"]["content"][0]["text"].lower())
+        repin_after_intents = len([line for line in receipt_trace.read_text(encoding="utf-8").splitlines() if '"intent"' in line])
+        self.assertEqual(repin_before_intents, repin_after_intents)
 
         legacy_marker = self.base / "descriptor-legacy-call.txt"
         upstream_events_before = len(upstream_trace.read_text(encoding="utf-8").splitlines())
@@ -1523,6 +1640,157 @@ class CapabilityLeaseStoreTests(unittest.TestCase):
         after_legacy_intents = len([line for line in receipt_trace.read_text(encoding="utf-8").splitlines() if '"intent"' in line])
         self.assertEqual(after_intents, after_legacy_intents, "legacy clients must be rejected before action intent")
         self.assertTrue(store_report["created"])
+
+    def test_subscriptions_listen_requires_exact_capability_filter_and_acknowledges_before_events(self):
+        from fvk.capability_leases import subscription_capability_target, subscription_filter_digest
+        from fvk.mcp_proxy import run_stdio_proxy
+
+        notification_filter = {"toolsListChanged": True}
+        filter_digest = subscription_filter_digest(notification_filter)
+        capability_target = subscription_capability_target(notification_filter)
+        allowed_action = {
+            "method": "subscriptions/listen",
+            "target": capability_target,
+            "constraints": {
+                "allowed_keys": ["filter_sha256"],
+                "required_keys": ["filter_sha256"],
+                "properties": {"filter_sha256": {"op": "equals", "value": filter_digest}},
+            },
+        }
+        issued = self._issue(_spec(self.agent_uid, max_uses=2, actions=[allowed_action]))
+        runtime_uid = os.geteuid() + 3301 if os.geteuid() != 3301 else 3302
+        state_dir = self.base / "gateway-runtime-subscription-state"
+        state_dir.mkdir(mode=0o700)
+        os.chown(state_dir, runtime_uid, os.getegid())
+        state_dir.chmod(0o700)
+        trace = self.base / "subscription-receipt-trace.jsonl"
+        upstream = "\n".join([
+            "import json,sys",
+            "for line in sys.stdin:",
+            " m=json.loads(line); method=m.get('method')",
+            " if method == 'server/discover':",
+            "  result={'resultType':'complete','supportedVersions':['2026-07-28'],'capabilities':{},'ttlMs':30000,'cacheScope':'private'}",
+            "  print(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':result}),flush=True)",
+            " elif method == 'subscriptions/listen':",
+            "  sid=m['id']",
+            "  before={'jsonrpc':'2.0','method':'notifications/tools/list_changed','params':{'_meta':{'io.modelcontextprotocol/subscriptionId':sid},'phase':'before-ack'}}",
+            "  print(json.dumps(before),flush=True)",
+            "  ack={'jsonrpc':'2.0','method':'notifications/subscriptions/acknowledged','params':{'notifications':{'toolsListChanged':True},'_meta':{'io.modelcontextprotocol/subscriptionId':sid}}}",
+            "  print(json.dumps(ack),flush=True)",
+            "  allowed={'jsonrpc':'2.0','method':'notifications/tools/list_changed','params':{'_meta':{'io.modelcontextprotocol/subscriptionId':sid},'phase':'after-ack'}}",
+            "  print(json.dumps(allowed),flush=True)",
+            "  denied={'jsonrpc':'2.0','method':'notifications/resources/list_changed','params':{'_meta':{'io.modelcontextprotocol/subscriptionId':sid}}}",
+            "  print(json.dumps(denied),flush=True)",
+            "  wrong={'jsonrpc':'2.0','method':'notifications/tools/list_changed','params':{'_meta':{'io.modelcontextprotocol/subscriptionId':'other-subscription'}}}",
+            "  print(json.dumps(wrong),flush=True)",
+            "  result={'resultType':'complete','_meta':{'io.modelcontextprotocol/subscriptionId':sid}}",
+            "  print(json.dumps({'jsonrpc':'2.0','id':sid,'result':result}),flush=True)",
+            # Deliberately keep the stdio process alive after the terminal response.
+            # The one-request gateway must close upstream stdin to finish the HTTP stream.
+        ]) + "\n"
+        meta = {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {"name": "FVK-subscription-test", "version": "1.17.0"},
+        }
+        request = {
+            "jsonrpc": "2.0", "id": 191, "method": "subscriptions/listen",
+            "params": {"_meta": meta, "notifications": notification_filter},
+        }
+        wire = (json.dumps(request, separators=(",", ":")) + "\n").encode("utf-8")
+
+        class FakeActionLedgerClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def verify_peer(self):
+                return None
+
+            def record_intent(self, action_id, metadata, request_payload):
+                with trace.open("a", encoding="utf-8") as handle:
+                    handle.write(json.dumps({"event": "intent", "method": metadata["method"], "target": capability_target}) + "\n")
+                return {"committed": True}
+
+            def record_outcome(self, action_id, outcome_class, response, latency_ms, error_category="none"):
+                with trace.open("a", encoding="utf-8") as handle:
+                    handle.write(json.dumps({"event": "outcome", "outcome_class": outcome_class}) + "\n")
+                return {"committed": True}
+
+        output = io.BytesIO()
+        errors = io.StringIO()
+        transport_cancel = threading.Event()
+        with mock.patch("fvk.capability_leases.os.geteuid", return_value=runtime_uid):
+            with mock.patch("fvk.capability_leases._assert_untrusted_uid_excluded_from_operator_groups"):
+                with mock.patch("fvk.mcp_proxy.ActionLedgerClient", FakeActionLedgerClient):
+                    with mock.patch("fvk.mcp_proxy.capability_manifest_digest", return_value="e" * 64):
+                        status = run_stdio_proxy(
+                            [sys.executable, "-c", upstream], self.project,
+                            agent_id="codex", session_id="session-001",
+                            stdin=io.BytesIO(wire), stdout=output, stderr=errors,
+                            trusted_policy_store=self.policy_store,
+                            trusted_policy_sha256=self.policy_report["policy_sha256"],
+                            require_trusted_policy=True,
+                            capability_store=self.capability_store,
+                            capability_lease_id=issued["lease_id"],
+                            capability_state_dir=state_dir,
+                            task_id="review-task", server_id="workspace-files",
+                            agent_uid=self.agent_uid, server_uid=self.server_uid,
+                            action_ledger_socket=self.base / "operator-action-ledger.sock",
+                            keep_upstream_stdin_open=True,
+                            cancel_event=transport_cancel,
+                            action_transport="mcp-streamable-http",
+                        )
+        self.assertEqual(status, 0, errors.getvalue())
+        messages = [json.loads(line) for line in output.getvalue().decode("utf-8").splitlines()]
+        methods = [item.get("method") for item in messages]
+        self.assertEqual(
+            methods,
+            ["notifications/subscriptions/acknowledged", "notifications/tools/list_changed", None],
+        )
+        self.assertEqual(messages[1]["params"]["phase"], "after-ack")
+        self.assertEqual(messages[2]["id"], 191)
+        self.assertEqual(messages[2]["result"]["_meta"]["io.modelcontextprotocol/subscriptionId"], 191)
+        receipts = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([item["event"] for item in receipts], ["intent", "outcome"])
+        self.assertEqual(receipts[0]["method"], "subscriptions/listen")
+        self.assertEqual(receipts[0]["target"], capability_target)
+        self.assertEqual(receipts[1]["outcome_class"], "completed")
+
+        other_filter = {"promptsListChanged": True}
+        other_action = {
+            "method": "subscriptions/listen",
+            "target": subscription_capability_target(other_filter),
+            "constraints": {"allowed_keys": ["filter_sha256"], "required_keys": ["filter_sha256"],
+                            "properties": {"filter_sha256": {"op": "equals", "value": subscription_filter_digest(other_filter)}}},
+        }
+        other_lease = self._issue(_spec(self.agent_uid, actions=[other_action]))
+        denied_state = self.base / "gateway-runtime-subscription-denied"
+        denied_state.mkdir(mode=0o700)
+        os.chown(denied_state, runtime_uid, os.getegid())
+        denied_state.chmod(0o700)
+        denied_wire = json.dumps({
+            "jsonrpc": "2.0", "id": 192, "method": "subscriptions/listen",
+            "params": {"_meta": meta, "notifications": notification_filter},
+        }, separators=(",", ":")).encode("utf-8") + bytes([10])
+        denied_output = io.BytesIO()
+        denied_errors = io.StringIO()
+        with mock.patch("fvk.capability_leases.os.geteuid", return_value=runtime_uid):
+            with mock.patch("fvk.capability_leases._assert_untrusted_uid_excluded_from_operator_groups"):
+                denied_status = run_stdio_proxy(
+                    [sys.executable, "-c", upstream], self.project,
+                    agent_id="codex", session_id="session-001", stdin=io.BytesIO(denied_wire),
+                    stdout=denied_output, stderr=denied_errors,
+                    trusted_policy_store=self.policy_store,
+                    trusted_policy_sha256=self.policy_report["policy_sha256"],
+                    require_trusted_policy=True, capability_store=self.capability_store,
+                    capability_lease_id=other_lease["lease_id"], capability_state_dir=denied_state,
+                    task_id="review-task", server_id="workspace-files", agent_uid=self.agent_uid,
+                    server_uid=self.server_uid,
+                )
+        self.assertEqual(denied_status, 0, denied_errors.getvalue())
+        denied_response = json.loads(denied_output.getvalue().decode("utf-8").splitlines()[0])
+        self.assertTrue(denied_response["error"])
+        self.assertIn("capability lease", denied_response["error"]["message"].lower())
 
     def test_mcp_action_outcome_checkpoint_failure_withholds_upstream_result(self):
         from fvk.action_ledger import ActionLedgerError
@@ -1550,7 +1818,7 @@ class CapabilityLeaseStoreTests(unittest.TestCase):
         base_meta = {
             "io.modelcontextprotocol/protocolVersion": "2026-07-28",
             "io.modelcontextprotocol/clientCapabilities": {},
-            "io.modelcontextprotocol/clientInfo": {"name": "FVK-action-receipt-failure-test", "version": "1.16.0"},
+            "io.modelcontextprotocol/clientInfo": {"name": "FVK-action-receipt-failure-test", "version": "1.17.0"},
         }
         request = {"jsonrpc": "2.0", "id": 82, "method": "tools/call", "params": {"_meta": base_meta, "name": "read_file", "arguments": {"path": "/workspace/docs/readme.md"}}}
         wire = (json.dumps(request, separators=(",", ":")) + "\n").encode("utf-8")
@@ -1629,7 +1897,7 @@ class CapabilityLeaseStoreTests(unittest.TestCase):
         meta = {
             "io.modelcontextprotocol/protocolVersion": "2026-07-28",
             "io.modelcontextprotocol/clientCapabilities": {},
-            "io.modelcontextprotocol/clientInfo": {"name": "FVK-approval-test", "version": "1.16.0"},
+            "io.modelcontextprotocol/clientInfo": {"name": "FVK-approval-test", "version": "1.17.0"},
             "progress" + "T" + "oken": "request-only-correlation",
         }
         params = {
@@ -1781,7 +2049,7 @@ class CapabilityLeaseStoreTests(unittest.TestCase):
                         "_meta": {
                             "io.modelcontextprotocol/protocolVersion": "2026-07-28",
                             "io.modelcontextprotocol/clientCapabilities": {},
-                            "io.modelcontextprotocol/clientInfo": {"name": "FVK-approval-test", "version": "1.16.0"},
+                            "io.modelcontextprotocol/clientInfo": {"name": "FVK-approval-test", "version": "1.17.0"},
                         },
                         "name": "read_file",
                         "arguments": {"path": "/workspace/docs/approval-review.md"},
