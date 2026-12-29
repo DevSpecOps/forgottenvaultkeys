@@ -1910,7 +1910,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         trust_verify.add_argument("--json", action="store_true")
 
         v2_parser = policy_commands.add_parser(
-            "v2", help="Validate, compile, verify, explain and test exact-match fvk.policy.v2 documents."
+            "v2", help="Validate, compile, verify, explain, test and trust fvk.policy.v2 documents."
         )
         v2_commands = v2_parser.add_subparsers(dest="v2_command")
         v2_validate = v2_commands.add_parser("validate", help="Semantically validate a source v2 policy without writing it.")
@@ -1937,6 +1937,31 @@ def main(argv: Optional[List[str]] = None) -> None:
         v2_test.add_argument("fixture_set", type=Path)
         v2_test.add_argument("--json", action="store_true")
 
+        v2_trust = v2_commands.add_parser(
+            "trust", help="Install and verify an immutable Linux operator-owned compiled-policy trust root."
+        )
+        v2_trust_commands = v2_trust.add_subparsers(dest="v2_trust_command")
+        v2_trust_install = v2_trust_commands.add_parser(
+            "install", help="Install a compiled policy into a new immutable store; never overwrites."
+        )
+        v2_trust_install.add_argument("--compiled", type=Path, required=True)
+        v2_trust_install.add_argument("--store", type=Path, required=True)
+        v2_trust_install.add_argument("--root", type=Path, required=True, help="Agent-writable project root; trust store must be outside it")
+        v2_trust_install.add_argument("--expected-policy-digest", required=True, help="Independent semantic policy SHA-256 pin")
+        v2_trust_install.add_argument("--agent-uid", type=int, required=True, help="Trusted launcher-configured agent UID; must differ from operator and gateway")
+        v2_trust_install.add_argument("--owner-uid", type=int, help="Non-root operator owner UID; root bootstrap must specify this explicitly")
+        v2_trust_install.add_argument("--operator-gid", type=int, help="Operator/gateway read group; defaults to the store parent's group")
+        v2_trust_install.add_argument("--json", action="store_true")
+        v2_trust_verify = v2_trust_commands.add_parser(
+            "verify", help="Verify filesystem boundary, exact store pin and semantic policy pin as a non-root Linux runtime."
+        )
+        v2_trust_verify.add_argument("--store", type=Path, required=True)
+        v2_trust_verify.add_argument("--root", type=Path, required=True)
+        v2_trust_verify.add_argument("--expected-policy-digest", required=True)
+        v2_trust_verify.add_argument("--expected-store-digest", required=True, help="Independent SHA-256 of exact canonical trust manifest bytes")
+        v2_trust_verify.add_argument("--agent-uid", type=int, required=True, help="Trusted launcher-configured agent UID")
+        v2_trust_verify.add_argument("--json", action="store_true")
+
         policy_args = policy_parser.parse_args(arguments[1:])
         if policy_args.policy_command is None:
             policy_parser.error("choose a command: audit, migrate, validate, test, explain, trust or v2")
@@ -1956,8 +1981,34 @@ def main(argv: Optional[List[str]] = None) -> None:
             try:
                 require_v2_runtime()
                 if policy_args.v2_command is None:
-                    v2_parser.error("choose a v2 command: validate, compile, verify, explain or test")
-                if policy_args.v2_command == "validate":
+                    v2_parser.error("choose a v2 command: validate, compile, verify, explain, test or trust")
+                if policy_args.v2_command == "trust":
+                    from fvk.policy_trust_v2 import (
+                        install_policy_trust_store_v2,
+                        verify_policy_trust_store_v2,
+                    )
+                    if policy_args.v2_trust_command is None:
+                        v2_trust.error("choose a trust command: install or verify")
+                    if policy_args.v2_trust_command == "install":
+                        report = install_policy_trust_store_v2(
+                            policy_args.compiled,
+                            policy_args.store,
+                            policy_args.root,
+                            policy_args.expected_policy_digest,
+                            agent_uid=policy_args.agent_uid,
+                            owner_uid=policy_args.owner_uid,
+                            operator_gid=policy_args.operator_gid,
+                        )
+                    else:
+                        report = verify_policy_trust_store_v2(
+                            policy_args.store,
+                            policy_args.root,
+                            policy_args.expected_policy_digest,
+                            policy_args.expected_store_digest,
+                            policy_args.agent_uid,
+                        )
+                    exit_code = 0
+                elif policy_args.v2_command == "validate":
                     policy, _source_bytes = load_policy_file(policy_args.source_policy)
                     report = {
                         "schema": "fvk.policy-validation.v2",
@@ -2019,6 +2070,18 @@ def main(argv: Optional[List[str]] = None) -> None:
                 print("[FVK POLICY V2] verified: {policy_id} revision={revision}".format(**report))
                 print("  Semantic digest: {0}".format(report["policy_sha256"]))
                 print("  Source bytes independently checked: {0}".format(report["source_bytes_verified"]))
+            elif policy_args.v2_command == "trust":
+                print("[FVK POLICY V2 TRUST] {status}: policy={policy_id} revision={revision}".format(
+                    status="installed" if report.get("created") else "verified", **report
+                ))
+                print("  Semantic policy pin: {0}".format(report["policy_sha256"]))
+                print("  Store manifest pin: {0}".format(report["store_sha256"]))
+                print("  Owner/group/agent UID: {0}/{1}/{2}; strict={3}".format(
+                    report["owner_uid"], report["owner_gid"], report["agent_uid"],
+                    report.get("strict", "install-only"),
+                ))
+                if report.get("next_step"):
+                    print("  {0}".format(report["next_step"]))
             elif policy_args.v2_command == "test":
                 print("[FVK POLICY V2 TEST] {passed}/{test_count} passed; {failed} failed".format(**report))
                 for result in report["results"]:

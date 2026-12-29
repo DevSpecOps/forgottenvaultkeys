@@ -86,6 +86,8 @@ with ZipFile(wheel) as archive:
     assert "fvk/migration.py" in archive.namelist()
     assert "fvk/remediation.py" in archive.namelist()
     assert "fvk/policy_v2.py" in archive.namelist()
+    assert "fvk/policy_trust_v2.py" in archive.namelist()
+    assert "fvk/schemas/fvk.policy-trust-manifest.v2.schema.json" in archive.namelist()
     assert "fvk/schemas/fvk.policy.v2.schema.json" in archive.namelist()
     assert "fvk/schemas/fvk.compiled-policy.v2.schema.json" in archive.namelist()
     assert "fvk/schemas/fvk.policy-tests.v2.schema.json" in archive.namelist()
@@ -212,11 +214,12 @@ for python_version in 3.9 3.13; do
   if [[ "$python_version" == "3.13" ]]; then
     printf 'Installed-wheel policy-v2 CLI smoke (%s)\n' "$python_version"
     "$environment/bin/fvk" policy v2 --help > "$TMP_ROOT/policy-v2-help-$python_tag.txt"
-    for v2_command in validate compile verify explain test; do
+    for v2_command in validate compile verify explain test trust; do
       grep -q "$v2_command" "$TMP_ROOT/policy-v2-help-$python_tag.txt"
     done
     "$environment/bin/python" - <<'PYV2'
 import json
+import os
 import subprocess
 import tempfile
 from pathlib import Path
@@ -273,6 +276,64 @@ with tempfile.TemporaryDirectory() as directory:
     assert fixture_report["success"] and fixture_report["passed"] == 1
     assert fixture_report["execution_performed"] is False
 print("Installed-wheel policy-v2 validate/compile/verify/test CLI/API smoke: PASS")
+
+# The operator-owned v2 trust store is immutable, Linux-only, and requires
+# both launcher pins. The CLI verify path is exercised with a non-root identity
+# fixture while this isolated wheel smoke provisions the dedicated operator UID.
+from contextlib import redirect_stdout
+from io import StringIO
+from unittest import mock
+from fvk.scanner import main as fvk_main
+from fvk.policy_trust_v2 import load_policy_trust_store_v2
+
+with tempfile.TemporaryDirectory(dir=str(Path.home())) as trust_temp:
+    trust_root = Path(trust_temp)
+    project = trust_root / "agent-project"
+    operator_parent = trust_root / "operator-store"
+    project.mkdir(mode=0o700)
+    operator_parent.mkdir(mode=0o750)
+    source = project / "policy.json"
+    compiled = project / "compiled-policy.json"
+    source.write_text(json.dumps(policy), encoding="utf-8")
+    compile_result = subprocess.run(
+        [str(cli), "policy", "v2", "compile", str(source), "--out", str(compiled), "--json"],
+        check=True, capture_output=True, text=True,
+    )
+    policy_pin = json.loads(compile_result.stdout)["policy_sha256"]
+    if os.geteuid() == 0:
+        owner_uid, operator_gid, runtime_uid, agent_uid = 65534, 65534, 65533, 1
+    else:
+        owner_uid, operator_gid = os.geteuid(), operator_parent.stat().st_gid
+        runtime_uid = 60001 if owner_uid != 60001 and operator_parent.stat().st_uid != 60001 else 60002
+        import pwd
+        agent_uid = next(
+            account.pw_uid for account in pwd.getpwall()
+            if account.pw_uid > 0 and account.pw_uid not in {owner_uid, runtime_uid}
+            and operator_gid not in os.getgrouplist(account.pw_name, account.pw_gid)
+        )
+    store = operator_parent / "revision-1"
+    installed = subprocess.run(
+        [str(cli), "policy", "v2", "trust", "install", "--compiled", str(compiled),
+         "--store", str(store), "--root", str(project), "--expected-policy-digest", policy_pin,
+         "--agent-uid", str(agent_uid), "--owner-uid", str(owner_uid), "--operator-gid", str(operator_gid), "--json"],
+        check=True, capture_output=True, text=True,
+    )
+    store_pin = json.loads(installed.stdout)["store_sha256"]
+    verify_stdout = StringIO()
+    try:
+        with mock.patch("fvk.policy_trust_v2.os.geteuid", return_value=runtime_uid):
+            with redirect_stdout(verify_stdout):
+                fvk_main(["policy", "v2", "trust", "verify", "--store", str(store),
+                          "--root", str(project), "--expected-policy-digest", policy_pin,
+                          "--expected-store-digest", store_pin, "--agent-uid", str(agent_uid), "--json"])
+    except SystemExit as exit_error:
+        assert exit_error.code == 0, exit_error.code
+    verify_report = json.loads(verify_stdout.getvalue())
+    assert verify_report["valid"] and verify_report["strict"]
+    with mock.patch("fvk.policy_trust_v2.os.geteuid", return_value=runtime_uid):
+        loaded, load_report = load_policy_trust_store_v2(store, project, policy_pin, store_pin, agent_uid)
+    assert loaded["policy_id"] == policy["policy_id"] and load_report["valid"]
+print("Installed-wheel v2 trust-root install/verify/load with independent pins: PASS")
 PYV2
   fi
   printf 'Installed-wheel repository self-scan (%s)\n' "$python_version"
@@ -356,6 +417,7 @@ for schema_name in (
     "fvk.policy.v2.schema.json",
     "fvk.compiled-policy.v2.schema.json",
     "fvk.policy-tests.v2.schema.json",
+    "fvk.policy-trust-manifest.v2.schema.json",
 ):
     schema_document = json.loads((Path(fvk.__file__).parent / "schemas" / schema_name).read_text(encoding="utf-8"))
     assert schema_document["$schema"].endswith("2020-12" + "/schema")

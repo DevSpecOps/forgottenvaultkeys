@@ -2,7 +2,7 @@
 
 - **Contract:** `fvk.policy.v2` source document and `fvk.compiled-policy.v2` compilation envelope.
 - **Decision:** accepted architecture baseline on 2026-12-29; implementation and wire compatibility are not yet complete.
-- **Schemas:** [source policy](schemas/fvk.policy.v2.schema.json), [compiled policy](schemas/fvk.compiled-policy.v2.schema.json), and [digest-bound test suite](schemas/fvk.policy-tests.v2.schema.json), all JSON Schema Draft 2020-12.
+- **Schemas:** [source policy](schemas/fvk.policy.v2.schema.json), [compiled policy](schemas/fvk.compiled-policy.v2.schema.json), [digest-bound test suite](schemas/fvk.policy-tests.v2.schema.json), and [immutable trust-store manifest](schemas/fvk.policy-trust-manifest.v2.schema.json), all JSON Schema Draft 2020-12.
 - **Related:** [RFC 0001](rfcs/0001-agent-security-gateway-v2.md), [ADR 0009](architecture/adr/0009-versioned-v2-policy-contract.md), [Pre-RC closure ADR](architecture/adr/0008-v2-pre-rc-security-closure.md).
 
 ## Separation of concerns
@@ -40,8 +40,31 @@ The initial source-tree implementation is available under the separate v2 comman
 - `fvk policy v2 verify <compiled.json> --expected-digest <digest>` independently validates the compiled policy, recomputes its semantic digest and compares it with the operator-supplied pin.
 - `fvk policy v2 explain <policy.json> --principal <id> --server <id> --method <method> --target <exact-target> [--arguments-file <json>]` evaluates one local fixture and returns stable reason/rule IDs without echoing argument values or executing an action.
 - `fvk policy v2 test <policy.json> <fixture-set.json>` runs a versioned, digest-bound set of offline decision fixtures. It does not execute or contact any action target.
+- `fvk policy v2 trust install --compiled <compiled.json> --store <new-store> --root <project-root> --expected-policy-digest <digest> --agent-uid <uid> [--owner-uid <uid>] [--operator-gid <gid>]` verifies a compiled envelope and installs it at a new immutable Linux trust-root path.
+- `fvk policy v2 trust verify --store <store> --root <project-root> --expected-policy-digest <digest> --expected-store-digest <digest> --agent-uid <uid>` strictly verifies and loads the trust root under the current non-root Linux runtime identity.
 
-The first implementation slice deliberately does not install a trusted policy root, authenticate the principal/server identity, issue or validate capability leases, consume budgets, broker approval, enforce a filesystem/network boundary, or connect this evaluator to MCP stdio/HTTP forwarding. The `principal` value used by `explain` or a fixture is only a registry lookup key, not proof of identity. An `allow` result from these offline commands is not an execution authorization. The fixture runner checks deterministic decision semantics only; it does not simulate a lease, approval provider, filesystem boundary or upstream server.
+### Operator-owned v2 policy trust root
+
+The operator procedures and recovery workflow are also documented in the [v2 trust-root runbook](policy-trust-root-v2.md).
+
+The v2 trust store is separate from the existing v1 TOML `fvk.policy_store`. It contains exactly two files: `compiled-policy.json` (the complete `fvk.compiled-policy.v2` envelope) and `manifest.json` (the closed `fvk.policy-trust-manifest.v2` document). The manifest binds the compiled file's byte length and SHA-256, the semantic policy SHA-256, `policy_id`, revision, the operator owner UID, operator group GID, trusted agent UID, canonicalization and compiler version. The manifest is serialized as canonical RFC 8785 JCS followed by one LF.
+
+Two values must be provisioned independently by the trusted launcher/deployment configuration:
+
+1. `policy_sha256` is the domain-separated semantic digest recomputed from the normalized policy inside the compiled envelope.
+2. `store_sha256` is SHA-256 over the exact canonical manifest bytes, including the final LF. That manifest in turn binds the exact compiled-envelope bytes.
+
+The `trust install` command prints both pins; its output is not itself a trust anchor. The operator must transfer them through a separately protected deployment/launcher channel, not read them dynamically from the agent workspace or from the store being verified. Strict verification requires both pins and never infers or repairs either value. This is digest pinning, not a digital signature or public non-repudiation.
+
+Strict v2 trust-root support is Linux-only. Installation creates a new directory exclusively and refuses overwrite. A root bootstrap must specify a dedicated non-root `--owner-uid`; a non-root installer can only create a store it owns. The operator group is selected with `--operator-gid` or inherited from the protected parent directory. The trusted launcher must also supply `--agent-uid`: it must identify an existing non-root local account and be distinct from both the operator and gateway runtime. The agent must not be a member of the operator group, and no store/parent path component may be owned by the agent. The store directory is owner/operator-group `2550` (setgid, group read/traverse); the manifest and compiled policy are `0440`. The gateway runtime must be a different non-root UID able to read through the configured operator group; the manifest pins the operator UID, operator GID and agent UID tuple. All parent directories must be real, ACL-free, not group/world writable and owned only by root or the designated operator; none may be owned by the runtime or agent identity. The trust store must be outside the agent-writable project root.
+
+Verification walks every directory component using directory file descriptors and `O_NOFOLLOW`, compares pre-open and opened inode identities, and opens bundle members relative to the verified store descriptor. It rejects symlinks, hard-linked files, unexpected directory entries, writable or incorrectly owned files, extended POSIX ACLs, noncanonical/unknown manifest fields, changed file metadata during reads, malformed pins and any mismatch between the external pins, manifest and compiled envelope. The runtime must be non-root. Filesystems/hosts where ACL evidence or safe no-follow operations cannot be established fail closed.
+
+Trust stores are immutable. A policy update is installed at a **new path**, producing new `policy_sha256` and `store_sha256` values; the operator deliberately updates both independent launcher pins and restarts the gateway. Do not edit the manifest or replace files in place. This slice does not implement live hot reload or process termination of already-running gateways. To retire a policy, stop all gateway processes using its pins, remove those pins from the active trusted launcher configuration, and deploy a replacement store; subsequent lease revocation/generation enforcement is part of the future v2 lease subsystem. Merely changing a file or pin does not claim to revoke an already-issued lease or terminate a running process.
+
+The `principal` value used by `explain` or a fixture is only a registry lookup key, not proof of identity. An `allow` result from these offline commands or a verified trust store is not an execution authorization. The fixture runner checks deterministic decision semantics only; it does not simulate a lease, approval provider, authenticated identity, filesystem/network boundary or upstream server. The trust-store module currently loads a verified normalized policy for future runtime wiring; it is not yet connected to MCP stdio/HTTP forwarding.
+
+The compiled envelope records `source_sha256`, but trust-store verification does not independently verify original source bytes because they are not supplied to the verification operation. The semantic digest and exact compiled-envelope byte digest are verified; source provenance is not represented as a signature.
 
 
 ### Versioned policy test fixtures

@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Dict
 from unittest import mock
 
+from fvk.policy_trust_v2 import _require_linux as require_linux_trust_root
 from fvk.policy_v2 import PolicyV2Error, require_v2_runtime
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -45,6 +46,11 @@ class PolicyV2CLITests(unittest.TestCase):
         with mock.patch("fvk.policy_v2.sys.version_info", (3, 10, 99)):
             with self.assertRaisesRegex(PolicyV2Error, "Python 3.11"):
                 require_v2_runtime()
+
+    def test_trust_root_api_enforces_v2_python_runtime_before_platform_checks(self) -> None:
+        with mock.patch("fvk.policy_trust_v2.sys.version_info", (3, 10, 99)):
+            with self.assertRaisesRegex(PolicyV2Error, "Python 3.11"):
+                require_linux_trust_root()
 
     @unittest.skipUnless(sys.version_info >= (3, 11), "v2 CLI runtime contract starts at Python 3.11")
     def test_validate_compile_verify_cli_round_trip(self) -> None:
@@ -121,8 +127,33 @@ class PolicyV2CLITests(unittest.TestCase):
             cwd=str(ROOT), capture_output=True, text=True, timeout=30, check=False,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        for command in ("validate", "compile", "verify", "explain"):
+        for command in ("validate", "compile", "verify", "explain", "test", "trust"):
             self.assertIn(command, result.stdout)
+
+    @unittest.skipUnless(sys.version_info >= (3, 11), "v2 CLI runtime contract starts at Python 3.11")
+    def test_v2_trust_help_exposes_install_and_verify_pins(self) -> None:
+        result = subprocess.run(
+            [sys.executable, "-m", "fvk.scanner", "policy", "v2", "trust", "--help"],
+            cwd=str(ROOT), capture_output=True, text=True, timeout=30, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("install", result.stdout)
+        self.assertIn("verify", result.stdout)
+        install = subprocess.run(
+            [sys.executable, "-m", "fvk.scanner", "policy", "v2", "trust", "install", "--help"],
+            cwd=str(ROOT), capture_output=True, text=True, timeout=30, check=False,
+        )
+        self.assertEqual(install.returncode, 0, install.stderr)
+        for option in ("--compiled", "--store", "--root", "--expected-policy-digest", "--agent-uid", "--owner-uid", "--operator-gid"):
+            self.assertIn(option, install.stdout)
+        verify = subprocess.run(
+            [sys.executable, "-m", "fvk.scanner", "policy", "v2", "trust", "verify", "--help"],
+            cwd=str(ROOT), capture_output=True, text=True, timeout=30, check=False,
+        )
+        self.assertEqual(verify.returncode, 0, verify.stderr)
+        for option in ("--store", "--root", "--expected-policy-digest", "--expected-store-digest", "--agent-uid"):
+            self.assertIn(option, verify.stdout)
+
 
 
 if __name__ == "__main__":
