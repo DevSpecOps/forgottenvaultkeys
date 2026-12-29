@@ -54,7 +54,7 @@ A PR that changes the package version to X.0.0 is the release checkpoint:
 1. Finish the feature set and internal validation.
 2. Set pyproject.toml and fvk.__version__ to the same X.0.0.
 3. Add the GitHub label major-release to the PR targeting main.
-4. GitHub Actions runs the complete matrix: Ubuntu, Windows, macOS Intel x86_64, native Apple Silicon arm64, Python 3.9/3.13, static quality/security/wheel validation, workflow lint and self-scan/SARIF.
+4. For v2.0.0, GitHub Actions runs every supported combination: Linux x86_64, native Linux ARM64, Windows x86_64, macOS Intel x86_64 and native Apple Silicon ARM64 × Python 3.11, 3.12, 3.13, 3.14 and 3.15 (25 runtime cells), plus static quality/security/wheel/schema validation, workflow lint and self-scan/SARIF. The strict-mode adversarial integration suite runs on Linux with real separated UIDs and egress controls. v1 intermediate validation retains its current Python 3.9/3.11/3.13 internal lanes.
 5. Merge only after every required job is successful. Infrastructure-only runner allocation cancellations are retried without dropping any OS/architecture gate.
 6. Only after merge and final release validation, create and push tag vX.0.0. The release workflow rejects tags that are not X.0.0 or do not match package metadata.
 

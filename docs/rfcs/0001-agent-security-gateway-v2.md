@@ -1,14 +1,14 @@
 # RFC 0001 — ForgottenVaultKeys 2.0.0: Agent Security Gateway
 
-- **Status:** Proposed product and architecture contract
+- **Status:** Accepted architecture baseline; implementation, deployment proof and RC acceptance remain pending
 - **Version target:** `2.0.0` (the next public major checkpoint)
 - **Author / product owner:** DevSpecOps
 - **Created:** 2026-12-29
-- **Implementation baseline:** `main` at `43cdec448491cf07cd32deb1a9036dd655bd5bc5` (`1.9.0`, internal milestone)
-- **Runtime constraints:** Python `>=3.9`; zero runtime dependencies; standard library only
+- **Implementation baseline:** clean `main` at `2af294ede25d66ed18db9aa3c91f86cc4e4656c2` (`1.19.0`, internal milestone)
+- **v2 runtime contract:** Python `>=3.11`; zero mandatory runtime dependencies; standard library only. The current v1.19 line remains unchanged at Python `>=3.9`.
 - **Decision scope:** product direction, security invariants, architecture boundaries, migration contract, milestone sequence and release acceptance
 
-This RFC defines the proposed product contract. It does not claim that the proposed capabilities are implemented. The ADRs record the architectural decisions required to implement it; the roadmap is a proposed sequence, not a promise that every numbered milestone will remain unchanged.
+This RFC defines the accepted v2 architecture baseline and its release acceptance contract. It does not claim that the proposed capabilities are implemented. ADRs 0008 and 0009 close the prior architecture questions; the roadmap remains an implementation plan, not a claim of completion or an immutable sequence.
 
 ## 1. Executive decision
 
@@ -55,7 +55,7 @@ The 2026 OWASP Agentic Applications guidance explicitly identifies tool misuse, 
 7. **Verifiable action history.** A payload-free intent/outcome ledger records policy decisions, action digests, approvals and tool-definition identity. Verification must fail closed on corruption or missing required checkpoints.
 8. **Safe policy operations.** Operators can validate, test, explain, compile and explicitly migrate policies. An upgrade must never silently widen permissions.
 9. **Useful secret incident response.** FVK continues to explain and detect leaked credentials and adds a safe remediation plan that prioritizes rotation/revocation and evidence preservation.
-10. **Operationally dependable.** Keep Python `>=3.9`, zero runtime dependencies, bounded memory, explicit timeouts, reproducible packaging and complete platform/test gates.
+10. **Operationally dependable.** Preserve the v1 Python `>=3.9` compatibility line; the v2 major line intentionally requires Python `>=3.11`. Both lines retain zero mandatory runtime dependencies, bounded memory, explicit timeouts, reproducible packaging and complete applicable platform/test gates.
 
 ### 3.2 Non-goals
 
@@ -130,7 +130,7 @@ Agent client ----> FVK Gateway ----+----> MCP upstream/tool
 
 ### 6.1 Policy model
 
-The policy engine replaces glob-only authorization as the primary model. Glob patterns may remain as a convenient selector, but they are not sufficient by themselves to grant sensitive authority.
+The v2 policy engine uses exact principal, server, MCP method and target identifiers. Wildcard and glob target patterns are not part of `fvk.policy.v2`; they remain only in the v1 source model and are surfaced by migration review, never expanded into v2 grants.
 
 A capability grant is conceptually bound to:
 
@@ -141,29 +141,12 @@ A capability grant is conceptually bound to:
 - **arguments:** a deliberately limited, documented constraint language over JSON values, including allowed paths/values/ranges and forbidden fields;
 - **lifetime:** issued-at, not-before, expiry and task-close/revocation behavior;
 - **budget:** maximum calls, optional rate and concurrency bounds;
-- **approval:** `never`, `required` or policy-derived risk class, with explicit high-impact classes;
+- **approval:** explicit `never` or `required`, selected by the operator in the matching allow-rule grant;
 - **provenance:** policy version/digest, issuer and descriptor digest.
 
-The object below is illustrative and is not a committed wire schema:
+The normative source-policy example and field-level contract live in [Policy v2 contract](../policy-v2-contract.md); the JSON schemas are the machine-validated shape. A task identifier and lease expiry are runtime issuance fields, not source-policy constants.
 
-```json
-{
-  "policy_version": 2,
-  "principal": "agent:codex-review",
-  "task": "opaque-task-id",
-  "server": "mcp:workspace-files",
-  "actions": [{
-    "method": "tools/call",
-    "target": "read_file",
-    "arguments": {"path_prefix": ["/workspace/docs/"]}
-  }],
-  "expires_at": "2026-12-29T18:00:00Z",
-  "max_uses": 100,
-  "approval": "never"
-}
-```
-
-The shipped policy language must be intentionally smaller than a general-purpose programming language. It must reject unknown keys, ambiguous values, unsupported constraints and type mismatches. It must be deterministic and testable on Python 3.9. No `eval`, executable hooks or implicit shell interpolation are allowed.
+The source and compiled policy contracts are fixed by [`fvk.policy.v2`](../schemas/fvk.policy.v2.schema.json), [`fvk.compiled-policy.v2`](../schemas/fvk.compiled-policy.v2.schema.json) and the [Policy v2 contract](../policy-v2-contract.md). JSON Schema validation is followed by semantic validation of duplicate IDs, unresolved references, key-set subsets, exact action uniqueness, URI/path normalization and JCS numeric equivalence. The language is intentionally smaller than a general-purpose programming language. It rejects unknown keys/operators, unresolved references, duplicate identifiers, ambiguous grants and type mismatches. The v2 evaluator is deterministic and supported on Python 3.11–3.15. No `eval`, executable hooks, wildcard target patterns or implicit shell interpolation are allowed.
 
 ### 6.2 Decision semantics
 
@@ -173,7 +156,7 @@ The engine returns one of:
 - `REQUIRE_APPROVAL`: do not invoke until an approval from the configured provider validates for the exact invocation;
 - `ALLOW`: invoke only after the remaining mandatory checks and pre-action audit commit succeed.
 
-Deny rules take precedence. No matching grant means deny. v2 policies default to deny for tools and state-changing operations. Inspection modes such as `warn` and `audit` may remain for content inspection, but they must not silently convert a capability denial, invalid lease or required approval into permission to execute.
+Any matching deny rule overrides every allow. No matching allow means deny. More than one matching allow is an ambiguous policy and also means deny; rule order and implicit priority never break ties. Exactly one matching allow may produce a lease bounded by that rule. v2 policies default to deny for every MCP action. Inspection modes such as `warn` and `audit` may remain for content inspection, but they must not silently convert a capability denial, invalid lease or required approval into permission to execute.
 
 The evaluator must produce stable reason codes, matched rule identifiers and a policy digest. Human-readable explanations may add context but must not be treated as an authorization input.
 
@@ -181,15 +164,15 @@ The evaluator must produce stable reason codes, matched rule identifiers and a p
 
 A lease is short-lived, opaque to the agent and bound to the policy and task that issued it. A lease is invalid when expired, revoked, used beyond its budget, detached from its principal/task, or inconsistent with the current policy/descriptor requirements.
 
-Delegation may only attenuate authority: child scope is a subset of parent scope; constraints may become stricter but not weaker; expiry cannot be later; budgets cannot increase; approval requirements cannot be removed; a child cannot change the principal, server audience or policy provenance. The gateway verifies the parent/delegation chain and the issuer's integrity proof at every use.
+Delegation may only attenuate authority: child scope is a subset of parent scope; constraints may become stricter but not weaker; expiry cannot be later; budgets cannot increase; approval requirements cannot be removed; a child cannot change the principal, server audience or policy provenance. The gateway verifies the parent/delegation chain, current compiled-policy digest, immutable lease-record digest, revocation generation and all runtime bindings at every use. The v2 design does not add a lease signing key or claim public-key signatures; lease authenticity comes from operator-controlled immutable issuance plus the independently supplied expected store/policy digest and protected OS boundary.
 
-The agent must not receive the HMAC/signing key used to authenticate leases. A deployment that runs the issuer, key and untrusted agent under the same unrestricted OS identity is a degraded trust mode, not a strong isolation boundary. Strict mode requires the trusted policy/key boundary to be inaccessible to the agent principal and requires an independently controlled checkpoint/receipt destination. Without both, FVK must clearly label the deployment as local/degraded and must not claim independent audit assurance.
+The agent must not be able to write or replace the immutable lease records, registry, revocation generation or policy trust root. Lease issuance/revocation is performed by one operator-owned writer on the supported single host under an OS lock. Gateway processes validate records as readers; multi-host or uncoordinated shared-store mutation is unsupported in v2.0. Strict mode also requires independently administered external checkpoints. Without the complete process, store, network-egress and audit boundaries, FVK labels the deployment local/degraded and does not claim independent audit assurance.
 
 ### 6.4 Argument constraints
 
-Tool-name matching is not enough. For each action, the policy can constrain argument keys and values, path roots, URI schemes/hosts, numeric ranges, item counts and other explicitly supported JSON shapes. Constraint evaluation must be type-aware and performed on the exact decoded arguments that will be forwarded. Unknown or unsupported schema constructs fail closed for strict policies.
+Tool-name matching is not enough. The v2 grammar is deliberately scalar-only and closed: exact `allowed_keys`, `required_keys` and per-property `properties`, with the operators `equals`, `one_of`, `string_prefix`, `path_prefix`, `int_range`, `number_range` and `max_length` only. Argument objects allow at most 64 keys and 32 constrained properties; `one_of` contains 1–32 unique typed scalar values. Strings are bounded; booleans are not integers; numeric comparisons do not coerce types. Integers used in interoperable canonical JSON are limited to the IEEE-754 safe-integer range; numbers must be finite binary64 values. No nested object/array constraints, arbitrary JSON Schema, regular expressions, URI host rules, shell fragments or user-provided predicates are supported. The exact bounds and path semantics are frozen in [Policy v2 contract](../policy-v2-contract.md).
 
-Argument constraints are authorization rules, not a claim that arbitrary JSON Schema semantics have been implemented. The supported subset, canonicalization and versioning must be documented and tested. If an upstream argument changes after the decision, the action digest no longer matches and the request must be denied.
+A `path_prefix` must be an absolute normalized POSIX path without backslashes, controls or dot segments, and matching uses path-segment boundaries. The opened/resolved resource must also remain beneath the configured trusted root without symlink escape; a string-prefix test alone is not a filesystem security boundary. Constraints are evaluated on the exact decoded scalar arguments that will be forwarded. Unknown or unsupported constructs fail closed. If an upstream argument changes after the decision, the invocation digest no longer matches and the request must be denied.
 
 ## 7. Human approval: exact-action authorization
 
@@ -220,7 +203,7 @@ The agent may request an action, but it cannot approve it, fabricate an approval
 
 ### 7.3 Approval classes
 
-The policy should support named risk classes. Examples include destructive writes, deletion, external publication, credential rotation, financial actions and cross-boundary data transfer. Risk classification must be deterministic and policy-owned; it must not depend solely on an agent-generated risk label.
+v2.0 does not infer approval from a built-in risk taxonomy. An operator must explicitly set `approval = "required"` on the matching allow-rule grant whenever an action needs human authorization; `never` is an explicit operator decision, not a heuristic. Operators should conservatively require approval for destructive writes, deletion, external publication, credential rotation, financial actions and cross-boundary data transfer. A future deterministic policy-owned risk taxonomy requires a separately versioned schema and tests; an agent-generated risk label is never an authorization input.
 
 ## 8. Trusted policy distribution and operations
 
@@ -230,25 +213,24 @@ The enforcement policy must be stored outside the agent's writable project/works
 
 A digest identifies the exact policy bytes/canonical content used for a decision. A policy update is an operator-controlled deployment event. The gateway must not silently hot-reload a policy that broadens active leases; revocation and re-issuance semantics must be explicit.
 
-The initial implementation may use the standard-library HMAC primitives for locally protected metadata and policy/lease integrity. It must not advertise public-key signatures, non-repudiation or independent public verification unless a separately approved implementation and key-management design provides those guarantees. External signature-provider support can be an extension point; adding a runtime crypto dependency is not part of this RFC.
+The v2 lease model uses immutable operator-issued records, a digest-pinned registry and independently supplied expected policy/store digests; it does not add a lease signing key or claim public-key signatures. Standard-library HMAC-SHA256 is reserved for the operator-owned action-receipt chain and explicitly keyed local metadata. Receipt-key provisioning, rotation, verify-only retention and compromise recovery follow ADR 0008. HMAC does not provide public non-repudiation. External signature-provider support may be considered in a later, separately versioned design; adding a mandatory runtime crypto dependency is not part of this RFC.
 
 ### 8.2 Operator commands
 
-The planned operator interface is:
+The v2 operator interface is:
 
 ```text
 fvk policy validate <policy>
 fvk policy test <policy> <fixture-set>
 fvk policy compile <policy> --out <compiled-policy>
+fvk policy verify <compiled-policy> --expected-digest <digest>
 fvk policy explain <policy> --action <fixture>
 fvk policy migrate --from-v1 <config> --dry-run
-fvk policy migrate --from-v1 <config> --out <new-policy> --accept-legacy-semantics
-fvk policy verify <policy> --expected-digest <digest>
 ```
 
-Names and exact argument syntax are implementation details to finalize in the first policy-engine milestone. The commands must be deterministic, machine-readable with `--json`, safe to run in CI and must not print secrets.
+The policy/compiled-policy schema names and decision semantics are architecture-frozen by ADR 0009. Exact command flags remain implementation details, but commands must be deterministic where applicable, machine-readable with `--json`, safe to run in CI and must not print secret values. Migration remains review-only; a later operator-assisted workflow may create a v2 draft but cannot install it or issue leases automatically.
 
-The policy test command needs positive, negative and boundary fixtures. The explain command shows the selected rule, the decisive conditions and why other grants did not apply, without echoing secret argument values.
+The policy test command needs positive, negative, deny-precedence, ambiguous-allow, malformed-schema and boundary fixtures. The explain command shows stable reason/rule IDs and why grants did not apply, without echoing secret argument values.
 
 ## 9. Unified MCP gateway: stdio and Streamable HTTP
 
@@ -283,7 +265,7 @@ Primary references: [MCP transport overview](https://modelcontextprotocol.org/sp
 
 ## 10. Tool descriptor pinning and agentic supply chain
 
-For each configured MCP server and tool, FVK can record an operator-approved digest over the complete security-relevant descriptor: stable server identity, tool name, description, input schema and relevant metadata. The digest format and canonicalization version must be explicit and versioned. JSON object ordering must not create spurious drift; ambiguous numbers, duplicate keys and unsupported values must be rejected. Use a documented canonical JSON scheme and conformance vectors.
+For each configured MCP server and tool, FVK records an operator-approved digest over the complete security-relevant descriptor: stable server identity, MCP protocol version, tool name, description, input/output schema and every extension field. New v2 pins use RFC 8785 JSON Canonicalization Scheme (JCS) and domain-separated SHA-256 as specified in [ADR 0008](../architecture/adr/0008-v2-pre-rc-security-closure.md). Duplicate keys, invalid Unicode, non-finite/out-of-domain numbers and unsupported JSON values are rejected. RFC 8785 and FVK-specific cross-language test vectors are release-blocking. The existing v1 digest format remains available only to verify historical v1 pins; it is never silently reinterpreted as JCS.
 
 At discovery/catalogue refresh and immediately before invocation, the gateway compares the descriptor with its pin. A changed or missing descriptor is `DENY` pending operator review/re-pin; it must not silently accept the new tool definition. Re-pin operations produce an auditable policy event with old/new digests and an operator identity. Emergency revocation must be possible for a server or individual tool without deleting historical evidence.
 
@@ -316,7 +298,7 @@ Raw prompts, credentials, argument values, result content, approval secrets and 
 4. Inspect the response and append an **outcome** receipt before releasing a successful response to the agent.
 5. If the upstream side effect occurred but the outcome receipt cannot be committed, suppress the success response, report an audit-integrity failure and leave an explicitly unresolved intent for reconciliation. FVK must not claim that the external side effect was rolled back.
 
-The audit writer must serialize concurrent appends, verify the existing chain before append, use atomic writes/locks with bounded recovery, and preserve explicit checkpoint/rotation semantics. Strict mode requires the checkpoint/receipt destination to be controlled outside the agent's security domain and to be checked by an operator-side verifier. Verification must report failure for malformed, missing, reordered, truncated-below-checkpoint or cryptographically inconsistent history. A valid local chain without a separately stored checkpoint cannot prove that a valid tail was not removed.
+The audit writer must serialize concurrent appends, verify the existing chain before append, use atomic writes/locks with bounded recovery, and preserve explicit checkpoint/rotation semantics. Strict mode requires the external checkpoint sink and operator-side verifier defined in [ADR 0008](../architecture/adr/0008-v2-pre-rc-security-closure.md). The initial reference profile is a separately administered Amazon S3 bucket with Versioning and Object Lock Compliance retention. Verification enumerates object versions and reports failure for malformed, missing, duplicate/forked, reordered, truncated-below-checkpoint or cryptographically inconsistent history. A valid local chain without a separately stored external checkpoint cannot prove that a valid tail was not removed. Local-only audit mode is explicitly degraded and cannot claim independent verification.
 
 ### 11.3 Independence and integrity claims
 
@@ -392,25 +374,26 @@ A hostile process with unrestricted root/administrator access can generally modi
 
 ## 15. Acceptance criteria for `2.0.0`
 
-The major release is **NO-GO** until all applicable criteria below pass with committed automated tests and documented evidence.
+The major release is **NO-GO** until all applicable criteria below pass with committed automated tests and documented evidence. The support baseline is defined in [platform-support-v2.md](../platform-support-v2.md).
 
 ### Policy and capabilities
 
-- A v2 policy with no matching grant denies the action.
-- Deny-overrides-allow behavior is deterministic and covered by tests.
+- The source policy validates against `fvk.policy.v2` and compiled output against `fvk.compiled-policy.v2` (Draft 2020-12); unknown fields, operators, IDs/references and unsupported constructs fail closed.
+- The compiler is deterministic; its semantic digest matches the domain-separated RFC 8785 JCS test vectors across independent implementations.
+- A v2 policy with no matching grant denies the action; deny-overrides-allow is deterministic; more than one matching allow is an ambiguity denial.
 - A grant is bound to the configured principal, task, server, action and argument constraints.
 - Expired, revoked, exhausted, wrong-task and wrong-principal leases cannot be used.
 - Child delegation cannot increase scope, lifetime, budget or authority and cannot remove approval requirements.
 - The agent cannot alter the trusted policy or mint/modify a valid lease in strict deployment mode.
-- Unsupported constraints and malformed policy fail closed on Python 3.9, 3.11 and 3.13.
+- Unsupported constraints and malformed policy fail closed on every supported v2 Python runtime (3.11–3.15).
 
 ### Approval
 
-- Strict mode includes at least one production-safe approval provider outside the agent's security/terminal domain; a controlling-TTY provider alone is not sufficient when the agent shares that identity.
+- Strict mode uses the operator-owned file approval provider with operator UID and TTY separated from gateway, agent and upstream identities.
 - Approval is bound to the exact invocation, policy digest and tool descriptor digest.
 - A changed argument, derived HTTP header, target, principal, task, policy or descriptor invalidates the approval.
 - Approval is one-use, expiry-bound and replay-resistant under concurrent requests.
-- Agent-produced text, tool output and conversation content cannot satisfy the approval provider.
+- Agent-produced text, tool output, MCP Elicitation and conversation content cannot satisfy the approval provider.
 - Missing, unavailable, malformed, denied or ambiguous approval fails closed.
 
 ### Transport and descriptors
@@ -419,33 +402,35 @@ The major release is **NO-GO** until all applicable criteria below pass with com
 - HTTP Origin/Host, binding, size, timeout, auth audience and credential-source checks are covered by negative tests. Invalid Origin is rejected with 403; request header/body mismatches use HTTP 400 and `HeaderMismatch` (`-32020`); unsupported protocol versions use the specified 400 response; unknown methods use 404; notification handling follows the versioned notification rules.
 - Streamable HTTP POST/header/body conformance (including `MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name` and `x-mcp-header` parameter mirroring), effective-header approval binding, JSON/SSE response behavior, `resultType`/MRTR and `ttlMs`/`cacheScope`, request-scoped cancellation, `subscriptions/listen` and termination have lifecycle tests.
 - Invalid HTTP `Origin` receives 403; disallowed Host, oversized/malformed requests and invalid auth audience fail closed.
-- Changed tool descriptions or schemas are detected before invocation and require operator re-pin.
+- Changed tool descriptors are detected before invocation and require operator re-pin; v2 pins use JCS and preserve the legacy v1 verification path.
 - Deprecated/removed MCP features are not introduced into the new HTTP mode; legacy compatibility is explicit and audited.
 - `file://` resource paths are normalized and checked against traversal and the configured resource policy.
 - No HTTP bearer token is forwarded to an unconfigured audience or placed in a URL/log.
 
 ### Audit and secrets
 
-- No action is forwarded if the intent receipt cannot be committed.
-- A missing/corrupt outcome receipt prevents a success result from being released and leaves a reconcilable unresolved intent.
+- No action is forwarded if the local intent receipt or external checkpoint acknowledgement cannot be committed.
+- A missing/corrupt outcome receipt or outcome checkpoint prevents a success result from being released and leaves a reconcilable unresolved intent.
+- The external verifier detects missing object versions, duplicate/forked sequence numbers, altered checkpoints, broken hash links and local-tail truncation.
+- Strict deployment uses a separately administered S3 Object Lock Compliance bucket, separate writer/verifier identities and retention at least as long as the declared ledger-retention period; the gateway/agent cannot read, delete or alter retention of external objects.
 - Event tampering, reordering, truncation below a retained checkpoint, missing key and invalid archive chain all fail verification.
 - Tests prove raw prompts, credentials, arguments and results are absent from ledgers, CLI output and exceptions.
-- Strict-mode deployment evidence must prove that the agent cannot directly reach the upstream outside the gateway, modify/read trusted policy/lease/receipt keys, impersonate the approval provider or write the operator-owned receipt/checkpoint store. The v1.15 gateway-authenticated socket sink protects persisted records from agent/gateway filesystem modification, but it trusts the gateway process to submit truthful intent/outcome events; a compromised gateway could fabricate submissions. The local store also does not protect against operator/root/host compromise. Deployments requiring those stronger properties must add independently administered off-host append-only checkpoint retention and platform controls that constrain a compromised gateway. The operator-side verifier detects post-commit ledger tampering/truncation. If host controls cannot enforce gateway routing, the deployment is labelled advisory/degraded.
+- Linux strict-mode evidence proves three distinct local non-root UIDs (operator/gateway/agent), plus a fourth UID for local stdio upstream children; remote HTTP upstreams are audience-bound rather than assigned a local UID. Tests also prove protected stores/keys, operator TTY isolation, a root-owned deployment attestation bound to live process/cgroup/network-namespace identities, gateway-only upstream egress and denial of direct-connect/bypass attempts. If host controls cannot enforce gateway routing, strict startup fails.
 - Secret remediation output is useful, machine-readable and contains no secret value; no automatic revoke or history rewrite occurs by default.
 
 ### Migration and operations
 
 - v1-to-v2 migration is dry-run-first, non-destructive and shows wildcard/default broad grants.
-- No migration case silently widens effective permissions.
-- Existing v1 Agent Guard and MCP policy ledger schemas remain verifiable.
+- No migration case silently widens effective permissions; a generated draft requires operator completion, schema validation, tests, digest pinning and installation.
+- Existing v1 Agent Guard, MCP policy event, capability and descriptor-pin artifacts remain verifiable under their original schemas/algorithms.
 - Policy commands support stable JSON output and deterministic fixture evaluation.
 - Docs include deployment trust-boundary diagrams, operator workflow, threat model, examples, migration guide and failure/recovery procedures.
 
 ### Quality and release engineering
 
-- Python `>=3.9`; zero runtime dependencies remain true in built wheel metadata and installed environments.
-- The complete test suite passes on Python 3.9, 3.11 and 3.13 in the internal gate.
-- The full existing hosted OS/CPU matrix remains unchanged: Ubuntu, Windows, macOS Intel x86_64 and native Apple Silicon arm64 on the required Python versions, plus quality/security/wheel, actionlint and self-scan/SARIF gates.
+- Python `>=3.11`; supported endpoints are 3.11, 3.12, 3.13, 3.14 and 3.15. Zero mandatory runtime dependencies remain true in built wheel metadata and installed environments.
+- The complete test suite passes on all five supported Python versions.
+- The complete hosted matrix covers all five OS/architecture lanes (Linux x86_64, Linux ARM64, Windows x86_64, macOS Intel x86_64, macOS Apple Silicon ARM64) across all five Python versions: 25 runtime cells, plus quality/security/wheel/schema/workflow checks. Windows/macOS remain functional-support lanes even though strict mode is unsupported there in v2.0.
 - Ruff, mypy, Bandit, compileall, actionlint, Trivy/self-scan, packaging, Twine, wheel-content, clean wheel installs, pip check and installed-wheel smoke tests pass.
 - Publish reproducible policy/ledger/HTTP performance measurements, including p50/p95 latency and bounded-memory behavior; set any hard budgets from measured baselines before RC freeze rather than inventing a target now.
 - Complete the dedicated pre-major forward-compatibility audit in `docs/release-audits/v2.0.0-compatibility.md`; unresolved critical/high findings are NO-GO.
@@ -453,12 +438,12 @@ The major release is **NO-GO** until all applicable criteria below pass with com
 
 ## 16. Proposed implementation sequence
 
-The staged sequence is in [the v2 roadmap](../roadmap-v2.md). It deliberately decomposes the major change into meaningful internal milestones from `1.10.0` through `1.19.0`. Under the current release policy, these intermediate milestones are merged and validated internally; they are not individually tagged, published to PyPI or announced as GitHub Releases. Each milestone must deliver a usable engineering/product increment, not a placeholder version. Only validated `X.0.0` checkpoints are public releases.
+The staged sequence is in [the v2 roadmap](../roadmap-v2.md). The separately approved Pre-RC Architecture & Security Closure (ADRs 0008/0009) is a design gate, not a versioned product milestone. It precedes implementation-scope freeze. The `1.10.0`–`1.19.0` milestones remain internal, fully locally validated and unpublished; any additional `1.X.0` is created only for an independently valuable increment or required engineering work. Only validated `X.0.0` checkpoints are public releases.
 
 ## 17. Release process and governance
 
-1. Agree this RFC and its ADRs before implementing the capability model.
-2. Implement the staged milestones on separate branches/PRs; maintain `.workstate` checkpoints and append-only work logs.
+1. Keep this accepted RFC/ADR baseline authoritative; implement the versioned policy contract and all architecture decisions before freezing feature scope.
+2. Implement the staged milestones on separate branches/PRs; maintain `.workstate` checkpoints and append-only work logs. Preserve v1 schemas and verification paths.
 3. Run proportionate protocol/API compatibility checks on every intermediate change that touches a versioned boundary.
 4. Complete all feature work and the full internal gate before major-candidate freeze.
 5. Run the required dated forward-compatibility and protocol audit after scope stabilizes and before adding `major-release`.
@@ -468,17 +453,23 @@ The staged sequence is in [the v2 roadmap](../roadmap-v2.md). It deliberately de
 9. Only after merge and final validation, create/push `v2.0.0`, publish GitHub Release/PyPI, and verify fresh official PyPI installs on the supported Python endpoints plus installed-wheel smoke tests.
 10. Keep public action/pre-commit references at the currently released version until `2.0.0` is published.
 
-## 18. Open decisions to close before implementation freeze
+## 18. Architecture decisions closed before implementation freeze
 
-These decisions are intentionally visible; implementation must not silently choose a security-weakening default.
+The seven questions below are closed by [ADR 0008](../architecture/adr/0008-v2-pre-rc-security-closure.md) and [ADR 0009](../architecture/adr/0009-versioned-v2-policy-contract.md). This closes the architecture choices, **not** the implementation acceptance gates or feature freeze.
 
-1. **Trusted process identity:** define the supported strict-mode deployment patterns on Linux, macOS and Windows and the evidence each provides that the agent cannot modify or bypass the gateway.
-2. **Approval provider:** select the first production-safe provider for strict mode. The provider interface and exact-action binding are mandatory; a controlling-TTY provider is development-only unless it is demonstrably outside the agent's OS identity and terminal control.
-3. **Lease key and revocation storage:** define key provisioning, rotation, multi-process/multi-host semantics and emergency revocation without placing signing material in the agent's context.
-4. **HTTP topology:** finalize whether v2.0 exposes a local MCP endpoint, supports remote binding only through a separately hardened deployment mode, and which upstream/downstream combinations are in the initial compatibility matrix.
-5. **Canonical descriptor digest:** freeze canonicalization rules, supported JSON values and versioned test vectors before pins are persisted.
-6. **External checkpoint sink:** choose the minimum supported operator-controlled storage interface and retention/recovery contract. At least one independently controlled sink and operator-side verifier are required for strict-mode audit claims; local-only mode must state its weaker assurance.
-7. **Argument constraint grammar:** define the deliberately supported subset and resource/path normalization rules before schema implementation.
+1. **Trusted process identity — closed:** v2.0 strict mode is Linux x86_64/ARM64 only, with three distinct local non-root UIDs (operator/gateway/agent), plus a fourth UID for local stdio upstream children; remote HTTP upstreams use exact HTTPS audience/provider binding. Enforced agent egress isolation, a root-owned launcher attestation and direct-connect/bypass proof are mandatory. Windows x86_64 and macOS Intel/ARM64 remain functional/degraded lanes and fail closed for strict mode.
+2. **Approval provider — closed:** strict mode uses the operator-owned file provider and independent operator UID/TTY; agent/chat/Elicitation approval is never accepted.
+3. **Lease key and revocation storage — closed:** no public-signature or agent-visible lease key is introduced; immutable operator-issued leases are digest-pinned; single-host operator writer serializes issue/revoke and advances a fail-closed revocation generation. Receipt HMAC keys have an explicit operator-only rotation/retention/recovery lifecycle. Multi-host strict mode is not supported in v2.0.
+4. **HTTP topology — closed:** unauthenticated plain HTTP is numeric-loopback-only; OAuth requires TLS even on loopback; non-loopback requires TLS, downstream OAuth, audience-bound upstream credential provider and explicit Host/Origin allowlists.
+5. **Canonical descriptor digest — closed:** v2 pins use RFC 8785 JCS and domain-separated SHA-256 with cross-language test vectors; legacy v1 digests remain historically verifiable and are never reinterpreted.
+6. **External checkpoint sink — closed:** v2 strict audit uses a separately administered S3 Object Lock Compliance profile with Versioning, append-only writer permissions, explicit retention and a separate read-only verifier; local-only mode is degraded and not independently auditable.
+7. **Argument constraint grammar — closed:** exact MCP method/target matching and the bounded scalar-only operators/normalization defined in [Policy v2 contract](../policy-v2-contract.md); unknown fields/operators and unsafe paths fail closed.
+
+The **additional policy schema decision** is closed by ADR 0009: `fvk.policy.v2` plus `fvk.compiled-policy.v2`, Draft 2020-12, deny-by-default, no glob grants, deny precedence, ambiguous allow denial, deterministic JCS compilation and independently supplied digest pinning.
+
+The **platform support contract** is closed in [platform-support-v2.md](../platform-support-v2.md): Python `>=3.11` (3.11–3.15 matrix), functional support across five OS/architecture lanes and strict mode only on Linux x86_64/ARM64. This is a documented major-version support change; it does not alter current v1.19 metadata.
+
+Remaining NO-GO evidence before scope freeze/RC: complete implementation of these contracts, adversarial bypass and concurrency tests, JCS interoperability vectors, external sink/verifier integration, real Linux separated-UID deployment proof, stable performance baselines, final dated forward-compatibility audit, full internal gate and 25-cell hosted matrix. No architecture decision authorizes weakening tests or silently downgrading strict mode.
 
 ## 19. Related decisions and references
 
@@ -490,6 +481,11 @@ These decisions are intentionally visible; implementation must not silently choo
 - [ADR 0004 — Exact-action human approval](../architecture/adr/0004-exact-action-approval.md)
 - [ADR 0005 — Streamable HTTP and credential audience boundary](../architecture/adr/0005-streamable-http-and-credentials.md)
 - [ADR 0006 — Tool descriptor pins and two-phase action receipts](../architecture/adr/0006-descriptor-pins-and-action-ledger.md)
+- [ADR 0007 — Non-destructive v1 migration and secret incident plans](../architecture/adr/0007-migration-and-incident-planning.md)
+- [ADR 0008 — v2 Pre-RC security architecture closure](../architecture/adr/0008-v2-pre-rc-security-closure.md)
+- [ADR 0009 — Versioned v2 policy source and deterministic compiler](../architecture/adr/0009-versioned-v2-policy-contract.md)
+- [Policy v2 contract and schemas](../policy-v2-contract.md)
+- [v2 platform support contract](../platform-support-v2.md)
 
 ### Primary external references reviewed for this proposal
 
@@ -502,5 +498,8 @@ These decisions are intentionally visible; implementation must not silently choo
 - [MCP Specification 2026-07-28 — Key changes](https://modelcontextprotocol.io/specification/2026-07-28/changelog)
 - [MCP Specification 2026-07-28 — Authorization](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization)
 - [RFC 8785 — JSON Canonicalization Scheme (informational, not IETF Standards Track)](https://www.rfc-editor.org/rfc/rfc8785)
+- [Python Developer's Guide — Status of Python versions](https://devguide.python.org/versions/)
+- [Amazon S3 Object Lock](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lock.html)
+- [Amazon S3 conditional writes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html)
 
-The 2026-07-28 MCP specification snapshot and 2026 OWASP guidance were reviewed on 2026-12-29 for RFC design. This is not the final v2.0.0 forward-compatibility audit: that audit must be repeated near release-candidate freeze, use the then-current primary specifications/advisories/platform support data, record publication and effective dates, and include regression evidence.
+The 2026-07-28 MCP specification snapshot and 2026 OWASP guidance were reviewed on 2026-12-29 for RFC design. RFC 8785 JCS and the Python runtime lifecycle were additionally checked for ADR 0008 on 2026-12-29. This is not the final v2.0.0 forward-compatibility audit: that audit must be repeated near release-candidate freeze, use the then-current primary specifications/advisories/platform support data, record publication and effective dates, and include regression evidence.

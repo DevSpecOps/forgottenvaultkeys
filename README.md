@@ -11,7 +11,7 @@ ForgottenVaultKeys scans source trees, staged Git changes and Git history; detec
 
 > **Zero-Dependency is a release invariant:** `dependencies = []` in package metadata and the `fvk` runtime imports only the Python standard library. Build and development tools are separate from runtime requirements.
 
-Project documentation and the proposed v2.0.0 Agent Security Gateway architecture are indexed in [docs/README.md](docs/README.md). The v2.0.0 material is a proposal, not a description of currently released functionality.
+Project documentation and the accepted v2.0.0 Agent Security Gateway architecture baseline are indexed in [docs/README.md](docs/README.md). The v2.0.0 architecture and schemas are design artifacts, not a description of functionality currently implemented or released.
 
 ## Why FVK
 

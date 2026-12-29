@@ -1,6 +1,6 @@
 # ADR 0001 — One transport-neutral policy engine
 
-- **Status:** Proposed
+- **Status:** Accepted architecture baseline by ADR 0009; implementation remains pending
 - **Date:** 2026-12-29
 - **Related:** [RFC 0001](../../rfcs/0001-agent-security-gateway-v2.md)
 
