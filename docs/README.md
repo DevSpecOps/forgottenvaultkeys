@@ -10,7 +10,7 @@
 - [ADR 0001 — Transport-neutral policy engine](architecture/adr/0001-transport-neutral-policy-engine.md)
 - [ADR 0002 — Capability leases and default deny](architecture/adr/0002-capability-leases-and-default-deny.md)
 - [ADR 0003 — Policy trust root and v1 migration](architecture/adr/0003-policy-trust-root-and-migration.md)
-- [ADR 0004 — Exact-action approval](architecture/adr/0004-exact-action-approval.md)
+- [ADR 0004 — Exact-action approval (implemented in v1.14)](architecture/adr/0004-exact-action-approval.md)
 - [ADR 0005 — Streamable HTTP and credentials](architecture/adr/0005-streamable-http-and-credentials.md)
 - [ADR 0006 — Descriptor pins and action ledger](architecture/adr/0006-descriptor-pins-and-action-ledger.md)
 
@@ -21,7 +21,7 @@
 - [Agent Audit Integrity](agent-audit-integrity.md)
 - [Policy Engine Core](policy-engine.md) — pure transport-neutral v1 profile decision core and its compatibility guarantees.
 - [Policy-as-Code Tooling](policy-as-code.md) — validate active configuration, test policy decisions and explain matched rules with versioned JSON contracts.
-- [MCP stdio proxy](mcp-proxy.md)
+- [MCP stdio proxy, capability leases and invocation-bound operator approval](mcp-proxy.md)
 - [Policy ledger lifecycle](policy-ledger-lifecycle.md)
 - [Release and CI policy](release-policy.md)
 - [Pre-major forward-compatibility audit template](release-audits/TEMPLATE.md)

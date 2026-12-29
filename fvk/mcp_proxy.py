@@ -219,6 +219,23 @@ def _mcp_request_inspection_view(params: Dict[str, Any]) -> Dict[str, Any]:
     return inspected
 
 
+def _approval_request_context(params: Dict[str, Any]) -> Dict[str, Any]:
+    """Return every semantic MCP param for approval binding, except progressToken.
+
+    In particular, keep opaque requestState, inputResponses and vendor extensions
+    in the digest even though content inspection intentionally treats requestState
+    as opaque. None of these agent-originated fields can satisfy the approval
+    provider; they only make the approved invocation exact.
+    """
+    if not isinstance(params, dict):
+        raise MCPProxyError("approval context requires an MCP params object")
+    context = dict(params)
+    metadata = context.get("_meta")
+    if isinstance(metadata, dict) and "progressToken" in metadata:
+        context["_meta"] = {key: value for key, value in metadata.items() if key != "progressToken"}
+    return context
+
+
 def _mcp_result_inspection_view(result: Any) -> Any:
     """Exclude only the top-level opaque MRTR requestState from response inspection."""
     if isinstance(result, dict) and result.get("resultType") == "input_required":
@@ -718,6 +735,8 @@ def run_stdio_proxy(
     server_id: Optional[str] = None,
     agent_uid: Optional[int] = None,
     server_uid: Optional[int] = None,
+    approval_store: Optional[Path] = None,
+    approval_timeout_seconds: int = 120,
 ) -> int:
     """Run an upstream MCP stdio server and guard tool, resource and prompt boundaries."""
     input_stream = cast(BinaryIO, stdin if stdin is not None else getattr(sys.stdin, "buffer", sys.stdin))
@@ -769,6 +788,12 @@ def run_stdio_proxy(
         capability_store, capability_lease_id, capability_state_dir, task_id, server_id, agent_uid, server_uid
     )
     capability_requested = any(value is not None for value in capability_values)
+    if approval_store is not None and not capability_requested:
+        error_stream.write("[FVK MCP] --approval-store requires strict capability mode\n")
+        return 2
+    if isinstance(approval_timeout_seconds, bool) or not isinstance(approval_timeout_seconds, int) or not 1 <= approval_timeout_seconds <= 600:
+        error_stream.write("[FVK MCP] approval timeout must be between 1 and 600 seconds\n")
+        return 2
     if capability_requested and not all(value is not None for value in capability_values):
         error_stream.write(
             "[FVK MCP] capability mode requires --capability-store, --capability-lease, "
@@ -818,6 +843,8 @@ def run_stdio_proxy(
                 cast(str, server_id),
                 cast(int, agent_uid),
                 cast(int, server_uid),
+                approval_store=approval_store,
+                approval_timeout_seconds=approval_timeout_seconds,
             )
             # Never disclose the opaque lease handle on a stream/log path that may
             # be observable by the downstream agent. Its location stays in the
@@ -836,7 +863,8 @@ def run_stdio_proxy(
                 release_capability_registry_lock(descriptor)
 
         def _authorize_capability(
-            method_name: str, target_name: str, args: Dict[str, Any]
+            method_name: str, target_name: str, args: Dict[str, Any],
+            request_context: Optional[Dict[str, Any]] = None,
         ) -> Tuple[bool, Optional[int]]:
             if capability_context is None:
                 return True, None
@@ -847,6 +875,7 @@ def run_stdio_proxy(
                     target_name,
                     args,
                     hold_registry_lock=True,
+                    request_context=request_context,
                 )
                 descriptor = int(report["_registry_lock_fd"])
                 active_capability_registry_locks.add(descriptor)
@@ -1473,7 +1502,7 @@ def run_stdio_proxy(
                 "_meta": {
                     _PROTOCOL_VERSION_KEY: CURRENT_MCP_VERSION,
                     "io.modelcontextprotocol/clientCapabilities": {},
-                    "io.modelcontextprotocol/clientInfo": {"name": "ForgottenVaultKeys", "version": "1.13.0"},
+                    "io.modelcontextprotocol/clientInfo": {"name": "ForgottenVaultKeys", "version": "1.14.0"},
                 },
             },
         }
@@ -1950,7 +1979,7 @@ def run_stdio_proxy(
                     continue
                 capability_arguments = params.get("arguments", {}) if kind == "prompt" else {}
                 capability_allowed, capability_reservation_fd = _authorize_capability(
-                    method, identifier, capability_arguments
+                    method, identifier, capability_arguments, _approval_request_context(params)
                 )
                 if not capability_allowed:
                     try:
@@ -2101,7 +2130,7 @@ def run_stdio_proxy(
                     continue
 
                 capability_allowed, capability_reservation_fd = _authorize_capability(
-                    method, tool_name, arguments
+                    method, tool_name, arguments, _approval_request_context(params)
                 )
                 if not capability_allowed:
                     try:

@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://forgottenvaultkeys.dev/schemas/fvk.approval-decision.v1.schema.json",
+  "title": "ForgottenVaultKeys Operator Approval Decision v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "schema_version",
+    "request_id",
+    "request_sha256",
+    "invocation_sha256",
+    "nonce",
+    "decision",
+    "approver_uid",
+    "decided_at"
+  ],
+  "properties": {
+    "schema": {
+      "const": "fvk.approval-decision.v1"
+    },
+    "schema_version": {
+      "const": 1
+    },
+    "request_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{32}$"
+    },
+    "request_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "invocation_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "nonce": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "decision": {
+      "enum": [
+        "approve",
+        "deny"
+      ]
+    },
+    "approver_uid": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "decided_at": {
+      "type": "integer",
+      "minimum": 0
+    }
+  }
+}

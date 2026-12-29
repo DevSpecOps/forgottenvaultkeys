@@ -1,10 +1,10 @@
 """
-ForgottenVaultKeys (fvk) v1.13.0 — Zero-dependency secret scanner, AI-agent
+ForgottenVaultKeys (fvk) v1.14.0 — Zero-dependency secret scanner, AI-agent
 security adapter, Policy-as-Code tooling, immutable trusted policy store,
 transport-neutral agent policy engine, MCP stdio policy proxy, HMAC audit tooling, adaptive Markov
 false-positive suppressor, AST blast-radius analyzer and Merkle commit shield.
 """
-__version__ = "1.13.0"
+__version__ = "1.14.0"
 
 from fvk.adaptive_ml import load_local_markov_profile, train_local_markov_profile
 from fvk.agent_adapter import AgentGuardAdapter, AgentGuardBlockedError
@@ -26,6 +26,19 @@ from fvk.agent_policy import (
     verify_mcp_policy_archive_chain,
     verify_mcp_policy_checkpoint,
     verify_mcp_tool_policy_log,
+)
+from fvk.approval import (
+    ApprovalDenied,
+    ApprovalError,
+    ApprovalGrant,
+    ApprovalProvider,
+    ApprovalStoreContext,
+    FileApprovalProvider,
+    decide_approval_request,
+    initialize_approval_store,
+    list_approval_requests,
+    load_approval_store_context,
+    prune_approval_requests,
 )
 from fvk.attestation import (
     compute_merkle_root,
@@ -108,6 +121,17 @@ __all__ = [
     "load_vault_env",
     "markov_log_likelihood",
     "MCPProxyError",
+    "ApprovalError",
+    "ApprovalDenied",
+    "ApprovalGrant",
+    "ApprovalProvider",
+    "ApprovalStoreContext",
+    "FileApprovalProvider",
+    "initialize_approval_store",
+    "load_approval_store_context",
+    "list_approval_requests",
+    "decide_approval_request",
+    "prune_approval_requests",
     "CapabilityLeaseContext",
     "CapabilityLeaseDenied",
     "CapabilityLeaseError",
