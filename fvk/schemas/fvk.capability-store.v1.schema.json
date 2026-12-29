@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://forgottenvaultkeys.dev/schemas/fvk.capability-store.v1.schema.json",
+  "title": "ForgottenVaultKeys Capability Store Manifest v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "schema_version", "policy_sha256", "owner_uid", "owner_gid", "created_at"],
+  "properties": {
+    "schema": {"const": "fvk.capability-store.v1"},
+    "schema_version": {"const": 1},
+    "policy_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "owner_uid": {"type": "integer", "minimum": 0},
+    "owner_gid": {"type": "integer", "minimum": 0},
+    "created_at": {"type": "integer", "minimum": 0}
+  }
+}

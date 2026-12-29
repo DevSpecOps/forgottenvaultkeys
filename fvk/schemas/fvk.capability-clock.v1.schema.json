@@ -1,0 +1,12 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://forgottenvaultkeys.dev/schemas/fvk.capability-clock.v1.schema.json",
+  "title": "ForgottenVaultKeys Runtime Capability Clock v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "last_seen"],
+  "properties": {
+    "schema": {"const": "fvk.capability-clock.v1"},
+    "last_seen": {"type": "integer", "minimum": 0}
+  }
+}

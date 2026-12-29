@@ -49,6 +49,7 @@ _POLICY_REASONS = {
     "agent_guard_error",
     "res_block",
     "res_error",
+    "capability_lease_deny",
 }
 _POLICY_DECISIONS = {"allow", "deny"}
 _HEX_32 = re.compile(r"^[0-9a-f]{32}$")

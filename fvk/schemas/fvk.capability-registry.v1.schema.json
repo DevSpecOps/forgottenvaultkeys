@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://forgottenvaultkeys.dev/schemas/fvk.capability-registry.v1.schema.json",
+  "title": "ForgottenVaultKeys Capability Registry v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "schema_version", "policy_sha256", "lease_digests", "revoked"],
+  "properties": {
+    "schema": {"const": "fvk.capability-registry.v1"},
+    "schema_version": {"const": 1},
+    "policy_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "lease_digests": {
+      "type": "object",
+      "maxProperties": 4096,
+      "propertyNames": {"pattern": "^[0-9a-f]{32}$"},
+      "additionalProperties": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+    },
+    "revoked": {
+      "type": "array",
+      "maxItems": 4096,
+      "uniqueItems": true,
+      "items": {"type": "string", "pattern": "^[0-9a-f]{32}$"}
+    }
+  }
+}

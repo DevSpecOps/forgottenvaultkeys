@@ -1,0 +1,907 @@
+"""Adversarial coverage for operator-issued capability leases and MCP enforcement."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import stat
+import sys
+import tempfile
+import threading
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any, Dict, List
+from unittest import mock
+
+from jsonschema import Draft202012Validator
+
+from fvk.capability_leases import (
+    CAPABILITY_LEASE_SCHEMA,
+    CapabilityLeaseContext,
+    CapabilityLeaseDenied,
+    CapabilityLeaseError,
+    _arguments_match,
+    _assert_untrusted_uid_excluded_from_operator_groups,
+    _validate_constraints,
+    _validate_runtime_state_dir,
+    attenuate_capability_lease,
+    authorize_capability_invocation,
+    initialize_capability_store,
+    issue_capability_lease,
+    load_capability_lease_context,
+    release_capability_registry_lock,
+    revoke_capability_lease,
+    verify_capability_lease,
+)
+from fvk.policy_store import install_policy_store
+
+POLICY = '''[agent_guard]
+mode = "block"
+default_profile = "trusted"
+
+[agent_guard.profiles.trusted]
+agents = ["codex"]
+allow_tools = ["read_file", "list_files", "delete_file"]
+deny_tools = []
+allow_resources = ["file:///workspace/docs/*"]
+deny_resources = []
+allow_prompts = ["review"]
+deny_prompts = []
+'''
+
+
+def _action(
+    method: str = "tools/call",
+    target: str = "read_file",
+    path_prefix: str = "/workspace/docs",
+) -> Dict[str, Any]:
+    if method == "resources/read":
+        return {
+            "method": method,
+            "target": target,
+            "constraints": {"allowed_keys": [], "required_keys": [], "properties": {}},
+        }
+    if method == "prompts/get":
+        return {
+            "method": method,
+            "target": target,
+            "constraints": {
+                "allowed_keys": ["language"],
+                "required_keys": [],
+                "properties": {"language": {"op": "one_of", "values": ["en", "ru"]}},
+            },
+        }
+    return {
+        "method": method,
+        "target": target,
+        "constraints": {
+            "allowed_keys": ["path", "recursive"],
+            "required_keys": ["path"],
+            "properties": {
+                "path": {"op": "path_prefix", "value": path_prefix},
+                "recursive": {"op": "equals", "value": False},
+            },
+        },
+    }
+
+
+def _spec(
+    agent_uid: int,
+    *,
+    ttl: int = 600,
+    max_uses: int = 20,
+    rate_limit: Any = None,
+    approval: str = "never",
+    actions: Any = None,
+    not_before_seconds: int = 0,
+    server_uid: Any = None,
+) -> Dict[str, Any]:
+    return {
+        "principal": "codex",
+        "agent_uid": agent_uid,
+        "server_uid": agent_uid + 1 if server_uid is None else server_uid,
+        "task_id": "review-task",
+        "session_id": "session-001",
+        "server_id": "workspace-files",
+        "ttl_seconds": ttl,
+        "not_before_seconds": not_before_seconds,
+        "max_uses": max_uses,
+        "rate_limit": rate_limit,
+        "approval": approval,
+        "actions": [_action()] if actions is None else actions,
+    }
+
+
+@unittest.skipUnless(sys.platform.startswith("linux") or sys.platform == "darwin", "POSIX capability registry tests")
+class CapabilityLeaseStoreTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory(dir=str(Path.home()))
+        self.base = Path(self.temporary.name)
+        self.project = self.base / "project"
+        self.project.mkdir(mode=0o700)
+        self.source = self.project / ".fvk.toml"
+        self.source.write_text(POLICY, encoding="utf-8")
+        self.policy_parent = self.base / "policy-parent"
+        self.policy_parent.mkdir(mode=0o750)
+        self.policy_store = self.policy_parent / "trusted-policy"
+        self.policy_report = install_policy_store(self.source, self.policy_store, project_root=self.project)
+        self.capability_parent = self.base / "capability-parent"
+        self.capability_parent.mkdir(mode=0o2750)
+        self.capability_parent.chmod(0o2750)
+        self.capability_store = self.capability_parent / "capabilities"
+        self.store_report = initialize_capability_store(
+            self.capability_store,
+            self.policy_store,
+            self.policy_report["policy_sha256"],
+            self.project,
+        )
+        self.agent_uid = os.geteuid() + 1001 if os.geteuid() != 1001 else 1002
+        self.server_uid = self.agent_uid + 1
+        self.base_spec = _spec(self.agent_uid)
+
+    def tearDown(self) -> None:
+        self.temporary.cleanup()
+
+    def _issue(self, spec: Any = None) -> Dict[str, Any]:
+        return issue_capability_lease(self.capability_store, self.project, self.base_spec if spec is None else spec)
+
+    def test_capability_schemas_validate_generated_records_and_reject_invalid_records(self):
+        schema_root = Path(__import__("fvk").__file__).parent / "schemas"
+        expected = {
+            "fvk.capability-store.v1.schema.json",
+            "fvk.capability-registry.v1.schema.json",
+            "fvk.capability-lease.v1.schema.json",
+            "fvk.capability-usage.v1.schema.json",
+            "fvk.capability-clock.v1.schema.json",
+        }
+        validators = {}
+        for name in expected:
+            with self.subTest(schema=name):
+                document = json.loads((schema_root / name).read_text(encoding="utf-8"))
+                self.assertEqual(document["$schema"], "https://json-schema.org/draft/2020-12/schema")
+                self.assertFalse(document.get("additionalProperties", True) is True)
+                Draft202012Validator.check_schema(document)
+                validators[name] = Draft202012Validator(document)
+
+        lease_schema = json.loads((schema_root / "fvk.capability-lease.v1.schema.json").read_text(encoding="utf-8"))
+        self.assertIn("server_uid", lease_schema["required"])
+        self.assertEqual(lease_schema["properties"]["server_uid"]["minimum"], 1)
+
+        issued = self._issue()
+        lease_path = self.capability_store / "leases" / (issued["lease_id"] + ".json")
+        fixtures = {
+            "fvk.capability-store.v1.schema.json": json.loads(
+                (self.capability_store / "manifest.json").read_text(encoding="utf-8")
+            ),
+            "fvk.capability-registry.v1.schema.json": json.loads(
+                (self.capability_store / "registry.json").read_text(encoding="utf-8")
+            ),
+            "fvk.capability-lease.v1.schema.json": json.loads(lease_path.read_text(encoding="utf-8")),
+            "fvk.capability-usage.v1.schema.json": {
+                "schema": "fvk.capability-usage.v1",
+                "lease_id": issued["lease_id"],
+                "uses": 1,
+                "timestamps": [],
+            },
+            "fvk.capability-clock.v1.schema.json": {
+                "schema": "fvk.capability-clock.v1",
+                "last_seen": issued["issued_at"],
+            },
+        }
+        for name, fixture in fixtures.items():
+            with self.subTest(valid_fixture=name):
+                self.assertEqual(list(validators[name].iter_errors(fixture)), [])
+
+        invalid_fixtures = {
+            "fvk.capability-store.v1.schema.json": {
+                **fixtures["fvk.capability-store.v1.schema.json"], "unexpected": True
+            },
+            "fvk.capability-registry.v1.schema.json": {
+                **fixtures["fvk.capability-registry.v1.schema.json"], "unexpected": True
+            },
+            "fvk.capability-lease.v1.schema.json": {
+                **fixtures["fvk.capability-lease.v1.schema.json"], "server_uid": 0
+            },
+            "fvk.capability-usage.v1.schema.json": {
+                **fixtures["fvk.capability-usage.v1.schema.json"], "uses": -1
+            },
+            "fvk.capability-clock.v1.schema.json": {
+                **fixtures["fvk.capability-clock.v1.schema.json"], "last_seen": True
+            },
+        }
+        for name, fixture in invalid_fixtures.items():
+            with self.subTest(invalid_fixture=name):
+                self.assertTrue(list(validators[name].iter_errors(fixture)))
+
+    def test_operator_store_and_root_lease_are_immutable_and_digest_indexed(self):
+        issued = self._issue()
+        store_stat = self.capability_store.stat()
+        leases_stat = (self.capability_store / "leases").stat()
+        lease_path = self.capability_store / "leases" / (issued["lease_id"] + ".json")
+        registry_path = self.capability_store / "registry.json"
+        lock_path = self.capability_store / ".registry.lock"
+        self.assertEqual(stat.S_IMODE(store_stat.st_mode), 0o2750)
+        self.assertEqual(stat.S_IMODE(leases_stat.st_mode), 0o2750)
+        self.assertTrue(store_stat.st_mode & stat.S_ISGID)
+        self.assertEqual(leases_stat.st_gid, store_stat.st_gid)
+        self.assertEqual(stat.S_IMODE(lease_path.stat().st_mode), 0o440)
+        self.assertEqual(stat.S_IMODE(lock_path.stat().st_mode), 0o640)
+        self.assertEqual(lock_path.stat().st_uid, store_stat.st_uid)
+        self.assertEqual(lock_path.stat().st_gid, store_stat.st_gid)
+        self.assertEqual(lease_path.stat().st_uid, store_stat.st_uid)
+        self.assertEqual(lease_path.stat().st_gid, store_stat.st_gid)
+        registry = json.loads(registry_path.read_text(encoding="utf-8"))
+        raw = lease_path.read_bytes()
+        import hashlib
+        self.assertEqual(registry["lease_digests"][issued["lease_id"]], hashlib.sha256(raw).hexdigest())
+        self.assertEqual(issued["schema"], CAPABILITY_LEASE_SCHEMA)
+        self.assertEqual(issued["agent_uid"], self.agent_uid)
+
+    def test_root_lease_cannot_bind_agent_or_server_to_operator_uid(self):
+        operator_uid = self.store_report["owner_uid"]
+        if operator_uid == 0:
+            with self.assertRaisesRegex(CapabilityLeaseError, "positive non-root OS UID"):
+                self._issue(_spec(operator_uid, server_uid=self.server_uid))
+            with self.assertRaisesRegex(CapabilityLeaseError, "positive non-root OS UID"):
+                self._issue(_spec(self.agent_uid, server_uid=operator_uid))
+        else:
+            with self.assertRaisesRegex(CapabilityLeaseError, "differ from the operator"):
+                self._issue(_spec(operator_uid, server_uid=self.server_uid))
+            with self.assertRaisesRegex(CapabilityLeaseError, "differ from the operator"):
+                self._issue(_spec(self.agent_uid, server_uid=operator_uid))
+        with self.assertRaisesRegex(CapabilityLeaseError, "separate OS accounts"):
+            self._issue(_spec(self.agent_uid, server_uid=self.agent_uid))
+
+    def test_only_the_operator_owner_can_issue_attenuate_or_revoke(self):
+        with mock.patch("fvk.capability_leases.os.geteuid", return_value=self.store_report["owner_uid"] + 1000):
+            with self.assertRaisesRegex(CapabilityLeaseError, "only the operator store owner"):
+                self._issue()
+
+    def test_lease_is_bound_to_principal_uid_task_session_server_and_policy(self):
+        issued = self._issue()
+        report = verify_capability_lease(
+            self.capability_store,
+            self.project,
+            issued["lease_id"],
+            self.policy_report["policy_sha256"],
+            principal="codex",
+            task_id="review-task",
+            session_id="session-001",
+            server_id="workspace-files",
+            agent_uid=self.agent_uid,
+            server_uid=self.server_uid,
+        )
+        self.assertTrue(report["valid"])
+        for binding, wrong in (
+            ("principal", "other-agent"),
+            ("task_id", "other-task"),
+            ("session_id", "other-session"),
+            ("server_id", "other-server"),
+            ("agent_uid", self.agent_uid + 2),
+            ("server_uid", self.server_uid + 1),
+        ):
+            with self.subTest(binding=binding):
+                kwargs = {
+                    "principal": "codex",
+                    "task_id": "review-task",
+                    "session_id": "session-001",
+                    "server_id": "workspace-files",
+                    "agent_uid": self.agent_uid,
+                }
+                kwargs[binding] = wrong
+                with self.assertRaises(CapabilityLeaseDenied):
+                    verify_capability_lease(
+                        self.capability_store,
+                        self.project,
+                        issued["lease_id"],
+                        self.policy_report["policy_sha256"],
+                        **kwargs,
+                    )
+
+    def test_policy_digest_mismatch_and_tampered_lease_are_rejected(self):
+        issued = self._issue()
+        wrong_digest = "0" * 64 if self.policy_report["policy_sha256"] != "0" * 64 else "1" * 64
+        with self.assertRaisesRegex(CapabilityLeaseError, "different trusted policy digest|does not match the active trusted policy"):
+            verify_capability_lease(self.capability_store, self.project, issued["lease_id"], wrong_digest)
+
+        lease_path = self.capability_store / "leases" / (issued["lease_id"] + ".json")
+        lease_path.chmod(0o640)
+        document = json.loads(lease_path.read_text(encoding="utf-8"))
+        document["max_uses"] = 99999
+        lease_path.write_text(json.dumps(document), encoding="utf-8")
+        lease_path.chmod(0o440)
+        with self.assertRaisesRegex(CapabilityLeaseError, "does not match the operator registry digest"):
+            verify_capability_lease(self.capability_store, self.project, issued["lease_id"], self.policy_report["policy_sha256"])
+
+    def test_expiry_and_not_before_are_enforced_without_clock_leeway(self):
+        issued = self._issue(_spec(self.agent_uid, ttl=90, not_before_seconds=30))
+        with self.assertRaises(CapabilityLeaseDenied):
+            verify_capability_lease(
+                self.capability_store, self.project, issued["lease_id"], self.policy_report["policy_sha256"], now=issued["issued_at"]
+            )
+        self.assertTrue(
+            verify_capability_lease(
+                self.capability_store, self.project, issued["lease_id"], self.policy_report["policy_sha256"], now=issued["not_before"]
+            )["valid"]
+        )
+        with self.assertRaises(CapabilityLeaseDenied):
+            verify_capability_lease(
+                self.capability_store, self.project, issued["lease_id"], self.policy_report["policy_sha256"], now=issued["expires_at"]
+            )
+
+    def test_argument_constraint_grammar_is_bounded_and_type_aware(self):
+        action = _action()
+        constraints = _validate_constraints(action["constraints"])
+        self.assertTrue(_arguments_match({"path": "/workspace/docs/a.md", "recursive": False}, constraints))
+        self.assertFalse(_arguments_match({"path": "/workspace/docs/a.md", "recursive": True}, constraints))
+        self.assertFalse(_arguments_match({"path": "/workspace/docs/a.md", "extra": 1}, constraints))
+        self.assertFalse(_arguments_match({"path": "/workspace/docs/../secrets.txt"}, constraints))
+        self.assertFalse(_arguments_match({"path": "/workspace/docsmith/secrets.txt"}, constraints))
+        self.assertFalse(_arguments_match({"path": "/workspace/docs/secret\nfile"}, constraints))
+        self.assertFalse(_arguments_match({"path": "/workspace/docs/secret\x00file"}, constraints))
+        unconstrained_scalar = _validate_constraints({
+            "allowed_keys": ["payload"], "required_keys": ["payload"], "properties": {}
+        })
+        self.assertTrue(_arguments_match({"payload": "bounded scalar"}, unconstrained_scalar))
+        self.assertFalse(_arguments_match({"payload": {"nested": "object"}}, unconstrained_scalar))
+        self.assertFalse(_arguments_match({"payload": ["nested", "array"]}, unconstrained_scalar))
+        self.assertFalse(_arguments_match({"payload": float("nan")}, unconstrained_scalar))
+        self.assertFalse(_arguments_match({"payload": "x" * 1025}, unconstrained_scalar))
+        self.assertFalse(_arguments_match({"payload": 2 ** 63}, unconstrained_scalar))
+        with self.assertRaisesRegex(CapabilityLeaseError, "between 0 and 1024"):
+            _validate_constraints({
+                "allowed_keys": ["payload"], "required_keys": ["payload"],
+                "properties": {"payload": {"op": "max_length", "max": 1025}},
+            })
+        with self.assertRaisesRegex(CapabilityLeaseError, "unsupported argument constraint"):
+            _validate_constraints({
+                "allowed_keys": ["path"], "required_keys": ["path"],
+                "properties": {"path": {"op": "regex", "pattern": ".*"}},
+            })
+        with self.assertRaisesRegex(CapabilityLeaseError, "backslashes"):
+            _validate_constraints({
+                "allowed_keys": ["path"], "required_keys": ["path"],
+                "properties": {"path": {"op": "path_prefix", "value": "C:\\workspace"}},
+            })
+        with self.assertRaisesRegex(CapabilityLeaseError, "control characters"):
+            _validate_constraints({
+                "allowed_keys": ["path"], "required_keys": ["path"],
+                "properties": {"path": {"op": "path_prefix", "value": "/workspace/docs\n"}},
+            })
+
+    def test_malformed_action_approval_and_nonfinite_range_types_fail_closed(self):
+        malformed_specs = [
+            _spec(self.agent_uid, actions=[{"method": ["tools/call"], "target": "read_file", "constraints": _action()["constraints"]}]),
+            dict(_spec(self.agent_uid), approval=[]),
+            _spec(self.agent_uid, actions=[{
+                "method": "tools/call", "target": "read_file",
+                "constraints": {"allowed_keys": ["limit"], "required_keys": ["limit"],
+                                 "properties": {"limit": {"op": "number_range", "min": 10 ** 1000}}},
+            }]),
+        ]
+        for spec in malformed_specs:
+            with self.subTest(spec=spec):
+                with self.assertRaises(CapabilityLeaseError):
+                    issue_capability_lease(self.capability_store, self.project, spec)
+
+    def test_empty_and_unknown_argument_keys_are_denied(self):
+        constraints = _validate_constraints({"allowed_keys": [], "required_keys": [], "properties": {}})
+        self.assertTrue(_arguments_match({}, constraints))
+        self.assertFalse(_arguments_match({"anything": 1}, constraints))
+
+    def test_rate_budget_and_use_budget_are_both_enforced(self):
+        issued = self._issue(_spec(self.agent_uid, max_uses=4, rate_limit={"max_calls": 2, "window_seconds": 60}))
+        context, chain = self._budget_context(issued, max_uses=4, rate={"max_calls": 2, "window_seconds": 60})
+        with self._authorization_mocks(context, chain):
+            timestamp = issued["issued_at"] + 1
+            self.assertTrue(authorize_capability_invocation(context, "tools/call", "read_file", {"path": "/workspace/docs/a"}, now=timestamp)["allowed"])
+            self.assertTrue(authorize_capability_invocation(context, "tools/call", "read_file", {"path": "/workspace/docs/b"}, now=timestamp + 1)["allowed"])
+            with self.assertRaisesRegex(CapabilityLeaseDenied, "rate limit"):
+                authorize_capability_invocation(context, "tools/call", "read_file", {"path": "/workspace/docs/c"}, now=timestamp + 2)
+            self.assertTrue(authorize_capability_invocation(context, "tools/call", "read_file", {"path": "/workspace/docs/d"}, now=timestamp + 61)["allowed"])
+            self.assertTrue(authorize_capability_invocation(context, "tools/call", "read_file", {"path": "/workspace/docs/e"}, now=timestamp + 121)["allowed"])
+            with self.assertRaisesRegex(CapabilityLeaseDenied, "maximum-use budget"):
+                authorize_capability_invocation(context, "tools/call", "read_file", {"path": "/workspace/docs/f"}, now=timestamp + 122)
+
+    def test_invalid_arguments_do_not_consume_a_use_budget(self):
+        issued = self._issue(_spec(self.agent_uid, max_uses=1))
+        context, chain = self._budget_context(issued, max_uses=1)
+        with self._authorization_mocks(context, chain):
+            with self.assertRaises(CapabilityLeaseDenied):
+                authorize_capability_invocation(context, "tools/call", "read_file", {"path": "/workspace/private.txt"}, now=issued["issued_at"] + 1)
+            self.assertTrue(authorize_capability_invocation(context, "tools/call", "read_file", {"path": "/workspace/docs/a"}, now=issued["issued_at"] + 2)["allowed"])
+
+    def test_wall_clock_rollback_fails_closed_after_first_use(self):
+        issued = self._issue(_spec(self.agent_uid, max_uses=10))
+        context, chain = self._budget_context(issued, max_uses=10)
+        with self._authorization_mocks(context, chain):
+            timestamp = issued["issued_at"] + 10
+            authorize_capability_invocation(context, "tools/call", "read_file", {"path": "/workspace/docs/a"}, now=timestamp)
+            with self.assertRaisesRegex(CapabilityLeaseDenied, "clock moved backwards"):
+                authorize_capability_invocation(context, "tools/call", "read_file", {"path": "/workspace/docs/b"}, now=timestamp - 1)
+
+    def test_concurrent_calls_cannot_overspend_a_use_budget(self):
+        issued = self._issue(_spec(self.agent_uid, max_uses=5))
+        context, chain = self._budget_context(issued, max_uses=5)
+        result_lock = threading.Lock()
+        outcomes: List[bool] = []
+
+        def invoke(index: int) -> None:
+            try:
+                authorize_capability_invocation(
+                    context, "tools/call", "read_file", {"path": "/workspace/docs/file"},
+                    now=issued["issued_at"] + 1,
+                )
+                outcome = True
+            except CapabilityLeaseDenied:
+                outcome = False
+            with result_lock:
+                outcomes.append(outcome)
+
+        with self._authorization_mocks(context, chain):
+            with ThreadPoolExecutor(max_workers=12) as executor:
+                list(executor.map(invoke, range(12)))
+        self.assertEqual(outcomes.count(True), 5)
+        self.assertEqual(outcomes.count(False), 7)
+
+    def test_parent_lease_can_be_attenuated_but_child_cannot_broaden(self):
+        parent_spec = _spec(
+            self.agent_uid,
+            ttl=500,
+            max_uses=100,
+            rate_limit={"max_calls": 20, "window_seconds": 60},
+        )
+        parent = self._issue(parent_spec)
+        child_spec = _spec(
+            self.agent_uid,
+            ttl=300,
+            max_uses=10,
+            rate_limit={"max_calls": 5, "window_seconds": 60},
+            actions=[_action(path_prefix="/workspace/docs/public")],
+        )
+        child = attenuate_capability_lease(self.capability_store, self.project, parent["lease_id"], child_spec)
+        report = verify_capability_lease(
+            self.capability_store, self.project, child["lease_id"], self.policy_report["policy_sha256"]
+        )
+        self.assertEqual(report["parent_chain"], [parent["lease_id"], child["lease_id"]])
+        self.assertEqual(report["max_uses"], 10)
+
+        broader = _spec(
+            self.agent_uid,
+            ttl=300,
+            max_uses=10,
+            rate_limit={"max_calls": 5, "window_seconds": 60},
+            actions=[_action(path_prefix="/workspace")],
+        )
+        with self.assertRaisesRegex(CapabilityLeaseError, "broaden"):
+            attenuate_capability_lease(self.capability_store, self.project, parent["lease_id"], broader)
+
+    def test_attenuation_rejects_longer_lifetime_more_budget_and_new_actions(self):
+        parent = self._issue(_spec(self.agent_uid, ttl=300, max_uses=5, rate_limit={"max_calls": 2, "window_seconds": 30}))
+        candidates = [
+            _spec(self.agent_uid, ttl=500, max_uses=2, rate_limit={"max_calls": 1, "window_seconds": 30}),
+            _spec(self.agent_uid, ttl=200, max_uses=6, rate_limit={"max_calls": 1, "window_seconds": 30}),
+            _spec(self.agent_uid, ttl=200, max_uses=2, rate_limit={"max_calls": 1, "window_seconds": 10}),
+            _spec(self.agent_uid, ttl=200, max_uses=2, actions=[_action(target="delete_file")]),
+        ]
+        for spec in candidates:
+            with self.subTest(spec=spec):
+                with self.assertRaises(CapabilityLeaseError):
+                    attenuate_capability_lease(self.capability_store, self.project, parent["lease_id"], spec)
+
+    def test_approval_requirement_cannot_be_removed_and_runtime_fails_closed(self):
+        parent = self._issue(_spec(self.agent_uid, approval="required"))
+        child = _spec(self.agent_uid, approval="never")
+        with self.assertRaisesRegex(CapabilityLeaseError, "broaden"):
+            attenuate_capability_lease(self.capability_store, self.project, parent["lease_id"], child)
+        required = self._issue(_spec(self.agent_uid, approval="required"))
+        context, chain = self._budget_context(required, max_uses=20, approval="required")
+        with self._authorization_mocks(context, chain):
+            with self.assertRaisesRegex(CapabilityLeaseDenied, "requires an approval provider"):
+                authorize_capability_invocation(context, "tools/call", "read_file", {"path": "/workspace/docs/a"})
+
+    def test_revoking_parent_invalidates_every_descendant(self):
+        parent = self._issue(_spec(self.agent_uid, ttl=500, max_uses=10))
+        child = attenuate_capability_lease(
+            self.capability_store,
+            self.project,
+            parent["lease_id"],
+            _spec(self.agent_uid, ttl=300, max_uses=5),
+        )
+        revoke_capability_lease(self.capability_store, self.project, parent["lease_id"])
+        with self.assertRaisesRegex(CapabilityLeaseDenied, "revoked"):
+            verify_capability_lease(self.capability_store, self.project, child["lease_id"], self.policy_report["policy_sha256"])
+
+    def test_missing_or_untrusted_registry_coordination_lock_fails_closed(self):
+        lock_path = self.capability_store / ".registry.lock"
+        lock_path.chmod(0o600)
+        with self.assertRaisesRegex(CapabilityLeaseError, "coordination lock"):
+            verify_capability_lease(
+                self.capability_store, self.project, "0" * 32, self.policy_report["policy_sha256"]
+            )
+        lock_path.chmod(0o640)
+        lock_path.unlink()
+        with self.assertRaisesRegex(CapabilityLeaseError, "coordination lock is missing or unsafe"):
+            issue_capability_lease(self.capability_store, self.project, self.base_spec)
+
+    def test_operator_revocation_waits_until_an_admitted_invocation_is_forwarded(self):
+        issued = self._issue()
+        from fvk.capability_leases import _shared_registry_lock
+        shared_fd = _shared_registry_lock(self.capability_store)
+        started = threading.Event()
+        completed = threading.Event()
+        results: List[Dict[str, Any]] = []
+
+        def revoke() -> None:
+            started.set()
+            results.append(revoke_capability_lease(self.capability_store, self.project, issued["lease_id"]))
+            completed.set()
+
+        worker = threading.Thread(target=revoke, name="capability-revocation-test", daemon=True)
+        worker.start()
+        self.assertTrue(started.wait(timeout=2))
+        self.assertFalse(completed.wait(timeout=0.1), "operator revoke bypassed a held gateway shared lock")
+        release_capability_registry_lock(shared_fd)
+        self.assertTrue(completed.wait(timeout=3), "operator revoke did not continue after gateway released the forwarding lock")
+        worker.join(timeout=1)
+        self.assertEqual(len(results), 1)
+        with self.assertRaises(CapabilityLeaseDenied):
+            verify_capability_lease(
+                self.capability_store, self.project, issued["lease_id"], self.policy_report["policy_sha256"]
+            )
+
+    def test_revocation_is_idempotent_and_unknown_ids_are_rejected(self):
+        issued = self._issue()
+        self.assertTrue(revoke_capability_lease(self.capability_store, self.project, issued["lease_id"])["revoked"])
+        self.assertTrue(revoke_capability_lease(self.capability_store, self.project, issued["lease_id"])["revoked"])
+        with self.assertRaises(CapabilityLeaseError):
+            revoke_capability_lease(self.capability_store, self.project, "0" * 32)
+
+    def test_runtime_state_directory_must_be_private_and_separate(self):
+        state = self.base / "runtime-state"
+        state.mkdir(mode=0o700)
+        self.assertEqual(
+            Path(_validate_runtime_state_dir(state, self.project, self.capability_store, self.policy_store, self.agent_uid, self.server_uid, self.store_report["owner_uid"])),
+            state.resolve(),
+        )
+        state.chmod(0o750)
+        with self.assertRaisesRegex(CapabilityLeaseError, "mode-0700"):
+            _validate_runtime_state_dir(state, self.project, self.capability_store, self.policy_store, self.agent_uid, self.server_uid, self.store_report["owner_uid"])
+        state.chmod(0o700)
+        inside_project = self.project / "state"
+        inside_project.mkdir(mode=0o700)
+        with self.assertRaisesRegex(CapabilityLeaseError, "separate"):
+            _validate_runtime_state_dir(inside_project, self.project, self.capability_store, self.policy_store, self.agent_uid, self.server_uid, self.store_report["owner_uid"])
+
+        agent_parent = self.base / "agent-owned-parent"
+        agent_parent.mkdir(mode=0o755)
+        os.chown(agent_parent, self.agent_uid, os.getegid())
+        isolated_state = agent_parent / "state"
+        isolated_state.mkdir(mode=0o700)
+        os.chown(isolated_state, os.geteuid(), os.getegid())
+        with self.assertRaisesRegex(CapabilityLeaseError, "agent-facing runtime identity"):
+            _validate_runtime_state_dir(isolated_state, self.project, self.capability_store, self.policy_store, self.agent_uid, self.server_uid, self.store_report["owner_uid"])
+
+    def test_agent_must_not_be_a_member_of_operator_store_groups(self):
+        from types import SimpleNamespace
+
+        with mock.patch("fvk.capability_leases.pwd.getpwuid", return_value=SimpleNamespace(pw_name="agent", pw_gid=1000)):
+            with mock.patch("fvk.capability_leases.os.getgrouplist", return_value=[1000, 2000]):
+                with self.assertRaisesRegex(CapabilityLeaseError, "member of an operator"):
+                    _assert_untrusted_uid_excluded_from_operator_groups(self.agent_uid, (2000,), "agent")
+            with mock.patch("fvk.capability_leases.os.getgrouplist", return_value=[1000, 3000]):
+                _assert_untrusted_uid_excluded_from_operator_groups(self.agent_uid, (2000,), "agent")
+
+    def test_missing_local_agent_account_fails_closed(self):
+        with mock.patch("fvk.capability_leases.pwd.getpwuid", side_effect=KeyError("missing")):
+            with self.assertRaisesRegex(CapabilityLeaseError, "must resolve to a local OS account"):
+                _assert_untrusted_uid_excluded_from_operator_groups(self.agent_uid, (os.getegid(),), "agent")
+
+    def test_context_loader_requires_three_distinct_identities_and_matches_lease_os_uid(self):
+        issued = self._issue()
+        state = self.base / "runtime-state"
+        state.mkdir(mode=0o700)
+        runtime_uid = os.geteuid() + 3001 if os.geteuid() != 3001 else 3002
+        agent_uid = self.agent_uid
+        owner_uid = runtime_uid + 1
+        owner_gid = os.getegid()
+        trusted_report = {"owner_uid": owner_uid, "owner_gid": owner_gid}
+        verified_lease = {"valid": True}
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch("fvk.capability_leases.os.geteuid", return_value=runtime_uid))
+            stack.enter_context(mock.patch("fvk.capability_leases._assert_untrusted_uid_excluded_from_operator_groups"))
+            stack.enter_context(mock.patch("fvk.capability_leases._check_protected_parent_chain"))
+            stack.enter_context(mock.patch("fvk.capability_leases.verify_policy_store", return_value=trusted_report))
+            stack.enter_context(mock.patch("fvk.capability_leases._load_chain_by_id", return_value=(
+                {"owner_uid": owner_uid, "owner_gid": owner_gid}, [], {}, Path("/unused")
+            )))
+            verify = stack.enter_context(mock.patch("fvk.capability_leases.verify_capability_lease", return_value=verified_lease))
+            stack.enter_context(mock.patch("fvk.capability_leases._validate_runtime_state_dir", return_value=state))
+            context = load_capability_lease_context(
+                self.capability_store, issued["lease_id"], self.project, state,
+                self.policy_store, self.policy_report["policy_sha256"],
+                "codex", "review-task", "session-001", "workspace-files", agent_uid, self.server_uid,
+            )
+            self.assertEqual(context.agent_uid, agent_uid)
+            self.assertEqual(context.owner_uid, owner_uid)
+            self.assertEqual(verify.call_args.kwargs["agent_uid"], agent_uid)
+            self.assertEqual(verify.call_args.kwargs["server_uid"], self.server_uid)
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch("fvk.capability_leases.os.geteuid", return_value=runtime_uid))
+            stack.enter_context(mock.patch("fvk.capability_leases._assert_untrusted_uid_excluded_from_operator_groups"))
+            stack.enter_context(mock.patch("fvk.capability_leases._check_protected_parent_chain"))
+            stack.enter_context(mock.patch("fvk.capability_leases.verify_policy_store", return_value=trusted_report))
+            stack.enter_context(mock.patch("fvk.capability_leases._load_chain_by_id", return_value=(
+                {"owner_uid": owner_uid, "owner_gid": owner_gid}, [], {}, Path("/unused")
+            )))
+            stack.enter_context(mock.patch(
+                "fvk.capability_leases.verify_capability_lease",
+                side_effect=CapabilityLeaseDenied("agent_uid mismatch"),
+            ))
+            stack.enter_context(mock.patch("fvk.capability_leases._validate_runtime_state_dir", return_value=state))
+            with self.assertRaises(CapabilityLeaseDenied):
+                load_capability_lease_context(
+                    self.capability_store, issued["lease_id"], self.project, state,
+                    self.policy_store, self.policy_report["policy_sha256"],
+                    "codex", "review-task", "session-001", "workspace-files", agent_uid, self.server_uid,
+                )
+
+    def test_cli_store_init_creates_operator_registry_bound_to_trusted_policy(self):
+        from fvk.scanner import main
+
+        parent = self.base / "cli-capability-parent"
+        parent.mkdir(mode=0o2750)
+        os.chown(parent, os.geteuid(), self.store_report["owner_gid"])
+        parent.chmod(0o2750)
+        target = parent / "cli-capabilities"
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            with self.assertRaises(SystemExit) as result:
+                main([
+                    "capability", "store-init", "--store", str(target),
+                    "--root", str(self.project), "--trusted-policy-store", str(self.policy_store),
+                    "--trusted-policy-sha256", self.policy_report["policy_sha256"], "--json",
+                ])
+        self.assertEqual(result.exception.code, 0)
+        report = json.loads(output.getvalue())
+        self.assertTrue(report["created"])
+        self.assertEqual(report["policy_sha256"], self.policy_report["policy_sha256"])
+        self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o2750)
+
+    def test_cli_store_issue_attenuate_verify_and_revoke(self):
+        from fvk.scanner import main
+
+        spec_path = self.base / "lease-spec.json"
+        spec_path.write_text(json.dumps(self.base_spec), encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            with self.assertRaises(SystemExit) as result:
+                main([
+                    "capability", "issue", "--store", str(self.capability_store),
+                    "--root", str(self.project), "--spec", str(spec_path), "--json",
+                ])
+        self.assertEqual(result.exception.code, 0)
+        issued = json.loads(output.getvalue())
+        self.assertTrue(verify_capability_lease(
+            self.capability_store, self.project, issued["lease_id"], self.policy_report["policy_sha256"]
+        )["valid"])
+
+        child_spec = _spec(self.agent_uid, ttl=300, max_uses=10)
+        child_path = self.base / "child-spec.json"
+        child_path.write_text(json.dumps(child_spec), encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            with self.assertRaises(SystemExit) as result:
+                main([
+                    "capability", "attenuate", "--store", str(self.capability_store),
+                    "--root", str(self.project), "--parent", issued["lease_id"],
+                    "--spec", str(child_path), "--json",
+                ])
+        self.assertEqual(result.exception.code, 0)
+        child = json.loads(output.getvalue())
+        verified = verify_capability_lease(
+            self.capability_store, self.project, child["lease_id"], self.policy_report["policy_sha256"]
+        )
+        self.assertEqual(verified["parent_chain"], [issued["lease_id"], child["lease_id"]])
+
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            with self.assertRaises(SystemExit) as result:
+                main([
+                    "capability", "verify", "--store", str(self.capability_store),
+                    "--root", str(self.project), "--lease", child["lease_id"],
+                    "--policy-sha256", self.policy_report["policy_sha256"],
+                    "--principal", "codex", "--agent-uid", str(self.agent_uid),
+                    "--server-uid", str(self.server_uid), "--task", "review-task",
+                    "--session", "session-001", "--server-id", "workspace-files", "--json",
+                ])
+        self.assertEqual(result.exception.code, 0)
+        self.assertTrue(json.loads(output.getvalue())["valid"])
+
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            with self.assertRaises(SystemExit) as result:
+                main([
+                    "capability", "revoke", "--store", str(self.capability_store),
+                    "--root", str(self.project), "--lease", issued["lease_id"], "--json",
+                ])
+        self.assertEqual(result.exception.code, 0)
+        self.assertTrue(json.loads(output.getvalue())["descendants_also_invalid"])
+
+    def test_mcp_capability_preflight_requires_all_trusted_launcher_bindings(self):
+        from fvk.mcp_proxy import run_stdio_proxy
+
+        errors = io.StringIO()
+        with mock.patch("fvk.mcp_proxy.subprocess.Popen") as popen:
+            status = run_stdio_proxy(
+                [sys.executable, "-c", "raise SystemExit(99)"],
+                self.project,
+                agent_id="codex",
+                session_id="session-001",
+                stderr=errors,
+                trusted_policy_store=self.policy_store,
+                trusted_policy_sha256=self.policy_report["policy_sha256"],
+                require_trusted_policy=True,
+                capability_store=self.capability_store,
+                capability_lease_id="0" * 32,
+                capability_state_dir=self.base / "missing-runtime-state",
+                task_id="review-task",
+                server_id="workspace-files",
+                agent_uid=self.agent_uid,
+                # server_uid intentionally missing
+            )
+        self.assertEqual(status, 2)
+        self.assertIn("--server-uid", errors.getvalue())
+        popen.assert_not_called()
+
+    def test_mcp_gateway_forwards_only_exactly_leased_tool_invocations(self):
+        from fvk.agent_policy import verify_mcp_tool_policy_log
+        from fvk.mcp_proxy import run_stdio_proxy
+
+        issued = self._issue(_spec(self.agent_uid, max_uses=5))
+        runtime_uid = os.geteuid() + 3001 if os.geteuid() != 3001 else 3002
+        state_dir = self.base / "gateway-runtime-state"
+        state_dir.mkdir(mode=0o700)
+        os.chown(state_dir, runtime_uid, os.getegid())
+        state_dir.chmod(0o700)
+        marker = self.base / "upstream-actions.jsonl"
+        upstream = (
+            "import json,os,sys\n"
+            "for line in sys.stdin:\n"
+            " m=json.loads(line); method=m.get('method')\n"
+            " if method == 'server/discover':\n"
+            "  result={'resultType':'complete','supportedVersions':['2026-07-28'],'capabilities':{},'ttlMs':30000,'cacheScope':'private'}\n"
+            " elif method == 'tools/call':\n"
+            "  with open(os.environ['FVK_CAPABILITY_MARKER'],'a') as f: f.write(m['params']['name'])\n"
+            "  result={'resultType':'complete','content':[{'type':'text','text':'executed'}],'isError':False}\n"
+            " else:\n"
+            "  result={'resultType':'complete'}\n"
+            " if m.get('id') is not None:\n"
+            "  print(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':result}),flush=True)\n"
+        )
+        base_meta = {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {"name": "FVK-capability-test", "version": "1.13.0"},
+        }
+        requests = [
+            {"jsonrpc": "2.0", "id": 71, "method": "tools/call", "params": {"_meta": base_meta, "name": "read_file", "arguments": {"path": "/workspace/docs/readme.md"}}},
+            {"jsonrpc": "2.0", "id": 72, "method": "tools/call", "params": {"_meta": base_meta, "name": "delete_file", "arguments": {"path": "/workspace/docs/readme.md"}}},
+            {"jsonrpc": "2.0", "id": 73, "method": "tools/call", "params": {"_meta": base_meta, "name": "read_file", "arguments": {"path": "/workspace/private/secret.txt"}}},
+        ]
+        wire = b"".join((json.dumps(item, separators=(",", ":")) + "\n").encode("utf-8") for item in requests)
+        output = io.BytesIO()
+        errors = io.StringIO()
+        with mock.patch.dict(os.environ, {"FVK_CAPABILITY_MARKER": str(marker)}):
+          with mock.patch("fvk.capability_leases.os.geteuid", return_value=runtime_uid):
+           with mock.patch("fvk.capability_leases._assert_untrusted_uid_excluded_from_operator_groups"):
+            status = run_stdio_proxy(
+                [sys.executable, "-c", upstream],
+                self.project,
+                agent_id="codex",
+                session_id="session-001",
+                stdin=io.BytesIO(wire),
+                stdout=output,
+                stderr=errors,
+                trusted_policy_store=self.policy_store,
+                trusted_policy_sha256=self.policy_report["policy_sha256"],
+                require_trusted_policy=True,
+                capability_store=self.capability_store,
+                capability_lease_id=issued["lease_id"],
+                capability_state_dir=state_dir,
+                task_id="review-task",
+                server_id="workspace-files",
+                agent_uid=self.agent_uid,
+                server_uid=self.server_uid,
+            )
+        self.assertEqual(status, 0, errors.getvalue())
+        self.assertNotIn(issued["lease_id"], errors.getvalue(), "gateway diagnostics must not disclose the opaque lease handle")
+        executed = marker.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(executed, ["read_file"], "the upstream server received an unleased or out-of-scope call")
+        responses = [json.loads(line) for line in output.getvalue().decode("utf-8").splitlines()]
+        by_id = {item["id"]: item for item in responses}
+        self.assertTrue(by_id[71]["result"]["isError"] is False)
+        self.assertTrue(by_id[72]["result"]["isError"])
+        self.assertTrue(by_id[73]["result"]["isError"])
+        self.assertIn("capability lease", by_id[72]["result"]["content"][0]["text"].lower())
+        self.assertIn("capability lease", by_id[73]["result"]["content"][0]["text"].lower())
+        audit = verify_mcp_tool_policy_log(self.project)
+        self.assertTrue(audit["valid"], audit)
+        self.assertEqual(audit["allow"], 1, audit)
+        self.assertEqual(audit["deny"], 2, audit)
+        state = json.loads((state_dir / (issued["lease_id"] + ".json")).read_text(encoding="utf-8"))
+        self.assertEqual(state["uses"], 1, "denied invocations must not consume lease budget")
+
+    @contextlib.contextmanager
+    def _authorization_mocks(self, context: CapabilityLeaseContext, chain: List[Dict[str, Any]]):
+        manifest = {"owner_uid": context.owner_uid, "owner_gid": context.owner_gid}
+        with mock.patch(
+            "fvk.capability_leases._load_chain_by_id",
+            return_value=(manifest, chain, {}, Path("/unused")),
+        ):
+            with mock.patch(
+                "fvk.capability_leases.verify_policy_store",
+                return_value={"owner_uid": context.owner_uid, "owner_gid": context.owner_gid},
+            ):
+                with mock.patch("fvk.capability_leases._assert_untrusted_uid_excluded_from_operator_groups"):
+                    with mock.patch("fvk.capability_leases._check_protected_parent_chain"):
+                        yield
+
+    def _budget_context(self, issued: Dict[str, Any], max_uses: int, rate: Any = None, approval: str = "never"):
+        from fvk.capability_leases import _validate_spec
+
+        spec = _spec(self.agent_uid, max_uses=max_uses, rate_limit=rate, approval=approval)
+        record = {
+            "schema": CAPABILITY_LEASE_SCHEMA,
+            "schema_version": 1,
+            "lease_id": issued["lease_id"],
+            "parent_lease_id": None,
+            "root_lease_id": issued["lease_id"],
+            "principal": spec["principal"],
+            "agent_uid": spec["agent_uid"],
+            "server_uid": spec["server_uid"],
+            "task_id": spec["task_id"],
+            "session_id": spec["session_id"],
+            "server_id": spec["server_id"],
+            "policy_sha256": self.policy_report["policy_sha256"],
+            "issuer_uid": os.geteuid(),
+            "issued_at": issued["issued_at"],
+            "not_before": issued["not_before"],
+            "expires_at": issued["expires_at"],
+            "max_uses": max_uses,
+            "rate_limit": rate,
+            "approval": approval,
+            "actions": _validate_spec(spec)["actions"],
+        }
+        state_dir = self.base / ("runtime-state-" + issued["lease_id"][:8])
+        state_dir.mkdir(mode=0o700)
+        context = CapabilityLeaseContext(
+            store_dir=self.capability_store,
+            state_dir=state_dir,
+            project_root=self.project,
+            trusted_policy_store=self.policy_store,
+            lease_id=issued["lease_id"],
+            policy_sha256=self.policy_report["policy_sha256"],
+            principal=spec["principal"],
+            task_id=spec["task_id"],
+            session_id=spec["session_id"],
+            server_id=spec["server_id"],
+            agent_uid=self.agent_uid,
+            server_uid=self.server_uid,
+            owner_uid=os.geteuid() + 1000,
+            owner_gid=os.getegid(),
+        )
+        return context, [record]
+
+
+class UnsupportedCapabilityPlatformTests(unittest.TestCase):
+    def test_unsupported_platform_fails_closed(self):
+        from fvk.capability_leases import _require_posix
+
+        with mock.patch("fvk.capability_leases.sys.platform", "win32"):
+            with self.assertRaisesRegex(CapabilityLeaseError, "only on Linux and macOS"):
+                _require_posix()
+
+
+if __name__ == "__main__":
+    unittest.main()

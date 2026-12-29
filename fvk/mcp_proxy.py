@@ -22,6 +22,13 @@ from typing import Any, BinaryIO, Dict, List, Optional, Tuple, cast
 from fvk.agent_adapter import AgentGuardAdapter, AgentGuardBlockedError
 from fvk.agent_guard import AgentGuardError
 from fvk.agent_policy import record_mcp_tool_policy_decision
+from fvk.capability_leases import (
+    CapabilityLeaseContext,
+    CapabilityLeaseError,
+    authorize_capability_invocation,
+    load_capability_lease_context,
+    release_capability_registry_lock,
+)
 from fvk.config import FVKConfigError, load_config
 from fvk.policy_engine import ProfilePolicyEngine
 from fvk.policy_store import PolicyStoreError, load_policy_store
@@ -704,6 +711,13 @@ def run_stdio_proxy(
     trusted_policy_store: Optional[Path] = None,
     trusted_policy_sha256: Optional[str] = None,
     require_trusted_policy: bool = False,
+    capability_store: Optional[Path] = None,
+    capability_lease_id: Optional[str] = None,
+    capability_state_dir: Optional[Path] = None,
+    task_id: Optional[str] = None,
+    server_id: Optional[str] = None,
+    agent_uid: Optional[int] = None,
+    server_uid: Optional[int] = None,
 ) -> int:
     """Run an upstream MCP stdio server and guard tool, resource and prompt boundaries."""
     input_stream = cast(BinaryIO, stdin if stdin is not None else getattr(sys.stdin, "buffer", sys.stdin))
@@ -751,8 +765,27 @@ def run_stdio_proxy(
     if (trusted_policy_store is None) != (trusted_policy_sha256 is None):
         error_stream.write("[FVK MCP] trusted policy store and SHA-256 pin must be supplied together\n")
         return 2
+    capability_values = (
+        capability_store, capability_lease_id, capability_state_dir, task_id, server_id, agent_uid, server_uid
+    )
+    capability_requested = any(value is not None for value in capability_values)
+    if capability_requested and not all(value is not None for value in capability_values):
+        error_stream.write(
+            "[FVK MCP] capability mode requires --capability-store, --capability-lease, "
+            "--capability-state-dir, --task, --server-id, --agent-uid and --server-uid together\n"
+        )
+        return 2
+    if capability_requested and (
+        not require_trusted_policy or trusted_policy_store is None or trusted_policy_sha256 is None
+        or not session_id
+    ):
+        error_stream.write(
+            "[FVK MCP] capability mode requires strict trusted policy, an external digest pin and --session\n"
+        )
+        return 2
     try:
         trusted_config: Optional[Dict[str, Any]] = None
+        capability_context: Optional[CapabilityLeaseContext] = None
         if trusted_policy_store is not None:
             trusted_config, trust_report = load_policy_store(
                 Path(trusted_policy_store), str(trusted_policy_sha256), root
@@ -771,6 +804,55 @@ def run_stdio_proxy(
             root, guard.agent_id, profile_name, config_override=trusted_config
         )
         policy_engine = ProfilePolicyEngine(profile)
+        if capability_requested:
+            capability_context = load_capability_lease_context(
+                cast(Path, capability_store),
+                cast(str, capability_lease_id),
+                root,
+                cast(Path, capability_state_dir),
+                cast(Path, trusted_policy_store),
+                cast(str, trusted_policy_sha256),
+                guard.agent_id,
+                cast(str, task_id),
+                cast(str, session_id),
+                cast(str, server_id),
+                cast(int, agent_uid),
+                cast(int, server_uid),
+            )
+            # Never disclose the opaque lease handle on a stream/log path that may
+            # be observable by the downstream agent. Its location stays in the
+            # protected operator launcher configuration.
+            error_stream.write(
+                "[FVK MCP] capability lease verified; task/server bindings are active\n"
+            )
+
+        active_capability_registry_locks: set = set()
+
+        def _release_capability_reservation(descriptor: Optional[int]) -> None:
+            if descriptor is None:
+                return
+            if descriptor in active_capability_registry_locks:
+                active_capability_registry_locks.remove(descriptor)
+                release_capability_registry_lock(descriptor)
+
+        def _authorize_capability(
+            method_name: str, target_name: str, args: Dict[str, Any]
+        ) -> Tuple[bool, Optional[int]]:
+            if capability_context is None:
+                return True, None
+            try:
+                report = authorize_capability_invocation(
+                    capability_context,
+                    method_name,
+                    target_name,
+                    args,
+                    hold_registry_lock=True,
+                )
+                descriptor = int(report["_registry_lock_fd"])
+                active_capability_registry_locks.add(descriptor)
+                return True, descriptor
+            except (CapabilityLeaseError, OSError, KeyError, TypeError, ValueError):
+                return False, None
 
         def _record_policy_decision(
             policy_root: Path,
@@ -793,7 +875,7 @@ def run_stdio_proxy(
             config=profile_config,
             stage_modes=stage_modes,
         )
-    except (AgentGuardError, FVKConfigError, PolicyStoreError, OSError, ValueError) as exc:
+    except (AgentGuardError, FVKConfigError, PolicyStoreError, CapabilityLeaseError, OSError, ValueError) as exc:
         error_stream.write("[FVK MCP] startup refused: {0}\n".format(str(exc)))
         return 2
 
@@ -1391,7 +1473,7 @@ def run_stdio_proxy(
                 "_meta": {
                     _PROTOCOL_VERSION_KEY: CURRENT_MCP_VERSION,
                     "io.modelcontextprotocol/clientCapabilities": {},
-                    "io.modelcontextprotocol/clientInfo": {"name": "ForgottenVaultKeys", "version": "1.12.0"},
+                    "io.modelcontextprotocol/clientInfo": {"name": "ForgottenVaultKeys", "version": "1.13.0"},
                 },
             },
         }
@@ -1493,6 +1575,7 @@ def run_stdio_proxy(
     exit_status = 0
     try:
         while True:
+            capability_reservation_fd: Optional[int] = None
             if fatal.is_set():
                 exit_status = 2
                 break
@@ -1865,12 +1948,32 @@ def run_stdio_proxy(
                         output_lock,
                     )
                     continue
+                capability_arguments = params.get("arguments", {}) if kind == "prompt" else {}
+                capability_allowed, capability_reservation_fd = _authorize_capability(
+                    method, identifier, capability_arguments
+                )
+                if not capability_allowed:
+                    try:
+                        _record_policy_decision(
+                            root, guard.agent_id, guard.session_id, selected_profile_name,
+                            policy_target, "deny", "capability_lease_deny",
+                        )
+                    except AgentGuardError:
+                        log("MCP {0} request denied; capability decision could not be recorded".format(kind))
+                    _write_all(
+                        output_stream,
+                        _encode_message(_json_rpc_error(request_id, -32001, "FVK capability lease denied this MCP {0}.".format(kind))),
+                        output_lock,
+                    )
+                    continue
                 try:
                     _record_policy_decision(
                         root, guard.agent_id, guard.session_id, selected_profile_name,
                         policy_target, "allow", "profile_allow",
                     )
                 except AgentGuardError:
+                    _release_capability_reservation(capability_reservation_fd)
+                    capability_reservation_fd = None
                     _write_all(
                         output_stream,
                         _encode_message(_json_rpc_error(request_id, -32001, "FVK could not record the MCP policy decision; the request was not forwarded.")),
@@ -1997,12 +2100,38 @@ def run_stdio_proxy(
                     )
                     continue
 
+                capability_allowed, capability_reservation_fd = _authorize_capability(
+                    method, tool_name, arguments
+                )
+                if not capability_allowed:
+                    try:
+                        _record_policy_decision(
+                            root, guard.agent_id, guard.session_id, selected_profile_name,
+                            tool_name, "deny", "capability_lease_deny",
+                        )
+                    except AgentGuardError:
+                        log("MCP tool call denied; capability decision could not be recorded")
+                    _write_all(
+                        output_stream,
+                        _encode_message(
+                            _tool_execution_error(
+                                request_id,
+                                _request_is_modern(message, legacy_peer),
+                                "FVK capability lease denied this tool call.",
+                            )
+                        ),
+                        output_lock,
+                    )
+                    continue
+
                 try:
                     _record_policy_decision(
                         root, guard.agent_id, guard.session_id, selected_profile_name,
                         tool_name, "allow", "profile_allow",
                     )
                 except AgentGuardError:
+                    _release_capability_reservation(capability_reservation_fd)
+                    capability_reservation_fd = None
                     _write_all(
                         output_stream,
                         _encode_message(
@@ -2051,6 +2180,9 @@ def run_stdio_proxy(
                 log("upstream process closed its input stream")
                 exit_status = process.poll() or 1
                 break
+            finally:
+                _release_capability_reservation(capability_reservation_fd)
+                capability_reservation_fd = None
 
         try:
             upstream_stdin.close()
@@ -2076,6 +2208,8 @@ def run_stdio_proxy(
             process.kill()
             process.wait()
     finally:
+        for descriptor in list(active_capability_registry_locks):
+            _release_capability_reservation(descriptor)
         stopped.set()
         try:
             if process.stdin and not process.stdin.closed:

@@ -21,7 +21,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install --no-deps .
-          python -m pip install pytest build twine check-wheel-contents
+          python -m pip install pytest jsonschema build twine check-wheel-contents
       - name: Verify release tag matches package metadata
         shell: bash
         run: |

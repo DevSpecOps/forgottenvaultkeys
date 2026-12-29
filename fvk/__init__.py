@@ -1,10 +1,10 @@
 """
-ForgottenVaultKeys (fvk) v1.12.0 — Zero-dependency secret scanner, AI-agent
+ForgottenVaultKeys (fvk) v1.13.0 — Zero-dependency secret scanner, AI-agent
 security adapter, Policy-as-Code tooling, immutable trusted policy store,
 transport-neutral agent policy engine, MCP stdio policy proxy, HMAC audit tooling, adaptive Markov
 false-positive suppressor, AST blast-radius analyzer and Merkle commit shield.
 """
-__version__ = "1.12.0"
+__version__ = "1.13.0"
 
 from fvk.adaptive_ml import load_local_markov_profile, train_local_markov_profile
 from fvk.agent_adapter import AgentGuardAdapter, AgentGuardBlockedError
@@ -36,6 +36,19 @@ from fvk.attestation import (
 from fvk.auditor import audit_local_machine, inspect_jwt
 from fvk.blast_radius import analyze_blast_radius
 from fvk.canary import generate_canary_token, inspect_canary_token
+from fvk.capability_leases import (
+    CapabilityLeaseContext,
+    CapabilityLeaseDenied,
+    CapabilityLeaseError,
+    attenuate_capability_lease,
+    authorize_capability_invocation,
+    initialize_capability_store,
+    issue_capability_lease,
+    load_capability_lease_context,
+    load_capability_spec,
+    revoke_capability_lease,
+    verify_capability_lease,
+)
 from fvk.diff_scanner import scan_git_diff
 from fvk.explain import explain_finding, explain_why_not
 from fvk.git_shield import build_commit_trailer, verify_head_commit
@@ -95,6 +108,17 @@ __all__ = [
     "load_vault_env",
     "markov_log_likelihood",
     "MCPProxyError",
+    "CapabilityLeaseContext",
+    "CapabilityLeaseDenied",
+    "CapabilityLeaseError",
+    "initialize_capability_store",
+    "load_capability_spec",
+    "issue_capability_lease",
+    "attenuate_capability_lease",
+    "verify_capability_lease",
+    "revoke_capability_lease",
+    "load_capability_lease_context",
+    "authorize_capability_invocation",
     "PolicyEngineError",
     "PolicyEvaluation",
     "ProfilePolicyEngine",
