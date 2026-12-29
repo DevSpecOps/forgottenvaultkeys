@@ -1,0 +1,155 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://forgottenvaultkeys.dev/schemas/fvk.capability-lease.v1.schema.json",
+  "title": "ForgottenVaultKeys Capability Lease v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema", "schema_version", "lease_id", "parent_lease_id", "root_lease_id",
+    "principal", "agent_uid", "server_uid", "task_id", "session_id", "server_id", "policy_sha256",
+    "issuer_uid", "issued_at", "not_before", "expires_at", "max_uses", "rate_limit",
+    "approval", "actions"
+  ],
+  "properties": {
+    "schema": {"const": "fvk.capability-lease.v1"},
+    "schema_version": {"const": 1},
+    "lease_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+    "parent_lease_id": {"oneOf": [{"type": "null"}, {"type": "string", "pattern": "^[0-9a-f]{32}$"}]},
+    "root_lease_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+    "principal": {"$ref": "#/$defs/label"},
+    "agent_uid": {"type": "integer", "minimum": 1},
+    "server_uid": {"type": "integer", "minimum": 1},
+    "task_id": {"$ref": "#/$defs/label"},
+    "session_id": {"$ref": "#/$defs/label"},
+    "server_id": {"$ref": "#/$defs/label"},
+    "policy_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "issuer_uid": {"type": "integer", "minimum": 0},
+    "issued_at": {"type": "integer", "minimum": 0},
+    "not_before": {"type": "integer", "minimum": 0},
+    "expires_at": {"type": "integer", "minimum": 1},
+    "max_uses": {"type": "integer", "minimum": 1, "maximum": 100000},
+    "rate_limit": {
+      "oneOf": [
+        {"type": "null"},
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["max_calls", "window_seconds"],
+          "properties": {
+            "max_calls": {"type": "integer", "minimum": 1, "maximum": 10000},
+            "window_seconds": {"type": "integer", "minimum": 1, "maximum": 86400}
+          }
+        }
+      ]
+    },
+    "approval": {"enum": ["never", "required"]},
+    "actions": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 64,
+      "uniqueItems": true,
+      "items": {"$ref": "#/$defs/action"}
+    }
+  },
+  "$defs": {
+    "label": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/@+-]*$"
+    },
+    "scalar": {
+      "anyOf": [
+        {"type": "string", "maxLength": 1024},
+        {"type": "boolean"},
+        {"type": "integer", "minimum": -9223372036854775808, "maximum": 9223372036854775807},
+        {"type": "number", "minimum": -1.7976931348623157e308, "maximum": 1.7976931348623157e308},
+        {"type": "null"}
+      ]
+    },
+    "constraint": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "value"],
+          "properties": {"op": {"const": "equals"}, "value": {"$ref": "#/$defs/scalar"}}
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "values"],
+          "properties": {
+            "op": {"const": "one_of"},
+            "values": {"type": "array", "minItems": 1, "maxItems": 32, "uniqueItems": true, "items": {"$ref": "#/$defs/scalar"}}
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "value"],
+          "properties": {"op": {"const": "string_prefix"}, "value": {"type": "string", "minLength": 1, "maxLength": 512}}
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "value"],
+          "properties": {"op": {"const": "path_prefix"}, "value": {"type": "string", "minLength": 1, "maxLength": 512, "pattern": "^/"}}
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op"],
+          "anyOf": [{"required": ["min"]}, {"required": ["max"]}],
+          "properties": {
+            "op": {"const": "int_range"},
+            "min": {"type": "integer", "minimum": -9223372036854775808, "maximum": 9223372036854775807},
+            "max": {"type": "integer", "minimum": -9223372036854775808, "maximum": 9223372036854775807}
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op"],
+          "anyOf": [{"required": ["min"]}, {"required": ["max"]}],
+          "properties": {
+            "op": {"const": "number_range"},
+            "min": {"type": "number", "minimum": -1.7976931348623157e308, "maximum": 1.7976931348623157e308},
+            "max": {"type": "number", "minimum": -1.7976931348623157e308, "maximum": 1.7976931348623157e308}
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "max"],
+          "properties": {"op": {"const": "max_length"}, "max": {"type": "integer", "minimum": 0, "maximum": 1024}}
+        }
+      ]
+    },
+    "constraints": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["allowed_keys", "required_keys", "properties"],
+      "properties": {
+        "allowed_keys": {"type": "array", "maxItems": 64, "uniqueItems": true, "items": {"$ref": "#/$defs/label"}},
+        "required_keys": {"type": "array", "maxItems": 64, "uniqueItems": true, "items": {"$ref": "#/$defs/label"}},
+        "properties": {
+          "type": "object",
+          "maxProperties": 32,
+          "propertyNames": {"$ref": "#/$defs/label"},
+          "additionalProperties": {"$ref": "#/$defs/constraint"}
+        }
+      }
+    },
+    "action": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["method", "target", "constraints"],
+      "properties": {
+        "method": {"enum": ["tools/call", "resources/read", "prompts/get"]},
+        "target": {"type": "string", "minLength": 1, "maxLength": 8192},
+        "constraints": {"$ref": "#/$defs/constraints"}
+      }
+    }
+  }
+}

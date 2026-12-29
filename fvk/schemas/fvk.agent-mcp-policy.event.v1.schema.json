@@ -26,7 +26,7 @@
     "decision": {"enum": ["allow", "deny"]},
     "reason": {"enum": [
       "profile_allow", "profile_not_allowlisted", "profile_denylist",
-      "agent_guard_block", "agent_guard_error", "res_block", "res_error"
+      "agent_guard_block", "agent_guard_error", "res_block", "res_error", "capability_lease_deny"
     ]},
     "previous_event_hmac_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
     "event_hmac_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}

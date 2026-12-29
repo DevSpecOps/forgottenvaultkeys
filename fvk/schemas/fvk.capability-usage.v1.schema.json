@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://forgottenvaultkeys.dev/schemas/fvk.capability-usage.v1.schema.json",
+  "title": "ForgottenVaultKeys Runtime Capability Usage State v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "lease_id", "uses", "timestamps"],
+  "properties": {
+    "schema": {"const": "fvk.capability-usage.v1"},
+    "lease_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+    "uses": {"type": "integer", "minimum": 0, "maximum": 100000},
+    "timestamps": {"type": "array", "maxItems": 100000, "items": {"type": "integer", "minimum": 0}}
+  }
+}

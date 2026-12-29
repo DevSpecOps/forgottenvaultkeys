@@ -2,6 +2,26 @@
 
 All notable changes to ForgottenVaultKeys are documented here.
 
+## [1.13.0] — 2026-12-29
+
+### Added
+
+- Operator-issued task-scoped MCP capability leases bound to principal, agent UID, upstream server UID/identity, task, session, v1.12 trusted policy digest, exact method/target actions, issue/not-before/expiry, use/rate budgets and approval requirement.
+- Separate operator-owned capability registry and immutable lease records with SHA-256 digest index, bounded versioned JSON schemas, OS UID/GID/mode/ACL/symlink checks and parent-chain validation; the gateway group receives read-only access to the coordination lock (0640). Operator-only store initialization, issue, attenuation and revocation CLI: `fvk capability store-init|issue|attenuate|verify|revoke`.
+- Bounded scalar argument constraints (`equals`, `one_of`, `string_prefix`, `path_prefix`, `int_range`, `number_range`, `max_length`), exact MCP action grants, expiry and rate/use budgets enforced before forwarding.
+- Atomic gateway-owned mode-0700 runtime budget state with cross-process file locking, fsync, parent/child budget reservation and wall-clock rollback fail-closed behavior.
+- Shared gateway / exclusive operator registry coordination lock: revocation serializes with the pre-forward authorization boundary, while already forwarded requests cannot be recalled.
+- Attenuation-only child leases: exact identity/task/server/policy bindings remain unchanged; expiry, actions, argument scope and budgets can only narrow; parent revocation invalidates descendants.
+- Strict MCP stdio enforcement for `tools/call`, `resources/read` and `prompts/get`, with denied actions returned locally and recorded as `capability_lease_deny`; denied calls do not consume lease budgets.
+
+### Security and compatibility notes
+
+- Four OS identities are distinct: operator owns policy/lease stores, gateway owns runtime state, agent is the downstream client and MCP server is a separate upstream process. Agent/server accounts must resolve locally and must not belong to operator store groups. `--agent-uid` and `--server-uid` are protected supervisor assertions, not authentication provided by stdio.
+- `run_stdio_proxy` does not itself switch the upstream child UID. The protected launcher must use a privilege-dropping wrapper (such as a narrowly scoped `sudo -n -u fvk-mcp`) so the upstream does not inherit the gateway identity and cannot access runtime counters. Do not use strict mode without this process boundary.
+- The operator registry is protected by OS ownership and permissions, not public-key signatures. Runtime use counters are mutable gateway state and reset if deleted; keep the directory persistent. A compromised gateway/root is outside this local boundary.
+- `approval = "required"` is retained as an attenuation-only restriction, but v1.13 has no approval provider; those invocations fail closed until v1.14. Windows and unsupported POSIX platforms fail closed.
+- Python >=3.9, zero runtime dependencies. Version 1.13.0 is an internal milestone and is not individually tagged or published.
+
 ## [1.12.0] — 2026-12-29
 
 ### Added

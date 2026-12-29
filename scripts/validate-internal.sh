@@ -24,7 +24,7 @@ trap cleanup EXIT
 printf '\n=== INTERNAL GATE: FULL PYTEST MATRIX ===\n'
 for python_version in 3.9 3.11 3.13; do
   printf '\n--- Python %s ---\n' "$python_version"
-  uv run --no-project --python "$python_version" --with pytest python -m pytest -q
+  uv run --no-project --python "$python_version" --with pytest --with jsonschema python -m pytest -q
 done
 
 printf '\n=== INTERNAL GATE: STATIC / SECURITY ===\n'
@@ -57,7 +57,7 @@ wheel = Path(sys.argv[1])
 with ZipFile(wheel) as archive:
     metadata_name = next(name for name in archive.namelist() if name.endswith(".dist-info/METADATA"))
     metadata = Parser().parsestr(archive.read(metadata_name).decode("utf-8"))
-    assert metadata.get("Version") == "1.12.0", metadata.get("Version")
+    assert metadata.get("Version") == "1.13.0", metadata.get("Version")
     assert metadata.get("Requires-Python") == ">=3.9", metadata.get("Requires-Python")
     assert not metadata.get_all("Requires-Dist", []), metadata.get_all("Requires-Dist", [])
     assert "fvk/agent_adapter.py" in archive.namelist()
@@ -67,7 +67,13 @@ with ZipFile(wheel) as archive:
     assert "fvk/policy_engine.py" in archive.namelist()
     assert "fvk/policy_tooling.py" in archive.namelist()
     assert "fvk/policy_store.py" in archive.namelist()
+    assert "fvk/capability_leases.py" in archive.namelist()
     assert "fvk/schemas/fvk.policy-trust-manifest.v1.schema.json" in archive.namelist()
+    assert "fvk/schemas/fvk.capability-store.v1.schema.json" in archive.namelist()
+    assert "fvk/schemas/fvk.capability-registry.v1.schema.json" in archive.namelist()
+    assert "fvk/schemas/fvk.capability-lease.v1.schema.json" in archive.namelist()
+    assert "fvk/schemas/fvk.capability-usage.v1.schema.json" in archive.namelist()
+    assert "fvk/schemas/fvk.capability-clock.v1.schema.json" in archive.namelist()
     assert "fvk/schemas/fvk.agent-guard.profiles.v1.schema.json" in archive.namelist()
     assert "fvk/schemas/fvk.policy-tests.v1.schema.json" in archive.namelist()
     assert "fvk/schemas/fvk.agent-mcp-policy.event.v1.schema.json" in archive.namelist()
@@ -94,6 +100,15 @@ for python_version in 3.9 3.13; do
   grep -q -- '--trusted-policy-store' "$TMP_ROOT/mcp-proxy-help-$python_tag.txt"
   grep -q -- '--trusted-policy-sha256' "$TMP_ROOT/mcp-proxy-help-$python_tag.txt"
   grep -q -- '--require-trusted-policy' "$TMP_ROOT/mcp-proxy-help-$python_tag.txt"
+  grep -q -- '--capability-store' "$TMP_ROOT/mcp-proxy-help-$python_tag.txt"
+  grep -q -- '--capability-lease' "$TMP_ROOT/mcp-proxy-help-$python_tag.txt"
+  grep -q -- '--capability-state-dir' "$TMP_ROOT/mcp-proxy-help-$python_tag.txt"
+  grep -q -- '--agent-uid' "$TMP_ROOT/mcp-proxy-help-$python_tag.txt"
+  grep -q -- '--server-uid' "$TMP_ROOT/mcp-proxy-help-$python_tag.txt"
+  "$environment/bin/fvk" capability --help > "$TMP_ROOT/capability-help-$python_tag.txt"
+  for capability_command in store-init issue attenuate verify revoke; do
+    grep -q "$capability_command" "$TMP_ROOT/capability-help-$python_tag.txt"
+  done
   "$environment/bin/fvk" . --sarif "$TMP_ROOT/self-scan-$python_tag.sarif" --quiet
   test -s "$TMP_ROOT/self-scan-$python_tag.sarif"
 
@@ -126,7 +141,7 @@ from fvk.agent_guard import (
     verify_agent_audit_log,
 )
 
-assert fvk.__version__ == "1.12.0", fvk.__version__
+assert fvk.__version__ == "1.13.0", fvk.__version__
 profile_engine = ProfilePolicyEngine({
     "agents": ["wheel-smoke"],
     "allow_tools": ["read_*"],
@@ -213,7 +228,79 @@ with tempfile.TemporaryDirectory() as policy_temp:
             check=True, capture_output=True, text=True,
         )
         assert json.loads(cli_trust_verify.stdout)["valid"]
+        from fvk.capability_leases import CAPABILITY_LEASE_SCHEMA
+        capability_parent = trust_parent / "capability-parent"
+        capability_parent.mkdir(mode=0o2750)
+        os.chown(capability_parent, os.geteuid(), os.stat(trust_store).st_gid)
+        os.chmod(capability_parent, 0o2750)
+        capability_store = capability_parent / "capability-store"
+        cap_init = subprocess.run(
+            [str(cli_path), "capability", "store-init", "--store", str(capability_store),
+             "--root", str(policy_root), "--trusted-policy-store", str(trust_store),
+             "--trusted-policy-sha256", install_report["policy_sha256"], "--json"],
+            check=True, capture_output=True, text=True,
+        )
+        assert json.loads(cap_init.stdout)["schema"] == "fvk.capability-store.v1"
+        agent_uid = os.geteuid() + 2101
+        server_uid = os.geteuid() + 2102
+        lease_spec = {
+            "principal": "wheel-smoke", "agent_uid": agent_uid, "server_uid": server_uid,
+            "task_id": "wheel-task", "session_id": "wheel-session", "server_id": "wheel-mcp",
+            "ttl_seconds": 300, "max_uses": 5,
+            "rate_limit": {"max_calls": 2, "window_seconds": 60},
+            "approval": "never",
+            "actions": [{
+                "method": "tools/call", "target": "read_file",
+                "constraints": {"allowed_keys": ["path"], "required_keys": ["path"],
+                                "properties": {"path": {"op": "path_prefix", "value": "/workspace/docs"}}},
+            }],
+        }
+        lease_spec_path = trust_parent / "lease.json"
+        lease_spec_path.write_text(json.dumps(lease_spec), encoding="utf-8")
+        cap_issue = subprocess.run(
+            [str(cli_path), "capability", "issue", "--store", str(capability_store),
+             "--root", str(policy_root), "--spec", str(lease_spec_path), "--json"],
+            check=True, capture_output=True, text=True,
+        )
+        lease = json.loads(cap_issue.stdout)
+        assert lease["schema"] == CAPABILITY_LEASE_SCHEMA
+        cap_verify = subprocess.run(
+            [str(cli_path), "capability", "verify", "--store", str(capability_store),
+             "--root", str(policy_root), "--lease", lease["lease_id"],
+             "--policy-sha256", install_report["policy_sha256"], "--principal", "wheel-smoke",
+             "--agent-uid", str(agent_uid), "--server-uid", str(server_uid),
+             "--task", "wheel-task", "--session", "wheel-session", "--server-id", "wheel-mcp", "--json"],
+            check=True, capture_output=True, text=True,
+        )
+        assert json.loads(cap_verify.stdout)["valid"]
+        child_spec = dict(lease_spec)
+        child_spec.update({"ttl_seconds": 120, "max_uses": 2,
+                           "rate_limit": {"max_calls": 1, "window_seconds": 60}})
+        child_spec_path = trust_parent / "child-lease.json"
+        child_spec_path.write_text(json.dumps(child_spec), encoding="utf-8")
+        child_result = subprocess.run(
+            [str(cli_path), "capability", "attenuate", "--store", str(capability_store),
+             "--root", str(policy_root), "--parent", lease["lease_id"],
+             "--spec", str(child_spec_path), "--json"],
+            check=True, capture_output=True, text=True,
+        )
+        child = json.loads(child_result.stdout)
+        assert child["parent_lease_id"] == lease["lease_id"]
+        cap_revoke = subprocess.run(
+            [str(cli_path), "capability", "revoke", "--store", str(capability_store),
+             "--root", str(policy_root), "--lease", lease["lease_id"], "--json"],
+            check=True, capture_output=True, text=True,
+        )
+        assert json.loads(cap_revoke.stdout)["descendants_also_invalid"]
+        child_after_revoke = subprocess.run(
+            [str(cli_path), "capability", "verify", "--store", str(capability_store),
+             "--root", str(policy_root), "--lease", child["lease_id"],
+             "--policy-sha256", install_report["policy_sha256"], "--json"],
+            capture_output=True, text=True,
+        )
+        assert child_after_revoke.returncode == 2, child_after_revoke.stdout + child_after_revoke.stderr
 print("Installed-wheel Policy-as-Code + Trusted Policy Store install/verify CLI smoke: PASS")
+print("Installed-wheel Capability Store init/issue/attenuate/verify/revoke + ancestor revocation CLI smoke: PASS")
 with tempfile.TemporaryDirectory() as temp:
     root = Path(temp)
     guard = AgentGuardAdapter(project_root=root, agent_id="internal-gate", session_id="smoke")
@@ -269,7 +356,7 @@ with tempfile.TemporaryDirectory() as proxy_temp:
             "_meta": {
                 "io.modelcontextprotocol/protocolVersion": "2026-07-28",
                 "io.modelcontextprotocol/clientCapabilities": {},
-                "io.modelcontextprotocol/clientInfo": {"name": "FVK", "version": "1.12.0"},
+                "io.modelcontextprotocol/clientInfo": {"name": "FVK", "version": "1.13.0"},
             },
             "name": "read_file", "arguments": {"path": "README.md"},
         },
@@ -331,7 +418,7 @@ with tempfile.TemporaryDirectory() as mrtr_temp:
             "_meta": {
                 "io.modelcontextprotocol/protocolVersion": "2026-07-28",
                 "io.modelcontextprotocol/clientCapabilities": {},
-                "io.modelcontextprotocol/clientInfo": {"name": "FVK", "version": "1.12.0"},
+                "io.modelcontextprotocol/clientInfo": {"name": "FVK", "version": "1.13.0"},
             },
             "name": "read_file", "arguments": {},
             "inputResponses": {"elicitation-1": {"api_token": secret}},
@@ -373,7 +460,7 @@ with tempfile.TemporaryDirectory() as state_temp:
             "_meta": {
                 "io.modelcontextprotocol/protocolVersion": "2026-07-28",
                 "io.modelcontextprotocol/clientCapabilities": {},
-                "io.modelcontextprotocol/clientInfo": {"name": "FVK", "version": "1.12.0"},
+                "io.modelcontextprotocol/clientInfo": {"name": "FVK", "version": "1.13.0"},
             },
             "name": "read_file", "arguments": {}, "requestState": state,
         },
@@ -410,7 +497,7 @@ with tempfile.TemporaryDirectory() as content_temp:
     common_meta = {
         "io.modelcontextprotocol/protocolVersion": "2026-07-28",
         "io.modelcontextprotocol/clientCapabilities": {},
-        "io.modelcontextprotocol/clientInfo": {"name": "FVK-wheel-content-smoke", "version": "1.12.0"},
+        "io.modelcontextprotocol/clientInfo": {"name": "FVK-wheel-content-smoke", "version": "1.13.0"},
     }
     requests = [
         {"jsonrpc": "2.0", "id": 81, "method": "resources/read",

@@ -1,5 +1,5 @@
 """
-ForgottenVaultKeys (fvk) v1.12.0 — Zero-dependency secret scanner, ML bigram
+ForgottenVaultKeys (fvk) v1.13.0 — Zero-dependency secret scanner, ML bigram
 false-positive suppressor, AST blast-radius analyzer, runtime vault injector,
 and cryptographic commit shield.
 """
@@ -901,6 +901,127 @@ def main(argv: Optional[List[str]] = None) -> None:
     arguments = list(sys.argv[1:] if argv is None else argv)
     subcmd = arguments[0] if arguments else ""
 
+    if subcmd == "capability":
+        from fvk.capability_leases import (
+            CapabilityLeaseError,
+            attenuate_capability_lease,
+            initialize_capability_store,
+            issue_capability_lease,
+            load_capability_spec,
+            revoke_capability_lease,
+            verify_capability_lease,
+        )
+
+        capability_parser = argparse.ArgumentParser(
+            prog="fvk capability",
+            description="Issue, attenuate, verify and revoke operator-controlled task-scoped MCP capability leases.",
+        )
+        capability_commands = capability_parser.add_subparsers(dest="capability_command")
+        init_parser = capability_commands.add_parser(
+            "store-init", help="Create an operator-owned lease registry bound to a trusted policy digest."
+        )
+        init_parser.add_argument("--store", required=True, type=Path)
+        init_parser.add_argument("--root", required=True, type=Path, help="Full agent-writable project root")
+        init_parser.add_argument("--trusted-policy-store", required=True, type=Path)
+        init_parser.add_argument("--trusted-policy-sha256", required=True)
+        init_parser.add_argument("--json", action="store_true")
+
+        issue_parser = capability_commands.add_parser("issue", help="Issue a new operator-owned root lease.")
+        issue_parser.add_argument("--store", required=True, type=Path)
+        issue_parser.add_argument("--root", required=True, type=Path)
+        issue_parser.add_argument("--spec", required=True, type=Path, help="Bounded fvk.capability-lease.v1 JSON specification")
+        issue_parser.add_argument("--json", action="store_true")
+
+        attenuate_parser = capability_commands.add_parser(
+            "attenuate", help="Issue a child lease whose authority is strictly narrower than its parent."
+        )
+        attenuate_parser.add_argument("--store", required=True, type=Path)
+        attenuate_parser.add_argument("--root", required=True, type=Path)
+        attenuate_parser.add_argument("--parent", required=True, help="Parent lease ID")
+        attenuate_parser.add_argument("--spec", required=True, type=Path)
+        attenuate_parser.add_argument("--json", action="store_true")
+
+        verify_parser = capability_commands.add_parser(
+            "verify", help="Verify an active lease, every ancestor and trusted launcher bindings."
+        )
+        verify_parser.add_argument("--store", required=True, type=Path)
+        verify_parser.add_argument("--root", required=True, type=Path)
+        verify_parser.add_argument("--lease", required=True)
+        verify_parser.add_argument("--policy-sha256", required=True)
+        verify_parser.add_argument("--principal")
+        verify_parser.add_argument("--agent-uid", type=int)
+        verify_parser.add_argument("--server-uid", type=int)
+        verify_parser.add_argument("--task")
+        verify_parser.add_argument("--session")
+        verify_parser.add_argument("--server-id")
+        verify_parser.add_argument("--json", action="store_true")
+
+        revoke_parser = capability_commands.add_parser("revoke", help="Revoke a lease and all descendant leases.")
+        revoke_parser.add_argument("--store", required=True, type=Path)
+        revoke_parser.add_argument("--root", required=True, type=Path)
+        revoke_parser.add_argument("--lease", required=True)
+        revoke_parser.add_argument("--json", action="store_true")
+
+        capability_args = capability_parser.parse_args(arguments[1:])
+        if capability_args.capability_command is None:
+            capability_parser.error("choose a command: store-init, issue, attenuate, verify or revoke")
+        try:
+            if capability_args.capability_command == "store-init":
+                report = initialize_capability_store(
+                    capability_args.store,
+                    capability_args.trusted_policy_store,
+                    capability_args.trusted_policy_sha256,
+                    capability_args.root,
+                )
+            elif capability_args.capability_command == "issue":
+                report = issue_capability_lease(
+                    capability_args.store,
+                    capability_args.root,
+                    load_capability_spec(capability_args.spec),
+                )
+            elif capability_args.capability_command == "attenuate":
+                report = attenuate_capability_lease(
+                    capability_args.store,
+                    capability_args.root,
+                    capability_args.parent,
+                    load_capability_spec(capability_args.spec),
+                )
+            elif capability_args.capability_command == "verify":
+                report = verify_capability_lease(
+                    capability_args.store,
+                    capability_args.root,
+                    capability_args.lease,
+                    capability_args.policy_sha256,
+                    principal=capability_args.principal,
+                    agent_uid=capability_args.agent_uid,
+                    server_uid=capability_args.server_uid,
+                    task_id=capability_args.task,
+                    session_id=capability_args.session,
+                    server_id=capability_args.server_id,
+                )
+            else:
+                report = revoke_capability_lease(
+                    capability_args.store,
+                    capability_args.root,
+                    capability_args.lease,
+                )
+        except (CapabilityLeaseError, OSError, RuntimeError, ValueError) as exc:
+            if capability_args.json:
+                print(json.dumps({"schema": "fvk.capability-report.v1", "valid": False, "error": str(exc)}, indent=2, sort_keys=True))
+            else:
+                print("[FVK CAPABILITY ERROR] {0}".format(exc), file=sys.stderr)
+            sys.exit(2)
+        if capability_args.json:
+            print(json.dumps(report, indent=2, sort_keys=True))
+        else:
+            print("[FVK CAPABILITY] {0}".format(capability_args.capability_command))
+            for key in ("store", "lease_id", "policy_sha256", "expires_at", "max_uses", "action_count", "revoked"):
+                if key in report:
+                    print("  {0}: {1}".format(key, report[key]))
+            if report.get("next_step"):
+                print("  Next: {0}".format(report["next_step"]))
+        sys.exit(0)
+
     if subcmd == "mcp-proxy":
         from fvk.mcp_proxy import (
             DEFAULT_MCP_MAX_REQUEST_TIMEOUT_SECONDS,
@@ -928,6 +1049,13 @@ def main(argv: Optional[List[str]] = None) -> None:
             "--require-trusted-policy", action="store_true",
             help="Refuse startup unless an externally pinned trusted policy bundle is supplied",
         )
+        proxy_parser.add_argument("--capability-store", type=Path, help="Operator-owned capability registry")
+        proxy_parser.add_argument("--capability-lease", help="Opaque lease ID held only by the protected launcher")
+        proxy_parser.add_argument("--capability-state-dir", type=Path, help="Runtime-owned mode-0700 budget state directory")
+        proxy_parser.add_argument("--task", help="Trusted opaque task ID bound to the lease")
+        proxy_parser.add_argument("--server-id", help="Trusted configured MCP upstream identity bound to the lease")
+        proxy_parser.add_argument("--agent-uid", type=int, help="Supervisor-attested downstream agent OS UID; stdio itself does not authenticate peers")
+        proxy_parser.add_argument("--server-uid", type=int, help="Supervisor-attested upstream MCP server OS UID; use a privilege-dropping command wrapper")
         proxy_parser.add_argument("--shutdown-timeout", type=float, default=5.0)
         proxy_parser.add_argument(
             "--request-timeout", type=float, default=DEFAULT_MCP_REQUEST_TIMEOUT_SECONDS,
@@ -957,6 +1085,13 @@ def main(argv: Optional[List[str]] = None) -> None:
                 trusted_policy_store=proxy_args.trusted_policy_store,
                 trusted_policy_sha256=proxy_args.trusted_policy_sha256,
                 require_trusted_policy=proxy_args.require_trusted_policy,
+                capability_store=proxy_args.capability_store,
+                capability_lease_id=proxy_args.capability_lease,
+                capability_state_dir=proxy_args.capability_state_dir,
+                task_id=proxy_args.task,
+                server_id=proxy_args.server_id,
+                agent_uid=proxy_args.agent_uid,
+                server_uid=proxy_args.server_uid,
             )
         )
 
