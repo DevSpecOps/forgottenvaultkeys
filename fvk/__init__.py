@@ -1,10 +1,10 @@
 """
-ForgottenVaultKeys (fvk) v1.16.0 — Zero-dependency secret scanner, AI-agent
+ForgottenVaultKeys (fvk) v1.17.0 — Zero-dependency secret scanner, AI-agent
 security adapter, Policy-as-Code tooling, immutable trusted policy store,
 transport-neutral agent policy engine, MCP stdio policy proxy, HMAC audit tooling, adaptive Markov
 false-positive suppressor, AST blast-radius analyzer and Merkle commit shield.
 """
-__version__ = "1.16.0"
+__version__ = "1.17.0"
 
 from fvk.action_ledger import (
     ActionLedgerClient,
@@ -68,6 +68,8 @@ from fvk.capability_leases import (
     load_capability_lease_context,
     load_capability_spec,
     revoke_capability_lease,
+    subscription_capability_target,
+    subscription_filter_digest,
     verify_capability_lease,
 )
 from fvk.diff_scanner import scan_git_diff
@@ -94,6 +96,11 @@ from fvk.scanner import (
     scan_file,
     scan_git_history,
     shannon_entropy,
+)
+from fvk.streamable_http import (
+    StreamableHTTPConfig,
+    StreamableHTTPError,
+    serve_streamable_http,
 )
 from fvk.tool_descriptors import (
     ToolDescriptorError,
@@ -124,6 +131,9 @@ __all__ = [
     "tool_descriptor_digest",
     "verify_tool_descriptor_pin",
     "verify_tool_descriptor_store",
+    "StreamableHTTPConfig",
+    "StreamableHTTPError",
+    "serve_streamable_http",
     "analyze_blast_radius",
     "AgentGuardAdapter",
     "AgentGuardBlockedError",
@@ -175,6 +185,8 @@ __all__ = [
     "attenuate_capability_lease",
     "verify_capability_lease",
     "revoke_capability_lease",
+    "subscription_capability_target",
+    "subscription_filter_digest",
     "load_capability_lease_context",
     "authorize_capability_invocation",
     "PolicyEngineError",

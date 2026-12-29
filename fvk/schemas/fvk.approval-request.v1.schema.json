@@ -142,7 +142,7 @@
           "$ref": "#/$defs/label"
         },
         "transport": {
-          "const": "mcp-stdio"
+          "enum": ["mcp-stdio", "mcp-streamable-http"]
         },
         "approval_provider_id": {
           "$ref": "#/$defs/label"

@@ -26,6 +26,7 @@ from fvk.approval import (
     _canonical_json,
     _read_decision,
     _read_request,
+    _validate_invocation,
     _write_request,
     decide_approval_request,
     initialize_approval_store,
@@ -621,6 +622,14 @@ class ApprovalSchemaContractTests(unittest.TestCase):
         self.assertFalse(invocation_validator.is_valid({**request, "invocation": {**invocation, "arguments": {"path": {"nested": True}}}}))
         self.assertFalse(invocation_validator.is_valid({**request, "nonce": "short"}))
         self.assertFalse(invocation_validator.is_valid({**request, "invocation": {**invocation, "transport": "mcp-http"}}))
+        http_invocation = {**invocation, "transport": "mcp-streamable-http"}
+        http_request = {
+            **request,
+            "invocation": http_invocation,
+            "invocation_sha256": hashlib.sha256(_canonical_json(http_invocation)).hexdigest(),
+        }
+        self.assertTrue(invocation_validator.is_valid(http_request))
+        self.assertEqual(_validate_invocation(http_invocation)["transport"], "mcp-streamable-http")
         self.assertFalse(invocation_validator.is_valid({**request, "invocation": {**invocation, "approval_provider_id": "agent input"}}))
         self.assertTrue(invocation_validator.is_valid({**request, "invocation": {**invocation, "approval_provider_id": "test.external-provider.v1"}}))
 

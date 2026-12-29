@@ -2,6 +2,23 @@
 
 All notable changes to ForgottenVaultKeys are documented here.
 
+## [1.17.0] — 2026-12-29
+
+### Added
+
+- Stateless MCP 2026-07-28 Streamable HTTP ingress (`fvk mcp-http`) reusing the strict stdio gateway, trusted policy, capability lease, invocation-bound approval, operator descriptor pins and action receipt sink. Each request gets an isolated upstream stdio process; no MCP session state is created.
+- POST-only `/mcp` endpoint with bounded JSON request bodies, duplicate-key/non-finite JSON rejection, `MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name` and pinned-schema `Mcp-Param-*` validation, mandatory JSON/SSE Accept negotiation, per-request `params._meta`, JSON or request-scoped SSE responses and HTTP 202 for explicitly allowlisted extension notifications.
+- Origin and Host validation on every method, explicit browser Origin allowlist/CORS preflight, numeric loopback bind by default, bounded workers/body/timeouts, no `GET` stream, session ID, SSE event ID or `Last-Event-ID` replay. Arbitrary Authorization/Cookie headers are rejected until audience-bound credentials arrive in v1.18.
+- Disconnect cancellation for request-scoped SSE and long-lived `subscriptions/listen`. Subscriptions require an exact canonical filter hash in the capability lease; operator approval and action receipts apply as normal. Acknowledgements and all events are correlated by the subscription request ID; events before acknowledgement, for another subscription or outside the acknowledged filter are suppressed.
+- Action receipts now distinguish `mcp-stdio` and `mcp-streamable-http`. Existing v1.15 receipts without transport metadata remain valid and default to stdio; HTTP intent/outcome/reconciliation records preserve the HTTP transport discriminator.
+
+### Security and compatibility notes
+
+- Only MCP `2026-07-28` Streamable HTTP is implemented. Unsupported revisions return a specific protocol-version error; no silent downgrade to legacy 2025-11-25 behavior.
+- Non-loopback bind requires `--allow-remote-bind` and emits a warning; this is not remote production authentication. Only deploy remotely behind authenticated TLS ingress with the v1.18 audience-bound credential-provider controls. Origin is a browser security boundary, not a substitute for client authentication.
+- Opening a subscription consumes its bounded capability use and durably checkpoints an action intent. The intent remains unresolved until upstream completion is checkpointed or the operator reconciles a disconnect/crash. The HTTP adapter signals cancellation upstream on disconnect and terminates that isolated process; it cannot roll back a remote side effect already performed.
+- Python >=3.9, zero runtime dependencies. Version 1.17.0 is an internal milestone and is not individually tagged or published.
+
 ## [1.16.0] — 2026-12-29
 
 ### Added

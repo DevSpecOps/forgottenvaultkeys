@@ -311,6 +311,38 @@ class TestActionLedger(unittest.TestCase):
         report = action_ledger.verify_action_ledger(self.store, self.root)
         self.assertEqual(report["unresolved_intents"], 1)
 
+    def test_receipt_transport_is_bound_across_intent_outcome_and_reconciliation(self):
+        http_action = "a" * 32
+        http_metadata = self._metadata()
+        http_metadata["transport"] = "mcp-streamable-http"
+        self.client.record_intent(
+            http_action, http_metadata,
+            {"method": "tools/call", "params": {"name": "read_file", "arguments": {}}},
+        )
+        self.client.record_outcome(http_action, "completed", {"result": {"ok": True}}, 3)
+
+        stdio_action = "b" * 32
+        self.client.record_intent(
+            stdio_action, self._metadata(),
+            {"method": "tools/call", "params": {"name": "read_file", "arguments": {}}},
+        )
+        from dataclasses import replace
+        operator_context = replace(self.context, runtime_state=None)
+        with mock.patch.object(action_ledger, "load_action_ledger_context", return_value=operator_context):
+            action_ledger.reconcile_action(
+                self.store, self.root, stdio_action, "unknown", stdio_action, True,
+            )
+
+        records = [
+            json.loads(path.read_text(encoding="utf-8"))
+            for path in sorted(self.records.glob("*.json"))
+        ]
+        http_records = [item for item in records if item["action_id"] == http_action]
+        stdio_records = [item for item in records if item["action_id"] == stdio_action]
+        self.assertEqual([item["transport"] for item in http_records], ["mcp-streamable-http", "mcp-streamable-http"])
+        self.assertEqual([item["transport"] for item in stdio_records], ["mcp-stdio", "mcp-stdio"])
+        self.assertTrue(action_ledger.verify_action_ledger(self.store, self.root)["valid"])
+
     def test_outcome_without_intent_is_rejected(self):
         with self.assertRaises(action_ledger.ActionLedgerError):
             self.client.record_outcome("7" * 32, "completed", {"result": {}}, 0)

@@ -1,5 +1,5 @@
 """
-ForgottenVaultKeys (fvk) v1.16.0 — Zero-dependency secret scanner, ML bigram
+ForgottenVaultKeys (fvk) v1.17.0 — Zero-dependency secret scanner, ML bigram
 false-positive suppressor, AST blast-radius analyzer, runtime vault injector,
 and cryptographic commit shield.
 """
@@ -1396,6 +1396,81 @@ def main(argv: Optional[List[str]] = None) -> None:
             sys.exit(0 if report.get("valid") else 1)
         if descriptor_args.descriptor_command == "review":
             sys.exit(0 if report.get("matches_pin") else 1)
+        sys.exit(0)
+
+    if subcmd == "mcp-http":
+        from fvk.streamable_http import (
+            HTTP_BODY_LIMIT,
+            StreamableHTTPConfig,
+            StreamableHTTPError,
+            serve_streamable_http,
+        )
+
+        http_parser = argparse.ArgumentParser(
+            prog="fvk mcp-http",
+            description="Run stateless MCP 2026-07-28 Streamable HTTP ingress over the shared strict stdio security gateway.",
+        )
+        http_parser.add_argument("--root", required=True, type=Path, help="Untrusted project root")
+        http_parser.add_argument("--agent", required=True, help="Configured Agent Guard principal")
+        http_parser.add_argument("--profile", help="Strict trusted-policy profile name")
+        http_parser.add_argument("--session", required=True, help="Stable gateway session binding")
+        http_parser.add_argument("--trusted-policy-store", required=True, type=Path)
+        http_parser.add_argument("--trusted-policy-sha256", required=True)
+        http_parser.add_argument("--capability-store", required=True, type=Path)
+        http_parser.add_argument("--capability-lease", required=True, help="Opaque operator-issued capability lease ID")
+        http_parser.add_argument("--capability-state-dir", required=True, type=Path)
+        http_parser.add_argument("--task", required=True)
+        http_parser.add_argument("--server-id", required=True)
+        http_parser.add_argument("--agent-uid", required=True, type=int)
+        http_parser.add_argument("--server-uid", required=True, type=int)
+        http_parser.add_argument("--approval-store", type=Path)
+        http_parser.add_argument("--approval-timeout", type=int, default=120)
+        http_parser.add_argument("--action-ledger-socket", required=True, type=Path)
+        http_parser.add_argument("--tool-descriptor-store", required=True, type=Path)
+        http_parser.add_argument("--bind", default="127.0.0.1", help="Numeric IP; loopback by default")
+        http_parser.add_argument("--port", type=int, default=8765)
+        http_parser.add_argument("--endpoint", default="/mcp")
+        http_parser.add_argument("--allowed-origin", action="append", default=[], help="Exact allowed browser Origin; repeatable")
+        http_parser.add_argument("--allowed-host", action="append", default=["localhost", "127.0.0.1", "::1"], help="Host header allowlist; repeatable")
+        http_parser.add_argument("--allow-notification", action="append", default=[], help="Explicit extension notification method; repeatable")
+        http_parser.add_argument("--request-timeout", type=float, default=300.0)
+        http_parser.add_argument("--max-request-timeout", type=float, default=1800.0)
+        http_parser.add_argument("--shutdown-timeout", type=float, default=5.0)
+        http_parser.add_argument("--max-" + "body-bytes", type=int, default=HTTP_BODY_LIMIT)
+        http_parser.add_argument("--max-workers", type=int, default=16)
+        http_parser.add_argument("--socket-timeout", type=float, default=30.0, help="HTTP read/write timeout in seconds (1..300)")
+        http_parser.add_argument("--allow-remote-bind", action="store_true", help="Explicitly permit a non-loopback bind; still requires an external authenticated TLS ingress")
+        http_parser.add_argument("command", nargs=argparse.REMAINDER, help="Upstream MCP stdio server command after --")
+        http_args = http_parser.parse_args(arguments[1:])
+        command = list(http_args.command)
+        if command and command[0] == "--":
+            command = command[1:]
+        if not command:
+            http_parser.error("an upstream stdio server command is required after --")
+        try:
+            http_config = StreamableHTTPConfig(
+                command=tuple(command), project_root=http_args.root, agent_id=http_args.agent,
+                profile_name=http_args.profile, session_id=http_args.session,
+                trusted_policy_store=http_args.trusted_policy_store,
+                trusted_policy_sha256=http_args.trusted_policy_sha256,
+                capability_store=http_args.capability_store, capability_lease_id=http_args.capability_lease,
+                capability_state_dir=http_args.capability_state_dir, task_id=http_args.task,
+                server_id=http_args.server_id, agent_uid=http_args.agent_uid, server_uid=http_args.server_uid,
+                approval_store=http_args.approval_store, approval_timeout_seconds=http_args.approval_timeout,
+                action_ledger_socket=http_args.action_ledger_socket,
+                tool_descriptor_store=http_args.tool_descriptor_store,
+                bind=http_args.bind, port=http_args.port, endpoint=http_args.endpoint,
+                allowed_origins=tuple(http_args.allowed_origin), allowed_hosts=tuple(http_args.allowed_host),
+                allowed_notifications=tuple(http_args.allow_notification),
+                request_timeout=http_args.request_timeout, max_request_timeout=http_args.max_request_timeout,
+                shutdown_timeout=http_args.shutdown_timeout, max_body_bytes=http_args.max_body_bytes,
+                max_workers=http_args.max_workers, socket_timeout_seconds=http_args.socket_timeout,
+                allow_remote_bind=http_args.allow_remote_bind,
+            )
+            serve_streamable_http(http_config)
+        except (StreamableHTTPError, OSError, RuntimeError, ValueError, TypeError) as exc:
+            print("[FVK MCP HTTP ERROR] {0}".format(exc), file=sys.stderr)
+            sys.exit(2)
         sys.exit(0)
 
     if subcmd == "mcp-proxy":

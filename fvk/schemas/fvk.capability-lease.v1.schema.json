@@ -146,7 +146,7 @@
       "additionalProperties": false,
       "required": ["method", "target", "constraints"],
       "properties": {
-        "method": {"enum": ["tools/call", "resources/read", "prompts/get"]},
+        "method": {"enum": ["tools/call", "resources/read", "prompts/get", "subscriptions/listen"]},
         "target": {"type": "string", "minLength": 1, "maxLength": 8192},
         "constraints": {"$ref": "#/$defs/constraints"}
       }
