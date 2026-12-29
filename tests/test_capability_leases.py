@@ -1264,7 +1264,7 @@ class CapabilityLeaseStoreTests(unittest.TestCase):
         base_meta = {
             "io.modelcontextprotocol/protocolVersion": "2026-07-28",
             "io.modelcontextprotocol/clientCapabilities": {},
-            "io.modelcontextprotocol/clientInfo": {"name": "FVK-capability-test", "version": "1.18.0"},
+            "io.modelcontextprotocol/clientInfo": {"name": "FVK-capability-test", "version": "1.19.0"},
         }
         requests = [
             {"jsonrpc": "2.0", "id": 71, "method": "tools/call", "params": {"_meta": base_meta, "name": "read_file", "arguments": {"path": "/workspace/docs/readme.md"}}},
@@ -1341,7 +1341,7 @@ class CapabilityLeaseStoreTests(unittest.TestCase):
         base_meta = {
             "io.modelcontextprotocol/protocolVersion": "2026-07-28",
             "io.modelcontextprotocol/clientCapabilities": {},
-            "io.modelcontextprotocol/clientInfo": {"name": "FVK-action-receipt-test", "version": "1.18.0"},
+            "io.modelcontextprotocol/clientInfo": {"name": "FVK-action-receipt-test", "version": "1.19.0"},
         }
         request = {
             "jsonrpc": "2.0", "id": 81, "method": "tools/call",
@@ -1475,7 +1475,7 @@ class CapabilityLeaseStoreTests(unittest.TestCase):
             meta = {
                 "io.modelcontextprotocol/protocolVersion": "2026-07-28",
                 "io.modelcontextprotocol/clientCapabilities": {},
-                "io.modelcontextprotocol/clientInfo": {"name": "FVK-descriptor-pin-test", "version": "1.18.0"},
+                "io.modelcontextprotocol/clientInfo": {"name": "FVK-descriptor-pin-test", "version": "1.19.0"},
             }
             request = {
                 "jsonrpc": "2.0", "id": request_id, "method": "tools/call",
@@ -1691,7 +1691,7 @@ class CapabilityLeaseStoreTests(unittest.TestCase):
         meta = {
             "io.modelcontextprotocol/protocolVersion": "2026-07-28",
             "io.modelcontextprotocol/clientCapabilities": {},
-            "io.modelcontextprotocol/clientInfo": {"name": "FVK-subscription-test", "version": "1.18.0"},
+            "io.modelcontextprotocol/clientInfo": {"name": "FVK-subscription-test", "version": "1.19.0"},
         }
         request = {
             "jsonrpc": "2.0", "id": 191, "method": "subscriptions/listen",
@@ -1821,7 +1821,7 @@ class CapabilityLeaseStoreTests(unittest.TestCase):
         base_meta = {
             "io.modelcontextprotocol/protocolVersion": "2026-07-28",
             "io.modelcontextprotocol/clientCapabilities": {},
-            "io.modelcontextprotocol/clientInfo": {"name": "FVK-action-receipt-failure-test", "version": "1.18.0"},
+            "io.modelcontextprotocol/clientInfo": {"name": "FVK-action-receipt-failure-test", "version": "1.19.0"},
         }
         request = {"jsonrpc": "2.0", "id": 82, "method": "tools/call", "params": {"_meta": base_meta, "name": "read_file", "arguments": {"path": "/workspace/docs/readme.md"}}}
         wire = (json.dumps(request, separators=(",", ":")) + "\n").encode("utf-8")
@@ -1900,7 +1900,7 @@ class CapabilityLeaseStoreTests(unittest.TestCase):
         meta = {
             "io.modelcontextprotocol/protocolVersion": "2026-07-28",
             "io.modelcontextprotocol/clientCapabilities": {},
-            "io.modelcontextprotocol/clientInfo": {"name": "FVK-approval-test", "version": "1.18.0"},
+            "io.modelcontextprotocol/clientInfo": {"name": "FVK-approval-test", "version": "1.19.0"},
             "progress" + "T" + "oken": "request-only-correlation",
         }
         params = {
@@ -2052,7 +2052,7 @@ class CapabilityLeaseStoreTests(unittest.TestCase):
                         "_meta": {
                             "io.modelcontextprotocol/protocolVersion": "2026-07-28",
                             "io.modelcontextprotocol/clientCapabilities": {},
-                            "io.modelcontextprotocol/clientInfo": {"name": "FVK-approval-test", "version": "1.18.0"},
+                            "io.modelcontextprotocol/clientInfo": {"name": "FVK-approval-test", "version": "1.19.0"},
                         },
                         "name": "read_file",
                         "arguments": {"path": "/workspace/docs/approval-review.md"},

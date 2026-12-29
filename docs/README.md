@@ -13,6 +13,7 @@
 - [ADR 0004 — Exact-action approval (implemented in v1.14)](architecture/adr/0004-exact-action-approval.md)
 - [ADR 0005 — Streamable HTTP and credentials](architecture/adr/0005-streamable-http-and-credentials.md)
 - [ADR 0006 — Descriptor pins and action ledger](architecture/adr/0006-descriptor-pins-and-action-ledger.md)
+- [ADR 0007 — Migration and incident planning](architecture/adr/0007-migration-and-incident-planning.md)
 
 ## Existing implementation and operations
 
@@ -24,6 +25,9 @@
 - [MCP stdio proxy, capability leases and invocation-bound operator approval](mcp-proxy.md)
 - [Stateless MCP Streamable HTTP](streamable-http.md) — v1.17 POST ingress, request-scoped SSE, Origin/Host validation, pinned `Mcp-Param` bindings and capability-bound subscriptions.
 - [HTTP Security and Credential Providers](http-security-credentials.md) — v1.18 TLS, RFC 9728 metadata, RFC 7662 downstream OAuth introspection, separate audience-bound upstream credentials and credential-safe action receipt provenance.
+- [v1-to-v2 Migration and Compatibility](migration-v1-to-v2.md) — v1.19 review-only migration plan, implicit defaults, wildcard review and no runtime compatibility enablement.
+- [Operator Operations and Recovery](operations-and-recovery.md) — v1.19 trust-domain runbook, failure/recovery matrix, receipt reconciliation, key/token rotation and incident workflow.
+- [v1.19 Performance Baseline](benchmarks/fvk-v2-ops-microbench.md) — synthetic policy, action receipt and HTTP transport p50/p95/max plus traced allocation peaks with explicit scope/limitations.
 - [MCP Tool Descriptor Integrity](tool-descriptor-integrity.md) — v1.16 operator-reviewed canonical descriptors, live drift checks, re-pin and revocation.
 - [Operator Action Receipt Ledger](action-receipt-ledger.md) — v1.15 intent/outcome receipts, operator-owned socket sink, HMAC checkpoints, verification and unresolved-action reconciliation.
 - [Policy ledger lifecycle](policy-ledger-lifecycle.md)

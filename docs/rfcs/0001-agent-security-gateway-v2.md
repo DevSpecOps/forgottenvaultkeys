@@ -332,7 +332,7 @@ fvk remediate plan <finding-id> --json
 
 The plan should provide a secret-free finding summary, likely source/commit exposure context when available, provider/category guidance where identifiable, ordered containment and rotation/revocation actions, downstream verification reminders, and an explicit note about Git-history cleanup only after revocation/rotation and forensic preservation.
 
-The planner does not claim to know that a credential is active unless it has authoritative provider verification. It does not automatically call provider APIs, revoke secrets, delete evidence or rewrite Git history by default. Secret discovery and remediation are related but distinct workflows; FVK must not compete on detector-count claims alone.
+The planner does not claim to know that a credential is active unless it has authoritative provider verification. It does not automatically call provider APIs, revoke secrets, delete evidence or rewrite Git history by default. Secret discovery and remediation are related but distinct workflows; FVK must not compete on detector-count claims alone. v1.19 implements `fvk remediate plan` as a secret-free, manual-only report. It may attach provider category and current-file commit IDs/dates when safe; the current history scanner does not preserve original paths per finding, so the plan states that limitation instead of guessing.
 
 ## 13. Migration and compatibility contract
 
@@ -350,7 +350,7 @@ The migration tool must:
 6. require explicit operator acceptance before enabling compatibility mode;
 7. default new v2 policies to deny when there is no matching capability.
 
-The v2 migration must not pretend that translating a v1 glob into a capability proves least privilege. Legacy compatibility is a temporary, visible migration state with a deprecation path, not the recommended production posture.
+The v2 migration must not pretend that translating a v1 glob into a capability proves least privilege. Legacy compatibility is a temporary, visible migration state with a deprecation path, not the recommended production posture. v1.19 implements a dry-run review contract, `fvk.policy-migration-plan.v1`: inherited defaults and wildcard grants are explicit, wildcard expansion is prohibited, exact targets remain candidates pending identity/server/argument/approval/budget review, and no capability lease or deployable v2 policy is generated. Writing a review artifact requires an explicit offline `--accept-legacy-semantics` acknowledgement; this does not enable runtime compatibility.
 
 ### 13.2 Persisted events and APIs
 

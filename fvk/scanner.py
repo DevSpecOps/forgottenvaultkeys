@@ -1,5 +1,5 @@
 """
-ForgottenVaultKeys (fvk) v1.18.0 — Zero-dependency secret scanner, ML bigram
+ForgottenVaultKeys (fvk) v1.19.0 — Zero-dependency secret scanner, ML bigram
 false-positive suppressor, AST blast-radius analyzer, runtime vault injector,
 and cryptographic commit shield.
 """
@@ -29,6 +29,7 @@ from fvk.blast_radius import analyze_blast_radius
 from fvk.config import DEFAULT_CONFIG, FVKConfigError, initialize_project, load_config
 from fvk.ml_filter import (
     is_likely_secret,
+    known_token_prefix,
     length_normalized_entropy,
     markov_log_likelihood,
 )
@@ -412,6 +413,7 @@ def _scan_text_content(
                         "evidence": {
                             "kind": "deterministic_pattern",
                             "confidence": "high",
+                            "provider_prefix": known_token_prefix(match.group(2)) if match.lastindex and match.lastindex >= 2 else None,
                             "signals": ["Matched the built-in detector: {0}.".format(rule["name"])],
                         },
                         "fingerprint": fingerprint,
@@ -453,7 +455,7 @@ def _scan_text_content(
 
         candidate_tokens = [match.group(1) for match in TOKEN_RE.finditer(candidate_line)]
         candidate_tokens.extend(match.group(2) for match in UNQUOTED_TOKEN_RE.finditer(candidate_line))
-        from fvk.ml_filter import is_noise_token, known_token_prefix, strip_known_prefix
+        from fvk.ml_filter import is_noise_token, strip_known_prefix
         for token in dict.fromkeys(candidate_tokens):
             if is_noise_token(token):
                 continue
@@ -1823,6 +1825,11 @@ def main(argv: Optional[List[str]] = None) -> None:
             sys.exit(2)
 
     if subcmd == "policy":
+        from fvk.migration import (
+            PolicyMigrationError,
+            build_migration_plan,
+            write_migration_plan,
+        )
         from fvk.policy import audit_suppressions
         from fvk.policy_store import PolicyStoreError, install_policy_store, verify_policy_store
         from fvk.policy_tooling import (
@@ -1845,6 +1852,19 @@ def main(argv: Optional[List[str]] = None) -> None:
         audit_parser.add_argument("--warning-days", type=int, default=30)
         audit_parser.add_argument("--strict", action="store_true", help="Fail on expiring or stale suppressions too")
         audit_parser.add_argument("--json", action="store_true", help="Write a machine-readable audit report")
+
+        migrate_parser = policy_commands.add_parser(
+            "migrate", help="Create a dry-run-first, non-executable v1-to-v2 migration review plan."
+        )
+        migrate_parser.add_argument("--from-v1", required=True, type=Path, help="Source .fvk.toml; never modified")
+        migrate_output = migrate_parser.add_mutually_exclusive_group()
+        migrate_output.add_argument("--dry-run", action="store_true", help="Print a review plan only (the default)")
+        migrate_output.add_argument("--out", type=Path, help="Write a new mode-0600 review artifact; never overwrites")
+        migrate_parser.add_argument(
+            "--accept-legacy-semantics", action="store_true",
+            help="Explicitly request preservation of v1 decisions for operator review; this never enables runtime compatibility",
+        )
+        migrate_parser.add_argument("--json", action="store_true", help="Write deterministic JSON")
 
         validate_parser = policy_commands.add_parser(
             "validate", help="Validate .fvk.toml and the selected v1 profile model."
@@ -1892,6 +1912,43 @@ def main(argv: Optional[List[str]] = None) -> None:
         policy_args = policy_parser.parse_args(arguments[1:])
         if policy_args.policy_command is None:
             policy_parser.error("choose a command: audit, validate, test, explain or trust")
+        if policy_args.policy_command == "migrate":
+            try:
+                if policy_args.out is not None:
+                    if not policy_args.accept_legacy_semantics:
+                        raise PolicyMigrationError("--out requires explicit --accept-legacy-semantics; the artifact remains non-executable")
+                    written = write_migration_plan(
+                        policy_args.from_v1, policy_args.out, accept_legacy_semantics=True,
+                    )
+                    report = written["plan"]
+                    output_path = written["path"]
+                else:
+                    if policy_args.accept_legacy_semantics:
+                        raise PolicyMigrationError("--accept-legacy-semantics is valid only with an explicit --out artifact")
+                    report = build_migration_plan(policy_args.from_v1, accept_legacy_semantics=False)
+                    output_path = None
+            except (PolicyMigrationError, OSError, RuntimeError, ValueError) as exc:
+                if policy_args.json:
+                    print(json.dumps({"schema": "fvk.policy-migration-error.v1", "valid": False, "error": str(exc)}, indent=2, sort_keys=True))
+                else:
+                    print("[FVK POLICY MIGRATION ERROR] {0}".format(exc), file=sys.stderr)
+                sys.exit(2)
+            if policy_args.json:
+                print(json.dumps(report, indent=2, sort_keys=True, ensure_ascii=False))
+            else:
+                summary = report["summary"]
+                print("[FVK POLICY MIGRATION] review required; executable={0}; profiles={1}; exact/wildcard candidates={2}/{3}; warnings={4}".format(
+                    report["executable"], summary["profiles"], summary["candidate_actions"],
+                    summary["wildcard_candidates_not_expanded"], summary["warnings"],
+                ))
+                print("  Compatibility: {0}".format(report["compatibility"]["mode"]))
+                print("  Target capability lease: not generated")
+                if output_path:
+                    print("  Review artifact: {0}".format(output_path))
+                for item in report["warnings"]:
+                    print("  [{severity}] {profile}.{field}: {code}".format(**item))
+            sys.exit(0)
+
         if policy_args.policy_command == "trust":
             if policy_args.trust_command is None:
                 trust_parser.error("choose a command: install or verify")
@@ -2026,6 +2083,48 @@ def main(argv: Optional[List[str]] = None) -> None:
                 print("  Agent profile selection: {0}".format(report["agent_context"]))
             print("  {0}".format(report["note"]))
         sys.exit(exit_code)
+
+    if subcmd == "remediate":
+        from fvk.remediation import RemediationPlanError, build_remediation_plan
+
+        remediation_parser = argparse.ArgumentParser(
+            prog="fvk remediate", description="Create a secret-free, non-destructive incident remediation plan."
+        )
+        remediation_commands = remediation_parser.add_subparsers(dest="remediation_command")
+        plan_parser = remediation_commands.add_parser(
+            "plan", help="Resolve one current or Git-history finding and print ordered operator actions."
+        )
+        plan_parser.add_argument("finding_id", help="12-character finding ID or full SHA-256 fingerprint")
+        plan_parser.add_argument("--root", type=Path, default=Path.cwd(), help="Project root to scan")
+        plan_parser.add_argument("--history", action="store_true", help="Resolve the ID against Git-history findings instead of the working tree")
+        plan_parser.add_argument("--json", action="store_true", help="Write the secret-free versioned JSON plan")
+        remediation_args = remediation_parser.parse_args(arguments[1:])
+        if remediation_args.remediation_command != "plan":
+            remediation_parser.error("choose a command: plan")
+        try:
+            report = build_remediation_plan(
+                remediation_args.root, remediation_args.finding_id, include_history=remediation_args.history,
+            )
+        except (RemediationPlanError, FVKConfigError, OSError, RuntimeError, ValueError) as exc:
+            if remediation_args.json:
+                print(json.dumps({"schema": "fvk.remediation-plan-error.v1", "valid": False, "error": str(exc)}, indent=2, sort_keys=True))
+            else:
+                print("[FVK REMEDIATION ERROR] {0}".format(exc), file=sys.stderr)
+            sys.exit(2)
+        if remediation_args.json:
+            print(json.dumps(report, indent=2, sort_keys=True, ensure_ascii=False))
+        else:
+            finding = report["finding"]
+            print("[FVK REMEDIATION PLAN] {0} [{1}] {2}".format(
+                finding["finding_id"], finding["rule_id"], finding["classification"],
+            ))
+            print("  Provider/category: {0}".format(finding["provider_category"]))
+            print("  Location: {0}:{1}".format(finding["location"]["path"] or "Git history (path unavailable)", finding["location"]["line"]))
+            print("  History context: {0}".format(report["source_exposure"]["status"]))
+            for index, action in enumerate(report["actions"], 1):
+                print("  {0}. [{1}] {2}".format(index, action["phase"], action["action"]))
+            print("  No provider API, revoke, rotation, deletion or history rewrite was performed.")
+        sys.exit(0)
 
     if subcmd == "explain":
         from fvk.explain import explain_finding, explain_why_not

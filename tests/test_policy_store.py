@@ -404,7 +404,7 @@ class TrustedPolicyStoreTests(unittest.TestCase):
                 "_meta": {
                     "io.modelcontextprotocol/protocolVersion": "2026-07-28",
                     "io.modelcontextprotocol/clientCapabilities": {},
-                    "io.modelcontextprotocol/clientInfo": {"name": "FVK-policy-store-test", "version": "1.18.0"},
+                    "io.modelcontextprotocol/clientInfo": {"name": "FVK-policy-store-test", "version": "1.19.0"},
                 },
                 "name": "delete_file", "arguments": {"path": "/workspace/important.txt"},
             },

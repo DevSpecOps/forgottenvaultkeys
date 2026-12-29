@@ -76,7 +76,7 @@ def _meta(version=MCP_HTTP_PROTOCOL_VERSION):
     return {
         "io.modelcontextprotocol/protocolVersion": version,
         "io.modelcontextprotocol/clientCapabilities": {},
-        "io.modelcontextprotocol/clientInfo": {"name": "FVK-HTTP-test", "version": "1.18.0"},
+        "io.modelcontextprotocol/clientInfo": {"name": "FVK-HTTP-test", "version": "1.19.0"},
     }
 
 
