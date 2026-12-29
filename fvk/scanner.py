@@ -1,5 +1,5 @@
 """
-ForgottenVaultKeys (fvk) v1.14.0 — Zero-dependency secret scanner, ML bigram
+ForgottenVaultKeys (fvk) v1.15.0 — Zero-dependency secret scanner, ML bigram
 false-positive suppressor, AST blast-radius analyzer, runtime vault injector,
 and cryptographic commit shield.
 """
@@ -1159,6 +1159,106 @@ def main(argv: Optional[List[str]] = None) -> None:
                 print("  Next: {0}".format(report["next_step"]))
         sys.exit(0)
 
+    if subcmd == "action-ledger":
+        from fvk.action_ledger import (
+            ActionLedgerError,
+            initialize_action_ledger_store,
+            reconcile_action,
+            serve_action_ledger,
+            verify_action_ledger,
+        )
+        from fvk.policy_store import PolicyStoreError
+
+        ledger_parser = argparse.ArgumentParser(
+            prog="fvk action-ledger",
+            description="Operate the independent operator-owned MCP action receipt sink.",
+        )
+        ledger_commands = ledger_parser.add_subparsers(dest="ledger_command")
+        init_parser = ledger_commands.add_parser(
+            "store-init", help="Create a private receipt store bound to trusted policy, capability registry and OS identities."
+        )
+        init_parser.add_argument("--store", required=True, type=Path)
+        init_parser.add_argument("--root", required=True, type=Path)
+        init_parser.add_argument("--trusted-policy-store", required=True, type=Path)
+        init_parser.add_argument("--trusted-policy-sha256", required=True)
+        init_parser.add_argument("--capability-store", required=True, type=Path)
+        init_parser.add_argument("--gateway-uid", required=True, type=int)
+        init_parser.add_argument("--agent-uid", required=True, type=int)
+        init_parser.add_argument("--server-uid", required=True, type=int)
+        init_parser.add_argument("--json", action="store_true")
+
+        serve_parser = ledger_commands.add_parser(
+            "serve", help="Run the operator-owned peer-credential-authenticated Unix socket sink."
+        )
+        serve_parser.add_argument("--store", required=True, type=Path)
+        serve_parser.add_argument("--root", required=True, type=Path)
+        serve_parser.add_argument("--socket", required=True, type=Path)
+
+        verify_parser = ledger_commands.add_parser(
+            "verify", help="Verify the complete receipt and checkpoint chains and enumerate unresolved intents."
+        )
+        verify_parser.add_argument("--store", required=True, type=Path)
+        verify_parser.add_argument("--root", required=True, type=Path)
+        verify_parser.add_argument("--json", action="store_true")
+
+        reconcile_parser = ledger_commands.add_parser(
+            "reconcile", help="Append an operator-asserted outcome for an unresolved intent after an interactive confirmation."
+        )
+        reconcile_parser.add_argument("--store", required=True, type=Path)
+        reconcile_parser.add_argument("--root", required=True, type=Path)
+        reconcile_parser.add_argument("--action-id", required=True)
+        reconcile_parser.add_argument("--outcome", required=True, choices=("completed", "not-executed", "unknown"))
+        reconcile_parser.add_argument("--json", action="store_true")
+
+        ledger_args = ledger_parser.parse_args(arguments[1:])
+        if ledger_args.ledger_command is None:
+            ledger_parser.error("choose a command: store-init, serve, verify or reconcile")
+        try:
+            if ledger_args.ledger_command == "store-init":
+                report = initialize_action_ledger_store(
+                    ledger_args.store, ledger_args.root, ledger_args.trusted_policy_store,
+                    ledger_args.trusted_policy_sha256, ledger_args.capability_store,
+                    ledger_args.gateway_uid, ledger_args.agent_uid, ledger_args.server_uid,
+                )
+            elif ledger_args.ledger_command == "serve":
+                serve_action_ledger(ledger_args.store, ledger_args.root, ledger_args.socket)
+                return
+            elif ledger_args.ledger_command == "verify":
+                report = verify_action_ledger(ledger_args.store, ledger_args.root)
+            else:
+                if not sys.stdin.isatty() or not sys.stdout.isatty():
+                    raise ActionLedgerError("action reconciliation requires an interactive operator TTY")
+                print("FVK ACTION RECONCILIATION — inspect the original intent and upstream state first")
+                print("Action ID: {0}".format(ledger_args.action_id))
+                print("Requested operator assertion: {0}".format(ledger_args.outcome))
+                confirmed_action_id = input("Type the complete action ID to append this reconciliation: ").strip()
+                report = reconcile_action(
+                    ledger_args.store, ledger_args.root, ledger_args.action_id,
+                    ledger_args.outcome, confirmed_action_id, True,
+                )
+        except (ActionLedgerError, PolicyStoreError, OSError, RuntimeError, ValueError, TypeError, KeyError, EOFError) as exc:
+            if getattr(ledger_args, "json", False):
+                print(json.dumps({"schema": "fvk.action-ledger-report.v1", "valid": False, "error": str(exc)}, indent=2, sort_keys=True))
+            else:
+                print("[FVK ACTION LEDGER ERROR] {0}".format(exc), file=sys.stderr)
+            sys.exit(2)
+        if getattr(ledger_args, "json", False):
+            print(json.dumps(report, indent=2, sort_keys=True))
+        else:
+            print("[FVK ACTION LEDGER] {0}".format(ledger_args.ledger_command))
+            for key in (
+                "store", "records", "checkpoints", "actions", "intents", "completed_outcomes",
+                "unresolved_intents", "operator_uid", "gateway_uid", "policy_sha256",
+                "capability_manifest_sha256", "action_id", "outcome_class",
+            ):
+                if key in report:
+                    print("  {0}: {1}".format(key, report[key]))
+            if report.get("message"):
+                print("  {0}".format(report["message"]))
+        if ledger_args.ledger_command == "verify":
+            sys.exit(0 if report.get("valid") and report.get("unresolved_intents") == 0 else 1)
+        sys.exit(0)
+
     if subcmd == "mcp-proxy":
         from fvk.mcp_proxy import (
             DEFAULT_MCP_MAX_REQUEST_TIMEOUT_SECONDS,
@@ -1195,6 +1295,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         proxy_parser.add_argument("--server-uid", type=int, help="Supervisor-attested upstream MCP server OS UID; use a privilege-dropping command wrapper")
         proxy_parser.add_argument("--approval-store", type=Path, help="Operator-owned invocation approval inbox for approval=required leases")
         proxy_parser.add_argument("--approval-timeout", type=int, default=120, help="Maximum operator approval wait in seconds (1..600; default: 120)")
+        proxy_parser.add_argument("--action-ledger-socket", type=Path, help="Required operator-owned receipt socket for durable pre-call intent and pre-release outcome checkpoints")
         proxy_parser.add_argument("--shutdown-timeout", type=float, default=5.0)
         proxy_parser.add_argument(
             "--request-timeout", type=float, default=DEFAULT_MCP_REQUEST_TIMEOUT_SECONDS,
@@ -1233,6 +1334,7 @@ def main(argv: Optional[List[str]] = None) -> None:
                 server_uid=proxy_args.server_uid,
                 approval_store=proxy_args.approval_store,
                 approval_timeout_seconds=proxy_args.approval_timeout,
+                action_ledger_socket=proxy_args.action_ledger_socket,
             )
         )
 
@@ -1960,7 +2062,8 @@ def main(argv: Optional[List[str]] = None) -> None:
             "explain --why-not <file> [--root <project>], policy audit|validate|test|explain, "
             "agent-guard inspect --stage <stage> (stdin), agent-guard verify, "
             "train [path], attest [path], verify <attestation>, drift <baseline> <candidate>, "
-            "shield, canary, crypto-audit [path], mcp-proxy [options] -- <server argv>."
+            "shield, canary, crypto-audit [path], action-ledger store-init|serve|verify|reconcile, "
+            "mcp-proxy [options] -- <server argv>."
         ),
     )
     parser.add_argument("paths", nargs="*", default=["."])

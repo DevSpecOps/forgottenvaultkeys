@@ -1055,6 +1055,72 @@ class CapabilityLeaseStoreTests(unittest.TestCase):
         self.assertEqual(result.exception.code, 0)
         self.assertTrue(json.loads(output.getvalue())["descendants_also_invalid"])
 
+    def test_action_ledger_store_binds_trusted_policy_capabilities_and_four_os_identities(self):
+        from fvk.action_ledger import (
+            capability_manifest_digest,
+            initialize_action_ledger_store,
+            load_action_ledger_context,
+        )
+
+        operator_gid = os.getegid()
+        gateway_uid = os.geteuid() + 4001 if os.geteuid() != 4001 else 4002
+        agent_uid = gateway_uid + 1
+        server_uid = gateway_uid + 2
+        parent = self.base / "operator-action-ledger-parent"
+        parent.mkdir(mode=0o2750)
+        parent.chmod(0o2750)
+        store = parent / "receipts"
+
+        def account_groups(uid):
+            return {operator_gid} if uid == gateway_uid else set()
+
+        with mock.patch("fvk.action_ledger._account_groups", side_effect=account_groups):
+            report = initialize_action_ledger_store(
+                store, self.project, self.policy_store, self.policy_report["policy_sha256"],
+                self.capability_store, gateway_uid, agent_uid, server_uid,
+            )
+            context = load_action_ledger_context(store, self.project)
+        self.assertEqual(report["schema"], "fvk.action-ledger-store.v1")
+        self.assertEqual(context.operator_uid, os.geteuid())
+        self.assertEqual(context.gateway_uid, gateway_uid)
+        self.assertEqual(context.agent_uid, agent_uid)
+        self.assertEqual(context.server_uid, server_uid)
+        self.assertEqual(context.policy_sha256, self.policy_report["policy_sha256"])
+        self.assertEqual(capability_manifest_digest(self.capability_store), context.capability_manifest_sha256)
+        self.assertEqual(stat.S_IMODE(store.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE((store / "receipt.key").stat().st_mode), 0o400)
+        self.assertEqual(stat.S_IMODE((store / "manifest.json").stat().st_mode), 0o400)
+        self.assertEqual(stat.S_IMODE((store / "records").stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE((store / "checkpoints").stat().st_mode), 0o700)
+        from jsonschema import Draft202012Validator
+        manifest_schema = json.loads(
+            (Path(__file__).resolve().parents[1] / "fvk" / "schemas" / "fvk.action-ledger-store.v1.schema.json").read_text(encoding="utf-8")
+        )
+        Draft202012Validator.check_schema(manifest_schema)
+        manifest_path = store / "manifest.json"
+        manifest_document = json.loads(manifest_path.read_text(encoding="utf-8"))
+        Draft202012Validator(manifest_schema).validate(manifest_document)
+        invalid_manifest = dict(manifest_document)
+        invalid_manifest["schema_version"] = True
+        self.assertFalse(Draft202012Validator(manifest_schema).is_valid(invalid_manifest))
+        from fvk.action_ledger import ActionLedgerError
+        for field, invalid_value, expected_message in (
+            ("schema_version", True, "unsupported action ledger manifest"),
+            ("created_at", "not-an-integer", "creation timestamp is invalid"),
+        ):
+            broken = dict(manifest_document)
+            broken[field] = invalid_value
+            manifest_path.chmod(0o600)
+            manifest_path.write_text(json.dumps(broken, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
+            manifest_path.chmod(0o400)
+            with self.assertRaisesRegex(ActionLedgerError, expected_message):
+                load_action_ledger_context(store, self.project)
+        manifest_path.chmod(0o600)
+        manifest_path.write_text(json.dumps(manifest_document, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
+        manifest_path.chmod(0o400)
+        with mock.patch("fvk.action_ledger._account_groups", side_effect=account_groups):
+            load_action_ledger_context(store, self.project)
+
     def test_mcp_capability_preflight_requires_all_trusted_launcher_bindings(self):
         from fvk.mcp_proxy import run_stdio_proxy
 
@@ -1109,7 +1175,7 @@ class CapabilityLeaseStoreTests(unittest.TestCase):
         base_meta = {
             "io.modelcontextprotocol/protocolVersion": "2026-07-28",
             "io.modelcontextprotocol/clientCapabilities": {},
-            "io.modelcontextprotocol/clientInfo": {"name": "FVK-capability-test", "version": "1.14.0"},
+            "io.modelcontextprotocol/clientInfo": {"name": "FVK-capability-test", "version": "1.15.0"},
         }
         requests = [
             {"jsonrpc": "2.0", "id": 71, "method": "tools/call", "params": {"_meta": base_meta, "name": "read_file", "arguments": {"path": "/workspace/docs/readme.md"}}},
@@ -1159,6 +1225,168 @@ class CapabilityLeaseStoreTests(unittest.TestCase):
         state = json.loads((state_dir / (issued["lease_id"] + ".json")).read_text(encoding="utf-8"))
         self.assertEqual(state["uses"], 1, "denied invocations must not consume lease budget")
 
+    def test_mcp_action_receipts_are_committed_before_upstream_and_before_response_release(self):
+        from fvk.mcp_proxy import run_stdio_proxy
+
+        issued = self._issue(_spec(self.agent_uid, max_uses=2))
+        runtime_uid = os.geteuid() + 3001 if os.geteuid() != 3001 else 3002
+        state_dir = self.base / "gateway-runtime-state-receipts"
+        state_dir.mkdir(mode=0o700)
+        os.chown(state_dir, runtime_uid, os.getegid())
+        state_dir.chmod(0o700)
+        trace = self.base / "action-receipt-order.jsonl"
+        upstream = (
+            "import json,os,sys\n"
+            "for line in sys.stdin:\n"
+            " m=json.loads(line); method=m.get('method')\n"
+            " if method == 'server/discover':\n"
+            "  result={'resultType':'complete','supportedVersions':['2026-07-28'],'capabilities':{},'ttlMs':30000,'cacheScope':'private'}\n"
+            " elif method == 'tools/call':\n"
+            "  with open(os.environ['FVK_ACTION_RECEIPT_TRACE'],'a') as f: f.write(json.dumps({'event':'upstream'})+'\\n')\n"
+            "  result={'resultType':'complete','content':[{'type':'text','text':'executed-result-secret'}],'isError':False}\n"
+            " else:\n"
+            "  result={'resultType':'complete'}\n"
+            " if m.get('id') is not None:\n"
+            "  print(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':result}),flush=True)\n"
+        )
+        base_meta = {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {"name": "FVK-action-receipt-test", "version": "1.15.0"},
+        }
+        request = {
+            "jsonrpc": "2.0", "id": 81, "method": "tools/call",
+            "params": {"_meta": base_meta, "name": "read_file", "arguments": {"path": "/workspace/docs/readme.md"}},
+        }
+        wire = (json.dumps(request, separators=(",", ":")) + "\n").encode("utf-8")
+
+        class FakeActionLedgerClient:
+            def __init__(self, *args, **kwargs):
+                self._append("verified")
+
+            @staticmethod
+            def _append(event):
+                with trace.open("a", encoding="utf-8") as handle:
+                    handle.write(json.dumps(event) + "\n")
+
+            def verify_peer(self):
+                return None
+
+            def record_intent(self, action_id, metadata, request_payload):
+                self._append({"event": "intent", "action_id": action_id, "metadata": metadata})
+                return {"committed": True}
+
+            def record_outcome(self, action_id, outcome_class, response, latency_ms, error_category="none"):
+                self._append({"event": "outcome", "action_id": action_id, "outcome_class": outcome_class})
+                return {"committed": True}
+
+        output = io.BytesIO()
+        errors = io.StringIO()
+        with mock.patch.dict(os.environ, {"FVK_ACTION_RECEIPT_TRACE": str(trace)}):
+            with mock.patch("fvk.capability_leases.os.geteuid", return_value=runtime_uid):
+                with mock.patch("fvk.capability_leases._assert_untrusted_uid_excluded_from_operator_groups"):
+                    with mock.patch("fvk.mcp_proxy.ActionLedgerClient", FakeActionLedgerClient):
+                        with mock.patch("fvk.mcp_proxy.capability_manifest_digest", return_value="e" * 64):
+                            status = run_stdio_proxy(
+                                [sys.executable, "-c", upstream], self.project,
+                                agent_id="codex", session_id="session-001",
+                                stdin=io.BytesIO(wire), stdout=output, stderr=errors,
+                                trusted_policy_store=self.policy_store,
+                                trusted_policy_sha256=self.policy_report["policy_sha256"],
+                                require_trusted_policy=True,
+                                capability_store=self.capability_store,
+                                capability_lease_id=issued["lease_id"],
+                                capability_state_dir=state_dir,
+                                task_id="review-task", server_id="workspace-files",
+                                agent_uid=self.agent_uid, server_uid=self.server_uid,
+                                action_ledger_socket=self.base / "operator-action-ledger.sock",
+                            )
+        self.assertEqual(status, 0, errors.getvalue())
+        events = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([item if isinstance(item, str) else item["event"] for item in events], ["verified", "intent", "upstream", "outcome"])
+        self.assertEqual(events[1]["metadata"]["lease_id"], issued["lease_id"])
+        self.assertEqual(events[1]["metadata"]["decision"], "allow")
+        self.assertEqual(events[3]["outcome_class"], "completed")
+        response = json.loads(output.getvalue().decode("utf-8").splitlines()[0])
+        self.assertEqual(response["result"]["content"][0]["text"], "executed-result-secret")
+
+    def test_mcp_action_outcome_checkpoint_failure_withholds_upstream_result(self):
+        from fvk.action_ledger import ActionLedgerError
+        from fvk.mcp_proxy import run_stdio_proxy
+
+        issued = self._issue(_spec(self.agent_uid, max_uses=2))
+        runtime_uid = os.geteuid() + 3101 if os.geteuid() != 3101 else 3102
+        state_dir = self.base / "gateway-runtime-state-receipt-failure"
+        state_dir.mkdir(mode=0o700)
+        os.chown(state_dir, runtime_uid, os.getegid())
+        state_dir.chmod(0o700)
+        marker = self.base / "action-receipt-failure-upstream.txt"
+        trace = self.base / "action-receipt-failure-trace.jsonl"
+        upstream = (
+            "import json,os,sys\n"
+            "for line in sys.stdin:\n"
+            " m=json.loads(line); method=m.get('method')\n"
+            " if method == 'server/discover': result={'resultType':'complete','supportedVersions':['2026-07-28'],'capabilities':{},'ttlMs':30000,'cacheScope':'private'}\n"
+            " elif method == 'tools/call':\n"
+            "  open(os.environ['FVK_ACTION_RECEIPT_MARKER'],'w').write('executed')\n"
+            "  result={'resultType':'complete','content':[{'type':'text','text':'must-not-leak'}],'isError':False}\n"
+            " else: result={'resultType':'complete'}\n"
+            " if m.get('id') is not None: print(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':result}),flush=True)\n"
+        )
+        base_meta = {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {"name": "FVK-action-receipt-failure-test", "version": "1.15.0"},
+        }
+        request = {"jsonrpc": "2.0", "id": 82, "method": "tools/call", "params": {"_meta": base_meta, "name": "read_file", "arguments": {"path": "/workspace/docs/readme.md"}}}
+        wire = (json.dumps(request, separators=(",", ":")) + "\n").encode("utf-8")
+
+        class FailingActionLedgerClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def verify_peer(self):
+                return None
+
+            def record_intent(self, action_id, metadata, request_payload):
+                with trace.open("a", encoding="utf-8") as handle:
+                    handle.write("intent\n")
+                return {"committed": True}
+
+            def record_outcome(self, action_id, outcome_class, response, latency_ms, error_category="none"):
+                with trace.open("a", encoding="utf-8") as handle:
+                    handle.write("outcome-failed\n")
+                raise ActionLedgerError("synthetic receipt sink outage")
+
+        output = io.BytesIO()
+        errors = io.StringIO()
+        with mock.patch.dict(os.environ, {"FVK_ACTION_RECEIPT_MARKER": str(marker)}):
+            with mock.patch("fvk.capability_leases.os.geteuid", return_value=runtime_uid):
+                with mock.patch("fvk.capability_leases._assert_untrusted_uid_excluded_from_operator_groups"):
+                    with mock.patch("fvk.mcp_proxy.ActionLedgerClient", FailingActionLedgerClient):
+                        with mock.patch("fvk.mcp_proxy.capability_manifest_digest", return_value="e" * 64):
+                            status = run_stdio_proxy(
+                                [sys.executable, "-c", upstream], self.project,
+                                agent_id="codex", session_id="session-001",
+                                stdin=io.BytesIO(wire), stdout=output, stderr=errors,
+                                trusted_policy_store=self.policy_store,
+                                trusted_policy_sha256=self.policy_report["policy_sha256"],
+                                require_trusted_policy=True,
+                                capability_store=self.capability_store,
+                                capability_lease_id=issued["lease_id"],
+                                capability_state_dir=state_dir,
+                                task_id="review-task", server_id="workspace-files",
+                                agent_uid=self.agent_uid, server_uid=self.server_uid,
+                                action_ledger_socket=self.base / "operator-action-ledger.sock",
+                            )
+        self.assertEqual(status, 0, errors.getvalue())
+        self.assertTrue(marker.exists(), "upstream action should be treated as potentially executed")
+        self.assertEqual(trace.read_text(encoding="utf-8").splitlines(), ["intent", "outcome-failed"])
+        response = json.loads(output.getvalue().decode("utf-8").splitlines()[0])
+        self.assertTrue(response["result"]["isError"])
+        self.assertNotIn("must-not-leak", output.getvalue().decode("utf-8"))
+        self.assertIn("action may already have executed", response["result"]["content"][0]["text"])
+
     def test_mcp_proxy_requires_independent_provider_and_binds_forwarded_mrtr_context(self):
         from dataclasses import replace
 
@@ -1187,7 +1415,7 @@ class CapabilityLeaseStoreTests(unittest.TestCase):
         meta = {
             "io.modelcontextprotocol/protocolVersion": "2026-07-28",
             "io.modelcontextprotocol/clientCapabilities": {},
-            "io.modelcontextprotocol/clientInfo": {"name": "FVK-approval-test", "version": "1.14.0"},
+            "io.modelcontextprotocol/clientInfo": {"name": "FVK-approval-test", "version": "1.15.0"},
             "progress" + "T" + "oken": "request-only-correlation",
         }
         params = {
@@ -1339,7 +1567,7 @@ class CapabilityLeaseStoreTests(unittest.TestCase):
                         "_meta": {
                             "io.modelcontextprotocol/protocolVersion": "2026-07-28",
                             "io.modelcontextprotocol/clientCapabilities": {},
-                            "io.modelcontextprotocol/clientInfo": {"name": "FVK-approval-test", "version": "1.14.0"},
+                            "io.modelcontextprotocol/clientInfo": {"name": "FVK-approval-test", "version": "1.15.0"},
                         },
                         "name": "read_file",
                         "arguments": {"path": "/workspace/docs/approval-review.md"},

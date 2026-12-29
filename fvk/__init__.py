@@ -1,11 +1,19 @@
 """
-ForgottenVaultKeys (fvk) v1.14.0 — Zero-dependency secret scanner, AI-agent
+ForgottenVaultKeys (fvk) v1.15.0 — Zero-dependency secret scanner, AI-agent
 security adapter, Policy-as-Code tooling, immutable trusted policy store,
 transport-neutral agent policy engine, MCP stdio policy proxy, HMAC audit tooling, adaptive Markov
 false-positive suppressor, AST blast-radius analyzer and Merkle commit shield.
 """
-__version__ = "1.14.0"
+__version__ = "1.15.0"
 
+from fvk.action_ledger import (
+    ActionLedgerClient,
+    ActionLedgerError,
+    initialize_action_ledger_store,
+    reconcile_action,
+    serve_action_ledger,
+    verify_action_ledger,
+)
 from fvk.adaptive_ml import load_local_markov_profile, train_local_markov_profile
 from fvk.agent_adapter import AgentGuardAdapter, AgentGuardBlockedError
 from fvk.agent_guard import (
@@ -90,6 +98,12 @@ from fvk.scanner import (
 
 __all__ = [
     "__version__",
+    "ActionLedgerClient",
+    "ActionLedgerError",
+    "initialize_action_ledger_store",
+    "serve_action_ledger",
+    "verify_action_ledger",
+    "reconcile_action",
     "analyze_blast_radius",
     "AgentGuardAdapter",
     "AgentGuardBlockedError",

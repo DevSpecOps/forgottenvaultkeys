@@ -1,0 +1,487 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://forgottenvaultkeys.dev/schemas/fvk.action-receipt.v1.schema.json",
+  "title": "ForgottenVaultKeys Action Receipt v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "schema_version",
+    "sequence",
+    "record_id",
+    "timestamp_utc",
+    "operator_uid",
+    "gateway_uid",
+    "agent_uid",
+    "server_uid",
+    "transport",
+    "phase",
+    "action_id",
+    "principal",
+    "task_id",
+    "session_id",
+    "server_id",
+    "method",
+    "target_hmac_sha256",
+    "policy_sha256",
+    "lease_id",
+    "lease_sha256",
+    "lease_expires_at",
+    "delegation_parent_lease_ids",
+    "delegation_parent_lease_digests",
+    "approval_provider_id",
+    "approval_id",
+    "approver_uid",
+    "approved_at",
+    "descriptor_sha256",
+    "decision",
+    "reason",
+    "matched_rule_hmac_sha256",
+    "request_hmac_sha256",
+    "response_hmac_sha256",
+    "outcome_class",
+    "latency_ms",
+    "error_category",
+    "intent_record_id",
+    "previous_receipt_hmac_sha256",
+    "receipt_hmac_sha256"
+  ],
+  "properties": {
+    "schema": {
+      "const": "fvk.action-receipt.v1"
+    },
+    "schema_version": {
+      "const": 1
+    },
+    "sequence": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100000
+    },
+    "record_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{32}$"
+    },
+    "timestamp_utc": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "operator_uid": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "gateway_uid": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "agent_uid": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "server_uid": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "transport": {
+      "const": "mcp-stdio"
+    },
+    "phase": {
+      "enum": [
+        "intent",
+        "outcome"
+      ]
+    },
+    "action_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{32}$"
+    },
+    "principal": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "task_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "session_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "server_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "method": {
+      "enum": [
+        "tools/call",
+        "resources/read",
+        "prompts/get"
+      ]
+    },
+    "target_hmac_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "policy_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "lease_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{32}$"
+    },
+    "lease_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "lease_expires_at": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "delegation_parent_lease_ids": {
+      "type": "array",
+      "maxItems": 32,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{32}$"
+      }
+    },
+    "delegation_parent_lease_digests": {
+      "type": "array",
+      "maxItems": 32,
+      "items": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{64}$"
+      }
+    },
+    "approval_provider_id": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "maxLength": 128
+    },
+    "approval_id": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[0-9a-f]{32}$"
+    },
+    "approver_uid": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0
+    },
+    "approved_at": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 1
+    },
+    "descriptor_sha256": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "decision": {
+      "const": "allow"
+    },
+    "reason": {
+      "enum": [
+        "profile_allow",
+        "capability_lease_allow"
+      ]
+    },
+    "matched_rule_hmac_sha256": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "request_hmac_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "response_hmac_sha256": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "outcome_class": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "enum": [
+        "completed",
+        "upstream_error",
+        "suppressed",
+        "late_after_cancel",
+        "late_after_timeout",
+        "operator_reconciled_completed",
+        "operator_reconciled_not_executed",
+        "operator_reconciled_unknown",
+        null
+      ]
+    },
+    "latency_ms": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0,
+      "maximum": 86400000
+    },
+    "error_category": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "enum": [
+        "none",
+        "upstream_rpc_error",
+        "upstream_tool_error",
+        "response_blocked",
+        "response_invalid",
+        "response_audit_error",
+        "operator_reconciliation",
+        null
+      ]
+    },
+    "intent_record_id": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[0-9a-f]{32}$"
+    },
+    "previous_receipt_hmac_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "receipt_hmac_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "phase": {
+            "const": "intent"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "response_hmac_sha256": {
+            "type": "null"
+          },
+          "outcome_class": {
+            "type": "null"
+          },
+          "latency_ms": {
+            "type": "null"
+          },
+          "error_category": {
+            "type": "null"
+          },
+          "intent_record_id": {
+            "type": "null"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "phase": {
+            "const": "outcome"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "outcome_class": {
+            "type": "string"
+          },
+          "error_category": {
+            "type": "string"
+          },
+          "intent_record_id": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "approval_id": {
+            "type": "null"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "approval_provider_id": {
+            "type": "null"
+          },
+          "approver_uid": {
+            "type": "null"
+          },
+          "approved_at": {
+            "type": "null"
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "approval_provider_id": {
+            "type": "string"
+          },
+          "approver_uid": {
+            "type": "integer"
+          },
+          "approved_at": {
+            "type": "integer"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "outcome_class": {
+            "const": "completed"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "error_category": {
+            "const": "none"
+          },
+          "response_hmac_sha256": {
+            "type": "string"
+          },
+          "latency_ms": {
+            "type": "integer"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "outcome_class": {
+            "const": "upstream_error"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "error_category": {
+            "enum": [
+              "upstream_rpc_error",
+              "upstream_tool_error"
+            ]
+          },
+          "response_hmac_sha256": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "outcome_class": {
+            "const": "suppressed"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "error_category": {
+            "enum": [
+              "response_blocked",
+              "response_invalid",
+              "response_audit_error"
+            ]
+          },
+          "response_hmac_sha256": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "outcome_class": {
+            "enum": [
+              "late_after_cancel",
+              "late_after_timeout"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "error_category": {
+            "enum": [
+              "none",
+              "upstream_rpc_error",
+              "upstream_tool_error"
+            ]
+          },
+          "response_hmac_sha256": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "outcome_class": {
+            "enum": [
+              "operator_reconciled_completed",
+              "operator_reconciled_not_executed",
+              "operator_reconciled_unknown"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "error_category": {
+            "const": "operator_reconciliation"
+          },
+          "response_hmac_sha256": {
+            "type": "null"
+          },
+          "latency_ms": {
+            "type": "null"
+          }
+        }
+      }
+    }
+  ]
+}

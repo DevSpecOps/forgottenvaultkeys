@@ -1798,8 +1798,15 @@ def _authorize_capability_invocation_locked(
         "allowed": True,
         "approval_required": approval_required,
         "lease_id": leaf["lease_id"],
+        "lease_sha256": registry["lease_digests"][leaf["lease_id"]],
+        "lease_expires_at": leaf["expires_at"],
         "parent_chain": [item["lease_id"] for item in chain],
+        "parent_chain_digests": [registry["lease_digests"][item["lease_id"]] for item in chain[:-1]],
         "approval": leaf["approval"],
+        "approval_provider_id": approval_provider_id if approval_required else None,
+        "approval_id": approval_grant.request_id if approval_required and approval_grant is not None else None,
+        "approver_uid": approval_grant.approver_uid if approval_required and approval_grant is not None else None,
+        "approved_at": approval_grant.decided_at if approval_required and approval_grant is not None else None,
     }
 
 

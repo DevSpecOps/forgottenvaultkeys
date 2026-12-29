@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://forgottenvaultkeys.dev/schemas/fvk.action-ledger-store.v1.schema.json",
+  "title": "ForgottenVaultKeys Operator Action Ledger Store Manifest v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema", "schema_version", "created_at", "operator_uid", "operator_gid",
+    "gateway_uid", "agent_uid", "server_uid", "policy_store", "policy_sha256",
+    "capability_store", "capability_manifest_sha256"
+  ],
+  "properties": {
+    "schema": {"const": "fvk.action-ledger-store.v1"},
+    "schema_version": {"const": 1},
+    "created_at": {"type": "integer", "minimum": 0},
+    "operator_uid": {"type": "integer", "minimum": 0},
+    "operator_gid": {"type": "integer", "minimum": 0},
+    "gateway_uid": {"type": "integer", "minimum": 1},
+    "agent_uid": {"type": "integer", "minimum": 1},
+    "server_uid": {"type": "integer", "minimum": 1},
+    "policy_store": {"type": "string", "minLength": 1, "maxLength": 4096},
+    "policy_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "capability_store": {"type": "string", "minLength": 1, "maxLength": 4096},
+    "capability_manifest_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+  }
+}
