@@ -2168,7 +2168,7 @@ def run_stdio_proxy(
                 "_meta": {
                     _PROTOCOL_VERSION_KEY: CURRENT_MCP_VERSION,
                     "io.modelcontextprotocol/clientCapabilities": {},
-                    "io.modelcontextprotocol/clientInfo": {"name": "ForgottenVaultKeys", "version": "1.18.0"},
+                    "io.modelcontextprotocol/clientInfo": {"name": "ForgottenVaultKeys", "version": "1.19.0"},
                 },
             },
         }
@@ -2300,7 +2300,7 @@ def run_stdio_proxy(
             metadata: Dict[str, Any] = {
                 "io.modelcontextprotocol/protocolVersion": TOOL_DESCRIPTOR_PROTOCOL_VERSION,
                 "io.modelcontextprotocol/clientCapabilities": {},
-                "io.modelcontextprotocol/clientInfo": {"name": "ForgottenVaultKeys", "version": "1.18.0"},
+                "io.modelcontextprotocol/clientInfo": {"name": "ForgottenVaultKeys", "version": "1.19.0"},
             }
             params: Dict[str, Any] = {"_meta": metadata}
             if cursor is not None:

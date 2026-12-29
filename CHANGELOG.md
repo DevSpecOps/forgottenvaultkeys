@@ -2,6 +2,24 @@
 
 All notable changes to ForgottenVaultKeys are documented here.
 
+## [1.19.0] — 2026-12-29
+
+### Added
+
+- Dry-run-first `fvk policy migrate --from-v1` producing versioned `fvk.policy-migration-plan.v1` review artifacts. It distinguishes explicit from inherited v1 defaults, surfaces wildcard/broad grants and non-blocking inspection modes, lists only exact targets as review candidates, and never generates a deployable capability lease.
+- Explicit `--accept-legacy-semantics` requirement to write a new mode-0600 migration review artifact. Acceptance is offline review metadata only; runtime legacy compatibility remains disabled and the source `.fvk.toml` is never modified.
+- `fvk remediate plan` with versioned `fvk.remediation-plan.v1` output: secret-free finding metadata, safe provider-prefix category hints, bounded current-file Git exposure context and ordered manual-only containment/rotation/downstream/history-cleanup guidance.
+- Deterministic operator migration and incident-recovery guides, including trust-boundary workflow, receipt reconciliation, TLS/OAuth/provider rotation, backup/restore and failure matrix.
+- `scripts/benchmark_v2.py` microbenchmarks for policy evaluation, local action receipt/checkpoint operations and the real loopback HTTP framing/validation/serialization boundary, with p50/p95/max latency and Python allocation peaks.
+
+### Safety and compatibility notes
+
+- Migration plans are explicitly non-executable. v1 glob patterns are never expanded into guessed v2 target grants; exact target candidates still require identity, server, argument, approval, expiry and budget review. No runtime compatibility mode is enabled.
+- Remediation plans do not invoke provider APIs, revoke or rotate credentials, delete evidence or rewrite Git history. Git-history findings explicitly disclose that the current scanner does not retain original per-finding source path/commit metadata.
+- A recognized public provider prefix may be recorded as detector metadata; the detected candidate value remains excluded from remediation output.
+- Performance results are local synthetic microbenchmarks, not production SLAs. The HTTP transport lane stubs upstream process/provider work and reports its measurement boundary in the JSON output.
+- Python >=3.9 and zero runtime dependencies remain unchanged. Version 1.19.0 is an internal milestone and is not individually tagged or published.
+
 ## [1.18.0] — 2026-12-29
 
 ### Added

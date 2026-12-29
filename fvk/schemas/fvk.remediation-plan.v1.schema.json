@@ -1,0 +1,57 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://forgottenvaultkeys.dev/schemas/fvk.remediation-plan.v1.schema.json",
+  "title": "ForgottenVaultKeys Secret-Free Remediation Plan v1",
+  "description": "An operator action plan only; it performs no revocation, rotation, deletion or Git-history rewrite.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "schema_version", "status", "automated_actions_performed", "sensitive_value_included", "finding", "source_exposure", "actions", "safety_notes"],
+  "properties": {
+    "schema": {"const": "fvk.remediation-plan.v1"},
+    "schema_version": {"const": 1},
+    "status": {"const": "operator_action_required"},
+    "automated_actions_performed": {"const": []},
+    "sensitive_value_included": {"const": false},
+    "finding": {"$ref": "#/$defs/finding"},
+    "source_exposure": {"type": "object"},
+    "actions": {"type": "array", "minItems": 2, "items": {"$ref": "#/$defs/action"}},
+    "safety_notes": {"type": "array", "minItems": 1, "items": {"type": "string"}}
+  },
+  "$defs": {
+    "finding": {
+      "type": "object", "additionalProperties": false,
+      "required": ["finding_id", "fingerprint", "rule_id", "classification", "detector_title", "confidence", "location", "provider_category", "evidence"],
+      "properties": {
+        "finding_id": {"type": "string", "pattern": "^[0-9a-f]{12}$"},
+        "fingerprint": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "rule_id": {"type": "string"}, "classification": {"type": "string"},
+        "detector_title": {"type": "string"},
+        "confidence": {"type": "string"},
+        "provider_category": {"type": "string"},
+        "location": {
+          "type": "object", "additionalProperties": false,
+          "required": ["kind", "path", "line"],
+          "properties": {"kind": {"enum": ["working_tree", "git_history"]}, "path": {"type": ["string", "null"]}, "line": {"type": "integer", "minimum": 1}}
+        },
+        "evidence": {
+          "type": "object", "additionalProperties": false,
+          "required": ["kind", "confidence", "payload_length", "provider_prefix"],
+          "properties": {
+            "kind": {"type": "string"}, "confidence": {"type": "string"},
+            "payload_length": {"type": ["integer", "null"], "minimum": 0},
+            "provider_prefix": {"type": ["string", "null"]}
+          }
+        }
+      }
+    },
+    "action": {
+      "type": "object", "additionalProperties": false,
+      "required": ["phase", "action", "automation"],
+      "properties": {
+        "phase": {"enum": ["containment", "verification", "revocation-and-rotation", "downstream-verification", "history-cleanup"]},
+        "action": {"type": "string", "minLength": 1},
+        "automation": {"const": "manual-only"}
+      }
+    }
+  }
+}

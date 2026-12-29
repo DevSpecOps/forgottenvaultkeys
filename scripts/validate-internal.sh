@@ -38,6 +38,19 @@ bandit -q -r fvk
 python -m compileall -q fvk
 actionlint
 
+printf '\n=== INTERNAL GATE: ALL DRAFT 2020-12 SCHEMAS ===\n'
+uv run --no-project --python 3.11 --with jsonschema python - <<'PY'
+import json
+from pathlib import Path
+from jsonschema import Draft202012Validator
+schemas = sorted(Path("fvk/schemas").glob("*.json"))
+for schema_path in schemas:
+    document = json.loads(schema_path.read_text(encoding="utf-8"))
+    Draft202012Validator.check_schema(document)
+    assert document.get("$schema") == "https://json-schema.org/draft/2020-12/schema", schema_path
+print("Validated schema documents:", len(schemas), "Draft 2020-12")
+PY
+
 printf '\n=== INTERNAL GATE: SOURCE / WHEEL BUILD ===\n'
 mkdir -p "$TMP_ROOT/dist"
 uv run --no-project --python 3.9 --with build python -m build --outdir "$TMP_ROOT/dist"
@@ -61,7 +74,7 @@ wheel = Path(sys.argv[1])
 with ZipFile(wheel) as archive:
     metadata_name = next(name for name in archive.namelist() if name.endswith(".dist-info/METADATA"))
     metadata = Parser().parsestr(archive.read(metadata_name).decode("utf-8"))
-    assert metadata.get("Version") == "1.18.0", metadata.get("Version")
+    assert metadata.get("Version") == "1.19.0", metadata.get("Version")
     assert metadata.get("Requires-Python") == ">=3.9", metadata.get("Requires-Python")
     assert not metadata.get_all("Requires-Dist", []), metadata.get_all("Requires-Dist", [])
     assert "fvk/agent_adapter.py" in archive.namelist()
@@ -70,6 +83,10 @@ with ZipFile(wheel) as archive:
     assert "fvk/mcp_proxy.py" in archive.namelist()
     assert "fvk/streamable_http.py" in archive.namelist()
     assert "fvk/credentials.py" in archive.namelist()
+    assert "fvk/migration.py" in archive.namelist()
+    assert "fvk/remediation.py" in archive.namelist()
+    assert "fvk/schemas/fvk.policy-migration-plan.v1.schema.json" in archive.namelist()
+    assert "fvk/schemas/fvk.remediation-plan.v1.schema.json" in archive.namelist()
     assert "fvk/schemas/fvk.upstream-credential-request.v1.schema.json" in archive.namelist()
     assert "fvk/schemas/fvk.upstream-credential.v1.schema.json" in archive.namelist()
     assert "fvk/policy_engine.py" in archive.namelist()
@@ -176,6 +193,18 @@ for python_version in 3.9 3.13; do
   for capability_command in store-init issue attenuate verify revoke; do
     grep -q "$capability_command" "$TMP_ROOT/capability-help-$python_tag.txt"
   done
+  printf 'Installed-wheel CLI smoke (%s): migration help\n' "$python_version"
+  "$environment/bin/fvk" policy migrate --help > "$TMP_ROOT/policy-migrate-help-$python_tag.txt"
+  for migration_option in --from-v1 --dry-run --out --accept-legacy-semantics --json; do
+    grep -q -- "$migration_option" "$TMP_ROOT/policy-migrate-help-$python_tag.txt"
+  done
+  printf 'Installed-wheel CLI smoke (%s): remediation help\n' "$python_version"
+  "$environment/bin/fvk" remediate --help > "$TMP_ROOT/remediate-help-$python_tag.txt"
+  grep -q 'plan' "$TMP_ROOT/remediate-help-$python_tag.txt"
+  "$environment/bin/fvk" remediate plan --help > "$TMP_ROOT/remediate-plan-help-$python_tag.txt"
+  for remediation_option in --root --history --json; do
+    grep -q -- "$remediation_option" "$TMP_ROOT/remediate-plan-help-$python_tag.txt"
+  done
   printf 'Installed-wheel repository self-scan (%s)\n' "$python_version"
   "$environment/bin/fvk" . --sarif "$TMP_ROOT/self-scan-$python_tag.sarif" --quiet
   test -s "$TMP_ROOT/self-scan-$python_tag.sarif"
@@ -209,7 +238,11 @@ from fvk.agent_guard import (
     verify_agent_audit_log,
 )
 
-assert fvk.__version__ == "1.18.0", fvk.__version__
+assert fvk.__version__ == "1.19.0", fvk.__version__
+from fvk.migration import build_migration_plan
+from fvk.remediation import build_remediation_plan
+from fvk.config import load_config
+from fvk.scanner import scan_directory
 from fvk.action_ledger import ActionLedgerClient, ActionLedgerError, verify_action_ledger
 assert ActionLedgerClient and ActionLedgerError and verify_action_ledger
 from fvk.streamable_http import StreamableHTTPConfig, StreamableHTTPError, serve_streamable_http
@@ -237,6 +270,8 @@ from fvk.credentials import (
 assert CommandCredentialProvider and OAuthIntrospectionAuthenticator
 assert UpstreamCredentialRequest and protected_resource_metadata_uri
 for schema_name in (
+    "fvk.policy-migration-plan.v1.schema.json",
+    "fvk.remediation-plan.v1.schema.json",
     "fvk.upstream-credential-request.v1.schema.json",
     "fvk.upstream-credential.v1.schema.json",
     "fvk.action-ledger-store.v1.schema.json",
@@ -266,6 +301,79 @@ profile_schema = json.loads(profile_schema_path.read_text(encoding="utf-8"))
 tests_schema = json.loads(tests_schema_path.read_text(encoding="utf-8"))
 assert profile_schema["properties"]["schema"]["const"] == "fvk.agent-guard.profiles.v1"
 assert tests_schema["properties"]["schema"]["const"] == "fvk.policy-tests.v1"
+
+# Installed-wheel migration is dry-run-first, non-executable and overwrite-safe.
+with tempfile.TemporaryDirectory() as migration_temp:
+    migration_root = Path(migration_temp)
+    migration_source = migration_root / ".fvk.toml"
+    migration_source.write_text(
+        '[agent_guard]\nmode = "block"\ndefault_profile = "wheel_migration"\n'
+        '[agent_guard.profiles.wheel_migration]\n'
+        'agents = ["wheel-smoke"]\nallow_tools = ["read_*", "search_file"]\n'
+        'deny_tools = ["delete_*"]\nallow_resources = []\ndeny_resources = []\n'
+        'allow_prompts = []\ndeny_prompts = []\n',
+        encoding="utf-8",
+    )
+    migration_plan = build_migration_plan(migration_source)
+    assert migration_plan["schema"] == "fvk.policy-migration-plan.v1"
+    assert migration_plan["executable"] is False
+    assert migration_plan["target"]["status"] == "not_generated"
+    assert migration_plan["summary"]["wildcard_candidates_not_expanded"] >= 1
+    cli_path = Path(sys.executable).parent / ("fvk.exe" if os.name == "nt" else "fvk")
+    cli_dry_run = subprocess.run(
+        [str(cli_path), "policy", "migrate", "--from-v1", str(migration_source), "--dry-run", "--json"],
+        check=True, capture_output=True, text=True,
+    )
+    cli_plan = json.loads(cli_dry_run.stdout)
+    assert cli_plan["executable"] is False and cli_plan["target"]["status"] == "not_generated"
+    migration_output = migration_root / "operator-review.json"
+    refused_write = subprocess.run(
+        [str(cli_path), "policy", "migrate", "--from-v1", str(migration_source),
+         "--out", str(migration_output), "--json"],
+        capture_output=True, text=True,
+    )
+    assert refused_write.returncode == 2 and not migration_output.exists()
+    accepted_write = subprocess.run(
+        [str(cli_path), "policy", "migrate", "--from-v1", str(migration_source),
+         "--out", str(migration_output), "--accept-legacy-semantics", "--json"],
+        check=True, capture_output=True, text=True,
+    )
+    assert json.loads(accepted_write.stdout)["compatibility"]["runtime_compatibility_enabled"] is False
+    assert json.loads(migration_output.read_text(encoding="utf-8"))["executable"] is False
+    if os.name == "posix":
+        assert migration_output.stat().st_mode & 0o777 == 0o600
+    original_artifact = migration_output.read_bytes()
+    overwrite_attempt = subprocess.run(
+        [str(cli_path), "policy", "migrate", "--from-v1", str(migration_source),
+         "--out", str(migration_output), "--accept-legacy-semantics", "--json"],
+        capture_output=True, text=True,
+    )
+    assert overwrite_attempt.returncode == 2 and migration_output.read_bytes() == original_artifact
+
+# Installed-wheel remediation emits no candidate value and performs no automation.
+with tempfile.TemporaryDirectory() as remediation_temp:
+    remediation_root = Path(remediation_temp)
+    (remediation_root / ".fvk.toml").write_text('[agent_guard]\nmode = "block"\n', encoding="utf-8")
+    exposed_value = "sk-proj-" + ("A" * 40)
+    (remediation_root / "settings.py").write_text('API_TOKEN = "' + exposed_value + '"\n', encoding="utf-8")
+    remediation_findings = scan_directory(remediation_root, workers=1, config=load_config(remediation_root))
+    credential_finding = next(item for item in remediation_findings if item["rule_id"] == "FVK-003")
+    remediation_plan = build_remediation_plan(remediation_root, credential_finding["finding_id"])
+    remediation_rendered = json.dumps(remediation_plan, sort_keys=True)
+    assert remediation_plan["schema"] == "fvk.remediation-plan.v1"
+    assert remediation_plan["sensitive_value_included"] is False
+    assert remediation_plan["automated_actions_performed"] == []
+    assert exposed_value not in remediation_rendered and "snippet" not in remediation_rendered
+    assert remediation_plan["finding"]["provider_category"] == "OpenAI"
+    remediation_cli = subprocess.run(
+        [str(cli_path), "remediate", "plan", credential_finding["finding_id"],
+         "--root", str(remediation_root), "--json"],
+        check=True, capture_output=True, text=True,
+    )
+    assert exposed_value not in remediation_cli.stdout
+    assert json.loads(remediation_cli.stdout)["sensitive_value_included"] is False
+print("Installed-wheel v1-to-v2 migration review + secret-free remediation CLI/API smoke: PASS")
+
 with tempfile.TemporaryDirectory() as policy_temp:
     policy_root = Path(policy_temp)
     (policy_root / ".fvk.toml").write_text(
@@ -464,7 +572,7 @@ with tempfile.TemporaryDirectory() as proxy_temp:
             "_meta": {
                 "io.modelcontextprotocol/protocolVersion": "2026-07-28",
                 "io.modelcontextprotocol/clientCapabilities": {},
-                "io.modelcontextprotocol/clientInfo": {"name": "FVK", "version": "1.18.0"},
+                "io.modelcontextprotocol/clientInfo": {"name": "FVK", "version": "1.19.0"},
             },
             "name": "read_file", "arguments": {"path": "README.md"},
         },
@@ -526,7 +634,7 @@ with tempfile.TemporaryDirectory() as mrtr_temp:
             "_meta": {
                 "io.modelcontextprotocol/protocolVersion": "2026-07-28",
                 "io.modelcontextprotocol/clientCapabilities": {},
-                "io.modelcontextprotocol/clientInfo": {"name": "FVK", "version": "1.18.0"},
+                "io.modelcontextprotocol/clientInfo": {"name": "FVK", "version": "1.19.0"},
             },
             "name": "read_file", "arguments": {},
             "inputResponses": {"elicitation-1": {"api_token": secret}},
@@ -568,7 +676,7 @@ with tempfile.TemporaryDirectory() as state_temp:
             "_meta": {
                 "io.modelcontextprotocol/protocolVersion": "2026-07-28",
                 "io.modelcontextprotocol/clientCapabilities": {},
-                "io.modelcontextprotocol/clientInfo": {"name": "FVK", "version": "1.18.0"},
+                "io.modelcontextprotocol/clientInfo": {"name": "FVK", "version": "1.19.0"},
             },
             "name": "read_file", "arguments": {}, "requestState": state,
         },
@@ -605,7 +713,7 @@ with tempfile.TemporaryDirectory() as content_temp:
     common_meta = {
         "io.modelcontextprotocol/protocolVersion": "2026-07-28",
         "io.modelcontextprotocol/clientCapabilities": {},
-        "io.modelcontextprotocol/clientInfo": {"name": "FVK-wheel-content-smoke", "version": "1.18.0"},
+        "io.modelcontextprotocol/clientInfo": {"name": "FVK-wheel-content-smoke", "version": "1.19.0"},
     }
     requests = [
         {"jsonrpc": "2.0", "id": 81, "method": "resources/read",
@@ -656,5 +764,22 @@ with tempfile.TemporaryDirectory() as content_temp:
 print("Installed-wheel sync/async stream + HMAC checkpoint/archive smoke: PASS")
 PY
 done
+
+printf '\n=== INTERNAL GATE: POLICY / RECEIPT / HTTP MICROBENCHMARK SMOKE ===\n'
+uv run --no-project --python 3.11 python scripts/benchmark_v2.py \
+  --policy-iterations 1000 --ledger-actions 2 --http-iterations 5 \
+  --json "$TMP_ROOT/v2-ops-microbench-smoke.json"
+python - "$TMP_ROOT/v2-ops-microbench-smoke.json" <<'PY'
+import json
+import sys
+from pathlib import Path
+report = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+assert report["benchmark"] == "forgottenvaultkeys-v2-ops-microbench-v1"
+for lane in ("policy", "action_ledger", "http_transport"):
+    result = report[lane]
+    assert result["samples"] > 0 and result["p50_ms"] >= 0 and result["p95_ms"] >= result["p50_ms"]
+    assert result["tracemalloc_peak_bytes"] > 0
+print("Policy, action receipt and HTTP transport benchmark smoke: PASS")
+PY
 
 printf '\nPASS: complete internal validation gate.\n'

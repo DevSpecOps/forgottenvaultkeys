@@ -1,0 +1,432 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://forgottenvaultkeys.dev/schemas/fvk.policy-migration-plan.v1.schema.json",
+  "title": "ForgottenVaultKeys v1-to-v2 Policy Migration Review Plan v1",
+  "description": "A non-executable operator review artifact. It is not a v2 policy or capability lease.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "schema_version",
+    "status",
+    "executable",
+    "source",
+    "target",
+    "compatibility",
+    "profiles",
+    "required_operator_inputs",
+    "limitations",
+    "summary",
+    "warnings"
+  ],
+  "properties": {
+    "schema": {
+      "const": "fvk.policy-migration-plan.v1"
+    },
+    "schema_version": {
+      "const": 1
+    },
+    "status": {
+      "const": "review_required"
+    },
+    "executable": {
+      "const": false
+    },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "file",
+        "sha256",
+        "format",
+        "default_profile",
+        "profile_count"
+      ],
+      "properties": {
+        "file": {
+          "const": ".fvk.toml"
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "format": {
+          "const": "fvk.agent-guard.profiles.v1"
+        },
+        "default_profile": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "profile_count": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 64
+        }
+      }
+    },
+    "target": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "status",
+        "reason"
+      ],
+      "properties": {
+        "schema": {
+          "const": "fvk.capability-lease.v1"
+        },
+        "status": {
+          "const": "not_generated"
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "compatibility": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "mode",
+        "legacy_semantics_requested",
+        "runtime_compatibility_enabled",
+        "deprecation",
+        "note"
+      ],
+      "properties": {
+        "mode": {
+          "enum": [
+            "review-deny-default",
+            "legacy-semantics-review-requested"
+          ]
+        },
+        "legacy_semantics_requested": {
+          "type": "boolean"
+        },
+        "runtime_compatibility_enabled": {
+          "const": false
+        },
+        "deprecation": {
+          "type": "string"
+        },
+        "note": {
+          "type": "string"
+        }
+      }
+    },
+    "profiles": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 64,
+      "items": {
+        "$ref": "#/$defs/profile"
+      }
+    },
+    "required_operator_inputs": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string"
+      }
+    },
+    "limitations": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string"
+      }
+    },
+    "summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "profiles",
+        "candidate_actions",
+        "wildcard_candidates_not_expanded",
+        "implicit_default_fields",
+        "warnings",
+        "critical_warnings",
+        "high_warnings"
+      ],
+      "properties": {
+        "profiles": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "candidate_actions": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "wildcard_candidates_not_expanded": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "implicit_default_fields": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "warnings": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "critical_warnings": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "high_warnings": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "warnings": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/warning"
+      }
+    }
+  },
+  "$defs": {
+    "warning": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "profile",
+        "code",
+        "severity",
+        "field",
+        "message"
+      ],
+      "properties": {
+        "profile": {
+          "type": "string"
+        },
+        "code": {
+          "type": "string"
+        },
+        "severity": {
+          "enum": [
+            "critical",
+            "high",
+            "info"
+          ]
+        },
+        "field": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "pattern": {
+          "type": "string"
+        }
+      }
+    },
+    "candidate": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "method",
+            "target",
+            "source_field",
+            "status"
+          ],
+          "properties": {
+            "kind": {
+              "enum": [
+                "tool",
+                "resource",
+                "prompt"
+              ]
+            },
+            "method": {
+              "enum": [
+                "tools/call",
+                "resources/read",
+                "prompts/get"
+              ]
+            },
+            "target": {
+              "type": "string",
+              "minLength": 1
+            },
+            "source_field": {
+              "enum": [
+                "allow_tools",
+                "allow_resources",
+                "allow_prompts"
+              ]
+            },
+            "status": {
+              "const": "exact-target-review-required"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "method",
+            "target_pattern",
+            "source_field",
+            "status"
+          ],
+          "properties": {
+            "kind": {
+              "enum": [
+                "tool",
+                "resource",
+                "prompt"
+              ]
+            },
+            "method": {
+              "enum": [
+                "tools/call",
+                "resources/read",
+                "prompts/get"
+              ]
+            },
+            "target_pattern": {
+              "type": "string",
+              "minLength": 1
+            },
+            "source_field": {
+              "enum": [
+                "allow_tools",
+                "allow_resources",
+                "allow_prompts"
+              ]
+            },
+            "status": {
+              "const": "not-expandable-without-catalogue"
+            }
+          }
+        }
+      ]
+    },
+    "profile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "mode",
+        "explicit_fields",
+        "implicit_default_fields",
+        "effective_patterns",
+        "candidate_actions",
+        "warnings"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "mode": {
+          "enum": [
+            "block",
+            "warn",
+            "audit"
+          ]
+        },
+        "explicit_fields": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "implicit_default_fields": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "effective_patterns": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "agents",
+            "allow",
+            "deny"
+          ],
+          "properties": {
+            "agents": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "allow": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "deny": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "candidate_actions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/candidate"
+          }
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/profileWarning"
+          }
+        }
+      }
+    },
+    "profileWarning": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "code",
+        "severity",
+        "field",
+        "message"
+      ],
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "severity": {
+          "enum": [
+            "critical",
+            "high",
+            "info"
+          ]
+        },
+        "field": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "pattern": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}
