@@ -23,6 +23,8 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 POLICY_SCHEMA = "fvk.policy.v2"
 COMPILED_POLICY_SCHEMA = "fvk.compiled-policy.v2"
+POLICY_TESTS_SCHEMA = "fvk.policy-tests.v2"
+POLICY_TEST_RESULTS_SCHEMA = "fvk.policy-test-results.v2"
 CANONICALIZATION = "RFC8785-JCS"
 COMPILER_VERSION = "2.0.0-policy-compiler.1"
 POLICY_DOMAIN = b"fvk.policy.v2\0"
@@ -790,8 +792,9 @@ def _arguments_match(constraints: Mapping[str, Any], arguments: Any) -> bool:
     return True
 
 
-def evaluate_policy(
-    policy_document: Any,
+def _evaluate_normalized_policy(
+    policy: Mapping[str, Any],
+    digest: str,
     *,
     principal_id: str,
     server_id: str,
@@ -799,8 +802,6 @@ def evaluate_policy(
     target: str,
     arguments: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Evaluate exact source-policy actions; caller identity must be authenticated elsewhere."""
-    policy = validate_policy_document(policy_document)
     if not isinstance(principal_id, str) or not isinstance(server_id, str):
         raise PolicyV2Error("principal_id and server_id must be strings")
     if not isinstance(method, str) or method not in _METHODS or not isinstance(target, str):
@@ -808,12 +809,12 @@ def evaluate_policy(
     if principal_id not in {item["principal_id"] for item in policy["principals"]}:
         return {
             "decision": "deny", "reason": "principal_not_configured", "matched_rule_ids": [],
-            "policy_sha256": policy_digest(policy),
+            "policy_sha256": digest,
         }
     if server_id not in {item["server_id"] for item in policy["servers"]}:
         return {
             "decision": "deny", "reason": "server_not_configured", "matched_rule_ids": [],
-            "policy_sha256": policy_digest(policy),
+            "policy_sha256": digest,
         }
     if arguments is None:
         args: Dict[str, Any] = {}
@@ -821,6 +822,17 @@ def evaluate_policy(
         args = dict(arguments)
     else:
         raise PolicyV2Error("arguments must be a JSON object")
+    # The v2 invocation grammar is scalar-only even for keys without a per-key
+    # predicate. Nested JSON values must not silently pass as unconstrained data.
+    for key, value in args.items():
+        try:
+            _label(key, "argument key")
+            _scalar(value, "argument value")
+        except PolicyV2Error:
+            return {
+                "decision": "deny", "reason": "no_matching_allow_rule", "matched_rule_ids": [],
+                "policy_sha256": digest,
+            }
     deny_matches: List[str] = []
     allow_matches: List[Dict[str, Any]] = []
     for rule in policy["rules"]:
@@ -857,8 +869,178 @@ def evaluate_policy(
         "decision": decision,
         "reason": reason,
         "matched_rule_ids": matched,
-        "policy_sha256": policy_digest(policy),
+        "policy_sha256": digest,
     }
+
+
+def evaluate_policy(
+    policy_document: Any,
+    *,
+    principal_id: str,
+    server_id: str,
+    method: str,
+    target: str,
+    arguments: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Evaluate exact source-policy actions; caller identity must be authenticated elsewhere."""
+    policy = validate_policy_document(policy_document)
+    return _evaluate_normalized_policy(
+        policy,
+        policy_digest(policy),
+        principal_id=principal_id,
+        server_id=server_id,
+        method=method,
+        target=target,
+        arguments=arguments,
+    )
+
+
+def validate_policy_test_suite_document(
+    document: Any,
+    *,
+    expected_policy_sha256: str,
+) -> Dict[str, Any]:
+    """Validate a closed v2 fixture suite and bind it to one policy digest."""
+    if not isinstance(expected_policy_sha256, str) or not _SHA256_RE.fullmatch(expected_policy_sha256):
+        raise PolicyV2Error("expected policy digest is malformed")
+    suite = _exact_keys(
+        document,
+        ("schema", "schema_version", "policy_sha256", "tests"),
+        (),
+        "policy test suite",
+    )
+    if suite["schema"] != POLICY_TESTS_SCHEMA or type(suite["schema_version"]) is not int or suite["schema_version"] != 2:
+        raise PolicyV2Error("unsupported policy test suite schema; expected fvk.policy-tests.v2 version 2")
+    digest = suite["policy_sha256"]
+    if not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest):
+        raise PolicyV2Error("policy test suite policy_sha256 is malformed")
+    if not hmac.compare_digest(digest, expected_policy_sha256):
+        raise PolicyV2Error("policy test suite is pinned to a different policy digest")
+    tests = _array(suite["tests"], "policy test suite.tests", 1, 2048)
+    test_ids = set()
+    expected_decisions = {
+        "principal_not_configured": "deny",
+        "server_not_configured": "deny",
+        "deny_rule_matched": "deny",
+        "no_matching_allow_rule": "deny",
+        "ambiguous_allow_rules": "deny",
+        "single_allow_requires_approval": "require_approval",
+        "single_matching_allow_rule": "allow",
+    }
+    for index, test_case in enumerate(tests):
+        field = "policy test suite.tests[{0}]".format(index)
+        _exact_keys(
+            test_case,
+            ("test_id", "principal_id", "server_id", "method", "target", "arguments", "expect"),
+            (),
+            field,
+        )
+        test_id = _label(test_case["test_id"], field + ".test_id")
+        if test_id in test_ids:
+            raise PolicyV2Error("policy test suite contains duplicate test IDs")
+        test_ids.add(test_id)
+        _label(test_case["principal_id"], field + ".principal_id")
+        _label(test_case["server_id"], field + ".server_id")
+        if not isinstance(test_case["method"], str) or test_case["method"] not in _METHODS:
+            raise PolicyV2Error("{0}.method is not supported".format(field))
+        _string(test_case["target"], field + ".target", 1, 8192, controls=True)
+        arguments = test_case["arguments"]
+        if not isinstance(arguments, dict) or len(arguments) > MAX_ARGUMENTS:
+            raise PolicyV2Error("{0}.arguments must be a scalar JSON object with at most 64 keys".format(field))
+        for key, value in arguments.items():
+            _label(key, field + ".arguments key")
+            _scalar(value, field + ".arguments." + key)
+        expectation = _exact_keys(
+            test_case["expect"],
+            ("decision", "reason", "matched_rule_ids"),
+            (),
+            field + ".expect",
+        )
+        reason = expectation["reason"]
+        if not isinstance(reason, str) or reason not in expected_decisions:
+            raise PolicyV2Error("{0}.expect.reason is not supported".format(field))
+        if expectation["decision"] != expected_decisions[reason]:
+            raise PolicyV2Error("{0}.expect decision does not match its reason code".format(field))
+        matched_ids = _array(expectation["matched_rule_ids"], field + ".expect.matched_rule_ids", 0, 4096)
+        normalized_ids = [_label(item, field + ".expect.matched_rule_ids[]") for item in matched_ids]
+        if len(set(normalized_ids)) != len(normalized_ids) or normalized_ids != sorted(normalized_ids):
+            raise PolicyV2Error("{0}.expect.matched_rule_ids must be unique and sorted".format(field))
+        if reason in ("principal_not_configured", "server_not_configured", "no_matching_allow_rule") and normalized_ids:
+            raise PolicyV2Error("{0}.expect.matched_rule_ids must be empty for this reason".format(field))
+        if reason == "deny_rule_matched" and len(normalized_ids) < 1:
+            raise PolicyV2Error("{0}.expect requires at least one matched deny rule ID".format(field))
+        if reason == "ambiguous_allow_rules" and len(normalized_ids) < 2:
+            raise PolicyV2Error("{0}.expect requires at least two matched allow rule IDs".format(field))
+        if reason in ("single_matching_allow_rule", "single_allow_requires_approval") and len(normalized_ids) != 1:
+            raise PolicyV2Error("{0}.expect requires exactly one matched rule ID".format(field))
+    return copy.deepcopy(suite)
+
+
+def run_policy_test_suite(
+    policy_document: Any,
+    test_suite_document: Any,
+) -> Dict[str, Any]:
+    """Run digest-bound offline fixtures without I/O or upstream invocation."""
+    policy = validate_policy_document(policy_document)
+    digest = policy_digest(policy)
+    suite = validate_policy_test_suite_document(
+        test_suite_document,
+        expected_policy_sha256=digest,
+    )
+    results: List[Dict[str, Any]] = []
+    passed = 0
+    for test_case in suite["tests"]:
+        expected = test_case["expect"]
+        actual = _evaluate_normalized_policy(
+            policy,
+            digest,
+            principal_id=test_case["principal_id"],
+            server_id=test_case["server_id"],
+            method=test_case["method"],
+            target=test_case["target"],
+            arguments=test_case["arguments"],
+        )
+        expected_result = {
+            "decision": expected["decision"],
+            "reason": expected["reason"],
+            "matched_rule_ids": expected["matched_rule_ids"],
+        }
+        actual_result = {
+            "decision": actual["decision"],
+            "reason": actual["reason"],
+            "matched_rule_ids": actual["matched_rule_ids"],
+        }
+        is_passed = expected_result == actual_result
+        if is_passed:
+            passed += 1
+        results.append({
+            "test_id": test_case["test_id"],
+            "passed": is_passed,
+            "expected": expected_result,
+            "actual": actual_result,
+        })
+    failed = len(results) - passed
+    return {
+        "schema": POLICY_TEST_RESULTS_SCHEMA,
+        "valid": True,
+        "success": failed == 0,
+        "policy_id": policy["policy_id"],
+        "revision": policy["revision"],
+        "policy_sha256": digest,
+        "test_count": len(results),
+        "passed": passed,
+        "failed": failed,
+        "results": results,
+        "arguments_included": False,
+        "targets_included": False,
+        "execution_performed": False,
+    }
+
+
+def run_policy_test_suite_files(policy_path: Path, suite_path: Path) -> Dict[str, Any]:
+    policy, _source_bytes = load_policy_file(policy_path)
+    suite = read_json_file(suite_path)
+    return run_policy_test_suite(policy, suite)
 
 
 def explain_policy_v2_file(

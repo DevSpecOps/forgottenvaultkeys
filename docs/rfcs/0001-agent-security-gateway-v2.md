@@ -220,17 +220,17 @@ The v2 lease model uses immutable operator-issued records, a digest-pinned regis
 The v2 operator interface is:
 
 ```text
-fvk policy validate <policy>
-fvk policy test <policy> <fixture-set>
-fvk policy compile <policy> --out <compiled-policy>
-fvk policy verify <compiled-policy> --expected-digest <digest>
-fvk policy explain <policy> --action <fixture>
+fvk policy v2 validate <policy.json>
+fvk policy v2 test <policy.json> <fixture-set.json>
+fvk policy v2 compile <policy.json> --out <compiled-policy.json>
+fvk policy v2 verify <compiled-policy.json> --expected-digest <digest>
+fvk policy v2 explain <policy.json> --principal <id> --server <id> --method <method> --target <target>
 fvk policy migrate --from-v1 <config> --dry-run
 ```
 
 The policy/compiled-policy schema names and decision semantics are architecture-frozen by ADR 0009. Exact command flags remain implementation details, but commands must be deterministic where applicable, machine-readable with `--json`, safe to run in CI and must not print secret values. Migration remains review-only; a later operator-assisted workflow may create a v2 draft but cannot install it or issue leases automatically.
 
-The policy test command needs positive, negative, deny-precedence, ambiguous-allow, malformed-schema and boundary fixtures. The explain command shows stable reason/rule IDs and why grants did not apply, without echoing secret argument values.
+The policy test command needs positive, negative, deny-precedence, ambiguous-allow, malformed-schema and boundary fixtures. The explain command shows stable reason/rule IDs and why grants did not apply, without echoing secret argument values. The existing v1 policy CLI remains backwards compatible; the initial v2 implementation exposes the versioned suite as `fvk policy v2 test <policy.json> <fixture-set.json>`. Its `fvk.policy-tests.v2` suite pins the semantic `policy_sha256`, and every fixture asserts decision, stable reason and sorted matched rule IDs. It is local and deterministic, rejects nested arguments and unknown fields, never invokes upstream actions or prints target/argument values, returns exit 1 for an expected-result mismatch and exit 2 for invalid input or digest mismatch.
 
 ## 9. Unified MCP gateway: stdio and Streamable HTTP
 

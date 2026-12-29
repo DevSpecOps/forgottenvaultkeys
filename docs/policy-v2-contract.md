@@ -2,7 +2,7 @@
 
 - **Contract:** `fvk.policy.v2` source document and `fvk.compiled-policy.v2` compilation envelope.
 - **Decision:** accepted architecture baseline on 2026-12-29; implementation and wire compatibility are not yet complete.
-- **Schemas:** [source policy](schemas/fvk.policy.v2.schema.json), [compiled policy](schemas/fvk.compiled-policy.v2.schema.json), both JSON Schema Draft 2020-12.
+- **Schemas:** [source policy](schemas/fvk.policy.v2.schema.json), [compiled policy](schemas/fvk.compiled-policy.v2.schema.json), and [digest-bound test suite](schemas/fvk.policy-tests.v2.schema.json), all JSON Schema Draft 2020-12.
 - **Related:** [RFC 0001](rfcs/0001-agent-security-gateway-v2.md), [ADR 0009](architecture/adr/0009-versioned-v2-policy-contract.md), [Pre-RC closure ADR](architecture/adr/0008-v2-pre-rc-security-closure.md).
 
 ## Separation of concerns
@@ -39,10 +39,20 @@ The initial source-tree implementation is available under the separate v2 comman
 - `fvk policy v2 compile <policy.json> --out <compiled.json>` writes a deterministic compilation envelope. It refuses overwrite, creates a POSIX output with mode `0600`, and never modifies the source.
 - `fvk policy v2 verify <compiled.json> --expected-digest <digest>` independently validates the compiled policy, recomputes its semantic digest and compares it with the operator-supplied pin.
 - `fvk policy v2 explain <policy.json> --principal <id> --server <id> --method <method> --target <exact-target> [--arguments-file <json>]` evaluates one local fixture and returns stable reason/rule IDs without echoing argument values or executing an action.
+- `fvk policy v2 test <policy.json> <fixture-set.json>` runs a versioned, digest-bound set of offline decision fixtures. It does not execute or contact any action target.
 
-The first implementation slice deliberately does not install a trusted policy root, authenticate the principal/server identity, issue or validate capability leases, consume budgets, broker approval, enforce a filesystem/network boundary, or connect this evaluator to MCP stdio/HTTP forwarding. The `principal` value used by `explain` is only a registry lookup key, not proof of identity. An `allow` result from this offline command is not an execution authorization. The standalone v2 fixture runner and runtime gateway integration remain subsequent work.
+The first implementation slice deliberately does not install a trusted policy root, authenticate the principal/server identity, issue or validate capability leases, consume budgets, broker approval, enforce a filesystem/network boundary, or connect this evaluator to MCP stdio/HTTP forwarding. The `principal` value used by `explain` or a fixture is only a registry lookup key, not proof of identity. An `allow` result from these offline commands is not an execution authorization. The fixture runner checks deterministic decision semantics only; it does not simulate a lease, approval provider, filesystem boundary or upstream server.
 
-Source and optional argument JSON files are bounded to 4 MiB, must be regular files and cannot be symlinks. Parsing rejects duplicate object members, invalid UTF-8 and non-finite numeric constants. The semantic validator also rejects duplicate principal/server identities (one configured OS/OAuth identity cannot ambiguously map to multiple IDs), duplicate rule IDs/action pairs, unresolved references, transport/identity mismatches, malformed HTTPS audiences, non-normalized POSIX path prefixes, inverted ranges and out-of-contract numbers. These semantic rules supplement—not replace—the packaged JSON Schema validation.
+
+### Versioned policy test fixtures
+
+A suite uses the closed `fvk.policy-tests.v2` contract. Its top-level members are `schema`, `schema_version`, `policy_sha256` and `tests`. The digest must equal the semantic digest of the policy being tested; the runner never updates or guesses the pin. A source formatting-only change keeps the semantic pin, while any policy-semantic change requires the operator to deliberately review and update the fixture-set pin.
+
+Each test case contains a unique `test_id`, principal and server registry IDs, one supported MCP `method`, an exact `target`, a scalar-only `arguments` object and an `expect` object. `expect` must contain all three stable fields: `decision`, `reason` and sorted/unique `matched_rule_ids`. The reason-to-decision pair and matched-rule cardinality are validated before execution. The suite supports at most 2,048 cases; each argument object has at most 64 properties and nested arrays/objects are rejected. Test order is preserved and test IDs are unique.
+
+The runner reports each fixture ID, expected/actual decision, stable reason and matched rule IDs, plus aggregate pass/fail counts. It never echoes the target or argument values, including on mismatch. Exit code `0` means all valid fixtures match; `1` means the suite is valid but at least one expected outcome differs; `2` means invalid input, unsafe file, schema/semantic error or policy-digest mismatch. The report explicitly states `execution_performed: false`. A fixture mismatch is a regression signal, not a runtime authorization failure or proof of enforcement.
+
+Source, fixture-set and optional argument JSON files are bounded to 4 MiB, must be regular files and cannot be symlinks. Parsing rejects duplicate object members, invalid UTF-8 and non-finite numeric constants. The semantic validator also rejects duplicate principal/server identities (one configured OS/OAuth identity cannot ambiguously map to multiple IDs), duplicate rule IDs/action pairs, unresolved references, transport/identity mismatches, malformed HTTPS audiences, non-normalized POSIX path prefixes, inverted ranges and out-of-contract numbers. These semantic rules supplement—not replace—the packaged JSON Schema validation.
 
 Verification recalculates `policy_sha256` from the normalized policy inside the compiled envelope and checks the independent expected digest. It validates the shape of `source_sha256`, but cannot prove that value corresponds to a source file unless the original source bytes are independently supplied and compared; the current CLI therefore reports `source_bytes_verified: false`. This is intentionally not presented as source-file verification or a digital signature.
 

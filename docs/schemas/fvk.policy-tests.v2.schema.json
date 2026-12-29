@@ -1,0 +1,88 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://forgottenvaultkeys.dev/schemas/fvk.policy-tests.v2.schema.json",
+  "title": "ForgottenVaultKeys Policy Test Suite v2",
+  "description": "A digest-bound set of scalar-only offline policy decision fixtures. Fixtures never invoke an upstream action.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "schema_version", "policy_sha256", "tests"],
+  "properties": {
+    "schema": {"const": "fvk.policy-tests.v2"},
+    "schema_version": {"const": 2},
+    "policy_sha256": {"$ref": "#/$defs/sha256"},
+    "tests": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 2048,
+      "items": {"$ref": "#/$defs/test_case"}
+    }
+  },
+  "$defs": {
+    "label": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/@+-]*$"
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "scalar": {
+      "anyOf": [
+        {"type": "null"},
+        {"type": "boolean"},
+        {"type": "integer", "minimum": -9007199254740991, "maximum": 9007199254740991},
+        {"type": "number", "minimum": -1.7976931348623157e308, "maximum": 1.7976931348623157e308},
+        {"type": "string", "maxLength": 1024}
+      ]
+    },
+    "arguments": {
+      "type": "object",
+      "maxProperties": 64,
+      "propertyNames": {"$ref": "#/$defs/label"},
+      "additionalProperties": {"$ref": "#/$defs/scalar"}
+    },
+    "expectation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["decision", "reason", "matched_rule_ids"],
+      "properties": {
+        "decision": {"enum": ["allow", "deny", "require_approval"]},
+        "reason": {
+          "enum": [
+            "principal_not_configured",
+            "server_not_configured",
+            "deny_rule_matched",
+            "no_matching_allow_rule",
+            "ambiguous_allow_rules",
+            "single_allow_requires_approval",
+            "single_matching_allow_rule"
+          ]
+        },
+        "matched_rule_ids": {
+          "type": "array",
+          "maxItems": 4096,
+          "uniqueItems": true,
+          "items": {"$ref": "#/$defs/label"}
+        }
+      }
+    },
+    "test_case": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "test_id", "principal_id", "server_id", "method", "target", "arguments", "expect"
+      ],
+      "properties": {
+        "test_id": {"$ref": "#/$defs/label"},
+        "principal_id": {"$ref": "#/$defs/label"},
+        "server_id": {"$ref": "#/$defs/label"},
+        "method": {"enum": ["tools/call", "resources/read", "prompts/get", "subscriptions/listen"]},
+        "target": {"type": "string", "minLength": 1, "maxLength": 8192, "pattern": "^[^\\u0000-\\u001f\\u007f]+$"},
+        "arguments": {"$ref": "#/$defs/arguments"},
+        "expect": {"$ref": "#/$defs/expectation"}
+      }
+    }
+  }
+}

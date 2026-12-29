@@ -9,7 +9,7 @@
 
 - [Policy v2 contract](policy-v2-contract.md) — normative source/compiled-policy model, compiler digest and migration boundary. The first validator/compiler/verify/explain slice is present in the unreleased v2 source tree; gateway enforcement remains pending.
 - [Platform support v2](platform-support-v2.md) — Python 3.11–3.15 and functional/strict OS support matrix.
-- [Policy v2 JSON Schema](schemas/fvk.policy.v2.schema.json) and [compiled-policy schema](schemas/fvk.compiled-policy.v2.schema.json).
+- [Policy v2 JSON Schema](schemas/fvk.policy.v2.schema.json), [compiled-policy schema](schemas/fvk.compiled-policy.v2.schema.json) and [digest-bound offline fixture schema](schemas/fvk.policy-tests.v2.schema.json).
 
 ## Architecture decisions for v2
 

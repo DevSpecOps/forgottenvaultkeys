@@ -1910,7 +1910,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         trust_verify.add_argument("--json", action="store_true")
 
         v2_parser = policy_commands.add_parser(
-            "v2", help="Validate, compile, verify and explain exact-match fvk.policy.v2 documents."
+            "v2", help="Validate, compile, verify, explain and test exact-match fvk.policy.v2 documents."
         )
         v2_commands = v2_parser.add_subparsers(dest="v2_command")
         v2_validate = v2_commands.add_parser("validate", help="Semantically validate a source v2 policy without writing it.")
@@ -1932,6 +1932,10 @@ def main(argv: Optional[List[str]] = None) -> None:
         v2_explain.add_argument("--target", required=True, help="Exact MCP target identifier")
         v2_explain.add_argument("--arguments-file", type=Path, help="Optional JSON object file with test arguments")
         v2_explain.add_argument("--json", action="store_true")
+        v2_test = v2_commands.add_parser("test", help="Run digest-bound offline decision fixtures; never invokes an upstream action.")
+        v2_test.add_argument("source_policy", type=Path)
+        v2_test.add_argument("fixture_set", type=Path)
+        v2_test.add_argument("--json", action="store_true")
 
         policy_args = policy_parser.parse_args(arguments[1:])
         if policy_args.policy_command is None:
@@ -1944,6 +1948,7 @@ def main(argv: Optional[List[str]] = None) -> None:
                 policy_digest,
                 read_json_file,
                 require_v2_runtime,
+                run_policy_test_suite_files,
                 verify_compiled_policy_file,
                 write_compiled_policy,
             )
@@ -1951,7 +1956,7 @@ def main(argv: Optional[List[str]] = None) -> None:
             try:
                 require_v2_runtime()
                 if policy_args.v2_command is None:
-                    v2_parser.error("choose a v2 command: validate, compile, verify or explain")
+                    v2_parser.error("choose a v2 command: validate, compile, verify, explain or test")
                 if policy_args.v2_command == "validate":
                     policy, _source_bytes = load_policy_file(policy_args.source_policy)
                     report = {
@@ -1975,6 +1980,9 @@ def main(argv: Optional[List[str]] = None) -> None:
                         policy_args.compiled_policy, policy_args.expected_digest
                     )
                     exit_code = 0
+                elif policy_args.v2_command == "test":
+                    report = run_policy_test_suite_files(policy_args.source_policy, policy_args.fixture_set)
+                    exit_code = 0 if report["success"] else 1
                 else:
                     arguments_document = {}
                     if policy_args.arguments_file is not None:
@@ -2011,6 +2019,19 @@ def main(argv: Optional[List[str]] = None) -> None:
                 print("[FVK POLICY V2] verified: {policy_id} revision={revision}".format(**report))
                 print("  Semantic digest: {0}".format(report["policy_sha256"]))
                 print("  Source bytes independently checked: {0}".format(report["source_bytes_verified"]))
+            elif policy_args.v2_command == "test":
+                print("[FVK POLICY V2 TEST] {passed}/{test_count} passed; {failed} failed".format(**report))
+                for result in report["results"]:
+                    status = "PASS" if result["passed"] else "FAIL"
+                    actual = result["actual"]
+                    expected = result["expected"]
+                    print("  {0}: {1}; expected={2}/{3}; actual={4}/{5}".format(
+                        result["test_id"], status, expected["decision"], expected["reason"],
+                        actual["decision"], actual["reason"],
+                    ))
+                print("  Execution performed: {0}; arguments/targets included: {1}/{2}".format(
+                    report["execution_performed"], report["arguments_included"], report["targets_included"],
+                ))
             else:
                 print("[FVK POLICY V2 EXPLAIN] {decision}: {reason}; matched={matched_rule_ids}".format(**report))
                 print("  {0}".format(report["authorization_note"]))

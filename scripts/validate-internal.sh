@@ -88,6 +88,7 @@ with ZipFile(wheel) as archive:
     assert "fvk/policy_v2.py" in archive.namelist()
     assert "fvk/schemas/fvk.policy.v2.schema.json" in archive.namelist()
     assert "fvk/schemas/fvk.compiled-policy.v2.schema.json" in archive.namelist()
+    assert "fvk/schemas/fvk.policy-tests.v2.schema.json" in archive.namelist()
     assert "fvk/schemas/fvk.policy-migration-plan.v1.schema.json" in archive.namelist()
     assert "fvk/schemas/fvk.remediation-plan.v1.schema.json" in archive.namelist()
     assert "fvk/schemas/fvk.upstream-credential-request.v1.schema.json" in archive.namelist()
@@ -211,7 +212,7 @@ for python_version in 3.9 3.13; do
   if [[ "$python_version" == "3.13" ]]; then
     printf 'Installed-wheel policy-v2 CLI smoke (%s)\n' "$python_version"
     "$environment/bin/fvk" policy v2 --help > "$TMP_ROOT/policy-v2-help-$python_tag.txt"
-    for v2_command in validate compile verify explain; do
+    for v2_command in validate compile verify explain test; do
       grep -q "$v2_command" "$TMP_ROOT/policy-v2-help-$python_tag.txt"
     done
     "$environment/bin/python" - <<'PYV2'
@@ -256,7 +257,22 @@ with tempfile.TemporaryDirectory() as directory:
     assert json.loads(verified.stdout)["valid"]
     compiled_doc = read_json_file(compiled)
     assert compiled_doc["policy_sha256"] == digest == policy_digest(compiled_doc["policy"])
-print("Installed-wheel policy-v2 validate/compile/verify CLI/API smoke: PASS")
+    fixture_path = root / "fixtures.json"
+    fixture_suite = {
+        "schema": "fvk.policy-tests.v2", "schema_version": 2, "policy_sha256": digest,
+        "tests": [{
+            "test_id": "read-guide", "principal_id": "agent:wheel", "server_id": "mcp:wheel",
+            "method": "tools/call", "target": "read_file", "arguments": {"path": "/workspace/docs/guide.md"},
+            "expect": {"decision": "allow", "reason": "single_matching_allow_rule", "matched_rule_ids": ["read"]},
+        }],
+    }
+    fixture_path.write_text(json.dumps(fixture_suite), encoding="utf-8")
+    fixture_result = subprocess.run([str(cli), "policy", "v2", "test", str(source), str(fixture_path), "--json"],
+                                    check=True, capture_output=True, text=True)
+    fixture_report = json.loads(fixture_result.stdout)
+    assert fixture_report["success"] and fixture_report["passed"] == 1
+    assert fixture_report["execution_performed"] is False
+print("Installed-wheel policy-v2 validate/compile/verify/test CLI/API smoke: PASS")
 PYV2
   fi
   printf 'Installed-wheel repository self-scan (%s)\n' "$python_version"
@@ -339,6 +355,7 @@ for schema_name in (
     "fvk.tool-descriptor-pins.v1.schema.json",
     "fvk.policy.v2.schema.json",
     "fvk.compiled-policy.v2.schema.json",
+    "fvk.policy-tests.v2.schema.json",
 ):
     schema_document = json.loads((Path(fvk.__file__).parent / "schemas" / schema_name).read_text(encoding="utf-8"))
     assert schema_document["$schema"].endswith("2020-12" + "/schema")
