@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://forgottenvaultkeys.dev/schemas/fvk.compiled-policy.v2.schema.json",
+  "title": "ForgottenVaultKeys Compiled Policy v2",
+  "description": "Deterministic, operator-pinned compilation envelope for an fvk.policy.v2 source document.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "schema_version",
+    "canonicalization",
+    "compiler_version",
+    "source_sha256",
+    "policy_sha256",
+    "policy"
+  ],
+  "properties": {
+    "schema": {
+      "const": "fvk.compiled-policy.v2"
+    },
+    "schema_version": {
+      "const": 2
+    },
+    "canonicalization": {
+      "const": "RFC8785-JCS"
+    },
+    "compiler_version": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "source_sha256": {
+      "$ref": "#/$defs/sha256"
+    },
+    "policy_sha256": {
+      "$ref": "#/$defs/sha256"
+    },
+    "policy": {
+      "$ref": "fvk.policy.v2.schema.json"
+    }
+  },
+  "$defs": {
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  }
+}

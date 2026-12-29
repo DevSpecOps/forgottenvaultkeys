@@ -1,0 +1,79 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://forgottenvaultkeys.dev/schemas/fvk.policy-trust-manifest.v2.schema.json",
+  "title": "ForgottenVaultKeys v2 immutable compiled-policy trust manifest",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "schema_version",
+    "compiled_file",
+    "compiled_sha256",
+    "compiled_size_bytes",
+    "policy_sha256",
+    "policy_id",
+    "revision",
+    "owner_uid",
+    "operator_gid",
+    "agent_uid",
+    "canonicalization",
+    "compiler_version"
+  ],
+  "properties": {
+    "schema": {
+      "const": "fvk.policy-trust-manifest.v2"
+    },
+    "schema_version": {
+      "const": 2
+    },
+    "compiled_file": {
+      "const": "compiled-policy.json"
+    },
+    "compiled_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "compiled_size_bytes": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 4259840
+    },
+    "policy_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "policy_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "revision": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "owner_uid": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "operator_gid": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "agent_uid": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "canonicalization": {
+      "const": "RFC8785-JCS"
+    },
+    "compiler_version": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    }
+  }
+}

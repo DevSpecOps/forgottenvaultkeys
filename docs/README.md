@@ -2,8 +2,15 @@
 
 ## Product direction
 
-- [ForgottenVaultKeys 2.0.0 Agent Security Gateway RFC](rfcs/0001-agent-security-gateway-v2.md) — proposed product promise, architecture, threat model, security invariants, migration and major-release acceptance contract.
+- [ForgottenVaultKeys 2.0.0 Agent Security Gateway RFC](rfcs/0001-agent-security-gateway-v2.md) — accepted architecture baseline and release acceptance contract; implementation and deployment proof remain pending.
 - [v2.0.0 staged roadmap](roadmap-v2.md) — planned internal milestones 1.10.0–1.19.0 (extensible if needed) and the 2.0.0 release checkpoint.
+
+## Accepted v2 architecture baseline
+
+- [Policy v2 contract](policy-v2-contract.md) — normative source/compiled-policy model, compiler digest, immutable operator trust root and migration boundary. Compiler, offline fixtures and Linux strict-mode trust-root install/verify/load are implemented in the unreleased v2 source tree; gateway enforcement remains pending.
+- [v2 operator trust-root runbook](policy-trust-root-v2.md) — create-only install, independent pin provisioning, strict runtime verification, update/retirement lifecycle and fail-closed recovery.
+- [Platform support v2](platform-support-v2.md) — Python 3.11–3.15 and functional/strict OS support matrix.
+- [Policy v2 JSON Schema](schemas/fvk.policy.v2.schema.json), [compiled-policy schema](schemas/fvk.compiled-policy.v2.schema.json), [digest-bound offline fixture schema](schemas/fvk.policy-tests.v2.schema.json) and [closed trust-store manifest schema](schemas/fvk.policy-trust-manifest.v2.schema.json).
 
 ## Architecture decisions for v2
 
@@ -14,6 +21,8 @@
 - [ADR 0005 — Streamable HTTP and credentials](architecture/adr/0005-streamable-http-and-credentials.md)
 - [ADR 0006 — Descriptor pins and action ledger](architecture/adr/0006-descriptor-pins-and-action-ledger.md)
 - [ADR 0007 — Migration and incident planning](architecture/adr/0007-migration-and-incident-planning.md)
+- [ADR 0008 — v2 Pre-RC security architecture closure](architecture/adr/0008-v2-pre-rc-security-closure.md)
+- [ADR 0009 — Versioned v2 policy source and deterministic compiler](architecture/adr/0009-versioned-v2-policy-contract.md)
 
 ## Existing implementation and operations
 

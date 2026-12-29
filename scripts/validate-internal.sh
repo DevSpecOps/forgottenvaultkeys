@@ -85,6 +85,12 @@ with ZipFile(wheel) as archive:
     assert "fvk/credentials.py" in archive.namelist()
     assert "fvk/migration.py" in archive.namelist()
     assert "fvk/remediation.py" in archive.namelist()
+    assert "fvk/policy_v2.py" in archive.namelist()
+    assert "fvk/policy_trust_v2.py" in archive.namelist()
+    assert "fvk/schemas/fvk.policy-trust-manifest.v2.schema.json" in archive.namelist()
+    assert "fvk/schemas/fvk.policy.v2.schema.json" in archive.namelist()
+    assert "fvk/schemas/fvk.compiled-policy.v2.schema.json" in archive.namelist()
+    assert "fvk/schemas/fvk.policy-tests.v2.schema.json" in archive.namelist()
     assert "fvk/schemas/fvk.policy-migration-plan.v1.schema.json" in archive.namelist()
     assert "fvk/schemas/fvk.remediation-plan.v1.schema.json" in archive.namelist()
     assert "fvk/schemas/fvk.upstream-credential-request.v1.schema.json" in archive.namelist()
@@ -205,6 +211,131 @@ for python_version in 3.9 3.13; do
   for remediation_option in --root --history --json; do
     grep -q -- "$remediation_option" "$TMP_ROOT/remediate-plan-help-$python_tag.txt"
   done
+  if [[ "$python_version" == "3.13" ]]; then
+    printf 'Installed-wheel policy-v2 CLI smoke (%s)\n' "$python_version"
+    "$environment/bin/fvk" policy v2 --help > "$TMP_ROOT/policy-v2-help-$python_tag.txt"
+    for v2_command in validate compile verify explain test trust; do
+      grep -q "$v2_command" "$TMP_ROOT/policy-v2-help-$python_tag.txt"
+    done
+    "$environment/bin/python" - <<'PYV2'
+import json
+import os
+import subprocess
+import tempfile
+from pathlib import Path
+
+from fvk.policy_v2 import policy_digest, read_json_file
+
+policy = {
+    "schema": "fvk.policy.v2", "schema_version": 2, "policy_id": "wheel-cli",
+    "revision": 1, "defaults": {"effect": "deny"},
+    "principals": [{"principal_id": "agent:wheel", "identity": {"kind": "posix_uid", "uid": 2102}}],
+    "servers": [{"server_id": "mcp:wheel", "transport": "stdio", "identity": {"kind": "posix_uid", "uid": 2104}}],
+    "rules": [{
+        "rule_id": "read", "effect": "allow", "principal_ids": ["agent:wheel"],
+        "server_id": "mcp:wheel", "actions": [{
+            "method": "tools/call", "target": "read_file",
+            "constraints": {"allowed_keys": ["path"], "required_keys": ["path"], "properties": {}},
+        }],
+        "grant": {"max_lease_ttl_seconds": 300, "max_uses": 10, "max_concurrency": 1,
+                  "rate_limit": None, "approval": "never", "delegation_max_depth": 0},
+    }],
+}
+with tempfile.TemporaryDirectory() as directory:
+    root = Path(directory)
+    source = root / "policy.json"
+    compiled = root / "compiled.json"
+    source.write_text(json.dumps(policy), encoding="utf-8")
+    cli = Path(__import__("sys").executable).parent / "fvk"
+    validated = subprocess.run([str(cli), "policy", "v2", "validate", str(source), "--json"],
+                               check=True, capture_output=True, text=True)
+    assert json.loads(validated.stdout)["valid"]
+    compiled_result = subprocess.run([str(cli), "policy", "v2", "compile", str(source),
+                                      "--out", str(compiled), "--json"],
+                                     check=True, capture_output=True, text=True)
+    digest = json.loads(compiled_result.stdout)["policy_sha256"]
+    verified = subprocess.run([str(cli), "policy", "v2", "verify", str(compiled),
+                               "--expected-digest", digest, "--json"],
+                              check=True, capture_output=True, text=True)
+    assert json.loads(verified.stdout)["valid"]
+    compiled_doc = read_json_file(compiled)
+    assert compiled_doc["policy_sha256"] == digest == policy_digest(compiled_doc["policy"])
+    fixture_path = root / "fixtures.json"
+    fixture_suite = {
+        "schema": "fvk.policy-tests.v2", "schema_version": 2, "policy_sha256": digest,
+        "tests": [{
+            "test_id": "read-guide", "principal_id": "agent:wheel", "server_id": "mcp:wheel",
+            "method": "tools/call", "target": "read_file", "arguments": {"path": "/workspace/docs/guide.md"},
+            "expect": {"decision": "allow", "reason": "single_matching_allow_rule", "matched_rule_ids": ["read"]},
+        }],
+    }
+    fixture_path.write_text(json.dumps(fixture_suite), encoding="utf-8")
+    fixture_result = subprocess.run([str(cli), "policy", "v2", "test", str(source), str(fixture_path), "--json"],
+                                    check=True, capture_output=True, text=True)
+    fixture_report = json.loads(fixture_result.stdout)
+    assert fixture_report["success"] and fixture_report["passed"] == 1
+    assert fixture_report["execution_performed"] is False
+print("Installed-wheel policy-v2 validate/compile/verify/test CLI/API smoke: PASS")
+
+# The operator-owned v2 trust store is immutable, Linux-only, and requires
+# both launcher pins. The CLI verify path is exercised with a non-root identity
+# fixture while this isolated wheel smoke provisions the dedicated operator UID.
+from contextlib import redirect_stdout
+from io import StringIO
+from unittest import mock
+from fvk.scanner import main as fvk_main
+from fvk.policy_trust_v2 import load_policy_trust_store_v2
+
+with tempfile.TemporaryDirectory(dir=str(Path.home())) as trust_temp:
+    trust_root = Path(trust_temp)
+    project = trust_root / "agent-project"
+    operator_parent = trust_root / "operator-store"
+    project.mkdir(mode=0o700)
+    operator_parent.mkdir(mode=0o750)
+    source = project / "policy.json"
+    compiled = project / "compiled-policy.json"
+    source.write_text(json.dumps(policy), encoding="utf-8")
+    compile_result = subprocess.run(
+        [str(cli), "policy", "v2", "compile", str(source), "--out", str(compiled), "--json"],
+        check=True, capture_output=True, text=True,
+    )
+    policy_pin = json.loads(compile_result.stdout)["policy_sha256"]
+    if os.geteuid() == 0:
+        owner_uid, operator_gid, runtime_uid, agent_uid = 65534, 65534, 65533, 1
+    else:
+        owner_uid, operator_gid = os.geteuid(), operator_parent.stat().st_gid
+        runtime_uid = 60001 if owner_uid != 60001 and operator_parent.stat().st_uid != 60001 else 60002
+        import pwd
+        agent_uid = next(
+            account.pw_uid for account in pwd.getpwall()
+            if account.pw_uid > 0 and account.pw_uid not in {owner_uid, runtime_uid}
+            and operator_gid not in os.getgrouplist(account.pw_name, account.pw_gid)
+        )
+    store = operator_parent / "revision-1"
+    installed = subprocess.run(
+        [str(cli), "policy", "v2", "trust", "install", "--compiled", str(compiled),
+         "--store", str(store), "--root", str(project), "--expected-policy-digest", policy_pin,
+         "--agent-uid", str(agent_uid), "--owner-uid", str(owner_uid), "--operator-gid", str(operator_gid), "--json"],
+        check=True, capture_output=True, text=True,
+    )
+    store_pin = json.loads(installed.stdout)["store_sha256"]
+    verify_stdout = StringIO()
+    try:
+        with mock.patch("fvk.policy_trust_v2.os.geteuid", return_value=runtime_uid):
+            with redirect_stdout(verify_stdout):
+                fvk_main(["policy", "v2", "trust", "verify", "--store", str(store),
+                          "--root", str(project), "--expected-policy-digest", policy_pin,
+                          "--expected-store-digest", store_pin, "--agent-uid", str(agent_uid), "--json"])
+    except SystemExit as exit_error:
+        assert exit_error.code == 0, exit_error.code
+    verify_report = json.loads(verify_stdout.getvalue())
+    assert verify_report["valid"] and verify_report["strict"]
+    with mock.patch("fvk.policy_trust_v2.os.geteuid", return_value=runtime_uid):
+        loaded, load_report = load_policy_trust_store_v2(store, project, policy_pin, store_pin, agent_uid)
+    assert loaded["policy_id"] == policy["policy_id"] and load_report["valid"]
+print("Installed-wheel v2 trust-root install/verify/load with independent pins: PASS")
+PYV2
+  fi
   printf 'Installed-wheel repository self-scan (%s)\n' "$python_version"
   "$environment/bin/fvk" . --sarif "$TMP_ROOT/self-scan-$python_tag.sarif" --quiet
   test -s "$TMP_ROOT/self-scan-$python_tag.sarif"
@@ -232,6 +363,10 @@ from fvk import (
 )
 from fvk.agent_policy import record_mcp_tool_policy_decision
 from fvk.policy_tooling import explain_policy, test_policy, validate_policy
+from fvk.policy_v2 import (
+    PolicyV2Error, compile_policy_document, evaluate_policy, jcs_dumps,
+    validate_policy_document, verify_compiled_document,
+)
 from fvk.agent_guard import (
     archive_agent_audit_log,
     verify_agent_audit_checkpoint,
@@ -279,9 +414,46 @@ for schema_name in (
     "fvk.action-checkpoint.v1.schema.json",
     "fvk.tool-descriptor-store.v1.schema.json",
     "fvk.tool-descriptor-pins.v1.schema.json",
+    "fvk.policy.v2.schema.json",
+    "fvk.compiled-policy.v2.schema.json",
+    "fvk.policy-tests.v2.schema.json",
+    "fvk.policy-trust-manifest.v2.schema.json",
 ):
     schema_document = json.loads((Path(fvk.__file__).parent / "schemas" / schema_name).read_text(encoding="utf-8"))
     assert schema_document["$schema"].endswith("2020-12" + "/schema")
+v2_schema_root = Path(fvk.__file__).parent / "schemas"
+for v2_schema_name in ("fvk.policy.v2.schema.json", "fvk.compiled-policy.v2.schema.json"):
+    v2_schema = json.loads((v2_schema_root / v2_schema_name).read_text(encoding="utf-8"))
+    assert v2_schema["$schema"] == "https://json-schema.org/draft/2020-12/schema"
+
+# The installed wheel includes the v2 compiler implementation while v1 metadata
+# and all legacy CLI behavior remain unchanged.
+source_policy_v2 = {
+    "schema": "fvk.policy.v2", "schema_version": 2, "policy_id": "wheel-smoke",
+    "revision": 1, "defaults": {"effect": "deny"},
+    "principals": [{"principal_id": "agent:wheel", "identity": {"kind": "posix_uid", "uid": 2102}}],
+    "servers": [{"server_id": "mcp:wheel", "transport": "stdio", "identity": {"kind": "posix_uid", "uid": 2104}}],
+    "rules": [{
+        "rule_id": "read", "effect": "allow", "principal_ids": ["agent:wheel"],
+        "server_id": "mcp:wheel", "actions": [{
+            "method": "tools/call", "target": "read_file",
+            "constraints": {"allowed_keys": ["path"], "required_keys": ["path"],
+                            "properties": {"path": {"op": "path_prefix", "value": "/workspace/docs"}}},
+        }],
+        "grant": {"max_lease_ttl_seconds": 300, "max_uses": 10, "max_concurrency": 1,
+                  "rate_limit": None, "approval": "never", "delegation_max_depth": 0},
+    }],
+}
+normalized_v2 = validate_policy_document(source_policy_v2)
+compiled_v2 = compile_policy_document(source_policy_v2, json.dumps(source_policy_v2).encode("utf-8"))
+verified_v2 = verify_compiled_document(compiled_v2, compiled_v2["policy_sha256"])
+assert verified_v2["valid"] and not verified_v2["source_bytes_verified"]
+assert evaluate_policy(
+    normalized_v2, principal_id="agent:wheel", server_id="mcp:wheel",
+    method="tools/call", target="read_file", arguments={"path": "/workspace/docs/README.md"},
+)["decision"] == "allow"
+assert jcs_dumps({"b": 1, "a": 2}) == '{"a":2,"b":1}'
+
 profile_engine = ProfilePolicyEngine({
     "agents": ["wheel-smoke"],
     "allow_tools": ["read_*"],

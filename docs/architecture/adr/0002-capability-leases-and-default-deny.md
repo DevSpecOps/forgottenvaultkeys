@@ -1,6 +1,6 @@
 # ADR 0002 — Capability leases and deny-by-default authorization
 
-- **Status:** Proposed
+- **Status:** Accepted architecture baseline by ADRs 0008/0009; implementation remains pending
 - **Date:** 2026-12-29
 - **Related:** [RFC 0001](../../rfcs/0001-agent-security-gateway-v2.md)
 
@@ -10,7 +10,7 @@ The v1 profiles primarily match agent labels and MCP target names using globs. T
 
 ## Decision
 
-Use gateway-issued, opaque capability leases. A lease is bound to a trusted principal, task/session, server/audience, action/target, supported argument constraints, policy digest, descriptor digest, expiry and optional use/rate budget. The issuer's integrity key is unavailable to the agent. Leases are validated at every invocation and revoked/invalidated on task close, policy revocation or expiry.
+Use gateway-issued, opaque capability leases. A lease is bound to a trusted principal, task/session, server/audience, action/target, supported argument constraints, policy digest, descriptor digest, expiry and optional use/rate budget. Leases are immutable operator-issued records in a protected store, digest-bound to the compiled policy and registry; v2 does not add a lease signing key or claim a public signature. The expected store/policy digest is supplied independently by the trusted launcher. Leases are validated at every invocation and revoked/invalidated on task close, policy revocation generation or expiry.
 
 Delegation is attenuation-only: child authority, lifetime and budgets may be narrower but never broader; a child cannot remove approval requirements or change trusted identity/provenance. v2 policy defaults to deny when no capability matches. Deny rules override allow rules.
 
@@ -20,8 +20,8 @@ The constraint language is deliberately limited and versioned; it rejects unknow
 
 - A policy migration must explicitly surface broad v1 wildcard grants.
 - Tests must cover expiry, replay, use budgets, revocation, task binding, wrong-principal use and every attenuation dimension.
-- A same-OS-identity deployment that exposes issuer keys to the agent is not strict mode.
-- Lease key provisioning, rotation and multi-process semantics must be closed before implementation freeze.
+- An agent able to write lease records, registry or revocation state is not a strict deployment. Strict mode also requires independently administered external checkpoints and enforced agent egress isolation.
+- Lease-store mutation is single-host and serialized by one operator-owned writer; multi-host strict mode is unsupported in v2.0. The independent action-receipt HMAC key lifecycle is specified by ADR 0008.
 
 ## Alternatives rejected
 
