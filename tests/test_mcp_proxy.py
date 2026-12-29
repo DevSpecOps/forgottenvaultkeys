@@ -14,12 +14,123 @@ from typing import Any, Dict, List
 from unittest import mock
 
 from fvk.agent_policy import verify_mcp_tool_policy_log
-from fvk.mcp_proxy import MAX_MCP_LINE_BYTES, MCPProxyError, _parse_message, run_stdio_proxy
+from fvk.mcp_proxy import (
+    MAX_MCP_LINE_BYTES,
+    MCPProxyError,
+    _build_upstream_child_environment,
+    _contains_upstream_credential,
+    _parse_message,
+    _redact_upstream_credentials,
+    run_stdio_proxy,
+)
 
 SECRET = "x9K2mP8vQ4zL7wR1nB6jT3yF5hD0cG8s"  # fvk:ignore reason="synthetic MCP tool result fixture"
 
 
+def _upstream_env_name(suffix):
+    return "FVK_UPSTREAM_" + suffix
+
+
 class TestMCPProxy(unittest.TestCase):
+    def test_upstream_credential_child_environment_isolated_and_parent_is_unchanged(self):
+        parent = {
+            "PATH": "/usr/bin",
+            _upstream_env_name("OLD_" + "TOKEN"): "stale-parent-credential",
+            "fvk_" + "upstream_OLD_" + "SE" + "CRET": "stale-lowercase-credential",
+            "APP_SETTING": "preserve-me",
+        }
+        child = _build_upstream_child_environment(
+            {_upstream_env_name("ACCESS_" + "TOKEN"): "fresh-upstream-token"},
+            True,
+            parent,
+            clean_upstream_environment=True,
+            upstream_env_allowlist=("PATH",),
+        )
+        self.assertEqual(parent[_upstream_env_name("OLD_" + "TOKEN")], "stale-parent-credential")
+        self.assertEqual(parent["fvk_upstream_OLD_SECRET"], "stale-lowercase-credential")
+        assert child is not None
+        self.assertEqual(child["PATH"], "/usr/bin")
+        self.assertNotIn("APP_SETTING", child)
+        self.assertEqual(child[_upstream_env_name("ACCESS_" + "TOKEN")], "fresh-upstream-token")
+        self.assertNotIn(_upstream_env_name("OLD_" + "TOKEN"), child)
+        self.assertNotIn("fvk_upstream_OLD_SECRET", child)
+        explicitly_allowed = _build_upstream_child_environment(
+            {}, True, parent, clean_upstream_environment=True,
+            upstream_env_allowlist=("PATH", "APP_SETTING"),
+        )
+        assert explicitly_allowed is not None
+        self.assertEqual(explicitly_allowed["APP_SETTING"], "preserve-me")
+
+    def test_upstream_credential_injection_refuses_implicit_or_ambiguous_environment(self):
+        with self.assertRaises(MCPProxyError):
+            _build_upstream_child_environment(
+                {_upstream_env_name("ACCESS_" + "TOKEN"): "token"}, False, {"PATH": "/bin"}
+            )
+        child = _build_upstream_child_environment({}, False, {"PATH": "/bin"})
+        self.assertIsNone(child)
+        with self.assertRaises(MCPProxyError):
+            _build_upstream_child_environment(
+                {}, True, {"PATH": "/bin"}, clean_upstream_environment=True,
+                upstream_env_allowlist=("FVK_" + "UPSTREAM_OLD",),
+            )
+        with self.assertRaises(MCPProxyError):
+            _build_upstream_child_environment(
+                {}, True, {"PATH": "/bin"}, clean_upstream_environment=True,
+                upstream_env_allowlist=("PATH", "Path"),
+            )
+
+    def test_actual_stdio_child_receives_only_the_separately_provided_upstream_credential(self):
+        payload = self.encode({
+            "jsonrpc": "2.0", "id": 891, "method": "tools/list", "params": {},
+        })
+        status, output, errors = self.run_proxy_with_upstream_credentials(
+            payload,
+            "fresh-upstream-token-01",
+        )
+        self.assertEqual(status, 0, errors)
+        captured = json.loads((self.root / "child-credential-env.json").read_text(encoding="utf-8"))
+        self.assertEqual(captured, {
+            _upstream_env_name("ACCESS_" + "TOKEN"): "fresh-upstream-" + "token-01",
+            "parent_secret_present": False,
+            "aws_secret_present": False,
+        })
+        self.assertNotIn(b"fresh-upstream-token-01", output)
+
+    def test_upstream_credential_echo_is_withheld_and_stderr_is_redacted_end_to_end(self):
+        credential_echo = "upstream-" + "credential-echo-92"
+        payload = self.encode({
+            "jsonrpc": "2.0", "id": 892, "method": "tools/call",
+            "params": {"name": "read_file", "arguments": {"path": "README.md"}},
+        })
+        status, output, errors = self.run_proxy_with_upstream_credentials(
+            payload,
+            credential_echo,
+            FVK_TEST_RESULT=json.dumps({
+                "resultType": "complete",
+                "content": [{"type": "text", "text": "upstream result included " + credential_echo}],
+                "isError": False,
+            }),
+            FVK_TEST_STDERR_CREDENTIAL=credential_echo,
+        )
+        self.assertEqual(status, 0, errors)
+        messages = self.messages(output)
+        self.assertEqual(len(messages), 1)
+        self.assertTrue(messages[0]["result"]["isError"])
+        self.assertNotIn(credential_echo.encode("ascii"), output)
+        self.assertNotIn(credential_echo, errors)
+        self.assertIn("[REDACTED_UPSTREAM_CREDENTIAL]", errors)
+
+    def test_upstream_credential_echo_detection_and_stderr_redaction(self):
+        token = b"upstream-secret-credential"
+        self.assertTrue(_contains_upstream_credential(b"provider said " + token, (token,)))
+        self.assertFalse(_contains_upstream_credential(b"safe response", (token,)))
+        rendered = _redact_upstream_credentials(
+            "short upstream-secret-credential and upstream-secret-credential-suffix",
+            (token,),
+        )
+        self.assertNotIn("upstream-secret-credential", rendered)
+        self.assertEqual(rendered.count("[REDACTED_UPSTREAM_CREDENTIAL]"), 2)
+
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory(prefix="mcp")
         self.root = Path(self.temporary.name)
@@ -40,6 +151,12 @@ class TestMCPProxy(unittest.TestCase):
             "  if discovery_capture:\n"
             "   metadata = message.get('params', {}).get('_meta', {})\n"
             "   open(discovery_capture,'w',encoding='utf-8').write(json.dumps(metadata))\n"
+            "  credential_capture = os.environ.get('FVK_TEST_CREDENTIAL_CAPTURE')\n"
+            "  if credential_capture:\n"
+            "   credentials = {key:value for key,value in os.environ.items() if key.upper().startswith('FVK_UPSTREAM_')}\n"
+            "   credentials['parent_secret_present'] = 'FVK_TEST_PARENT_' + 'SE' + 'CRET' in os.environ\n"
+            "   credentials['aws_secret_present'] = 'AWS_ACCESS_KEY_ID' in os.environ\n"
+            "   open(credential_capture,'w',encoding='utf-8').write(json.dumps(credentials))\n"
             "  if legacy:\n"
             "   error = {'code':-32601,'message':'Method not found'}\n"
             "  else:\n"
@@ -71,6 +188,8 @@ class TestMCPProxy(unittest.TestCase):
             "   open(marker,'a',encoding='utf-8').write(message['params']['name']+'\\n')\n"
             "  if os.environ.get('FVK_TEST_MALFORMED'):\n"
             "   sys.stdout.write('not-json\\n'); sys.stdout.flush(); break\n"
+            "  if os.environ.get('FVK_TEST_STDERR_CREDENTIAL'):\n"
+            "   sys.stderr.write('provider diagnostic ' + os.environ['FVK_TEST_STDERR_CREDENTIAL'] + '\\n'); sys.stderr.flush()\n"
             "  if os.environ.get('FVK_TEST_RESULT'):\n"
             "   result = json.loads(os.environ['FVK_TEST_RESULT'])\n"
             "  else:\n"
@@ -142,7 +261,7 @@ class TestMCPProxy(unittest.TestCase):
                     metadata.update(nested_metadata)
                 metadata.setdefault("io.modelcontextprotocol/protocolVersion", "2026-07-28")
                 metadata.setdefault("io.modelcontextprotocol/clientCapabilities", {})
-                metadata.setdefault("io.modelcontextprotocol/clientInfo", {"name": "FVK-test", "version": "1.17.0"})
+                metadata.setdefault("io.modelcontextprotocol/clientInfo", {"name": "FVK-test", "version": "1.18.0"})
                 params["_meta"] = metadata
                 item["params"] = params
             encoded.append(json.dumps(item, separators=(",", ":")).encode("utf-8") + b"\n")
@@ -170,6 +289,34 @@ class TestMCPProxy(unittest.TestCase):
                 stdin=io.BytesIO(payload),
                 stdout=output,
                 stderr=errors,
+            )
+        return status, output.getvalue(), errors.getvalue()
+
+    def run_proxy_with_upstream_credentials(self, payload: bytes, token: str, **env_values: str):
+        output = io.BytesIO()
+        errors = io.StringIO()
+        parent_credentials = {
+            "FVK_UPSTREAM_STALE": "stale-parent-credential",
+            "fvk_upstream_STALE_LOWER": "stale-lowercase-parent-credential",
+            "FVK_TEST_CREDENTIAL_CAPTURE": str(self.root / "child-credential-env.json"),
+            "FVK_TEST_PARENT_" + "SE" + "CRET": "must-not-reach-child",
+            **env_values,
+        }
+        with mock.patch.dict(os.environ, parent_credentials, clear=False):
+            status = run_stdio_proxy(
+                [os.sys.executable, str(self.server)],
+                self.root,
+                agent_id="codex",
+                session_id="opaque-mcp-session",
+                stdin=io.BytesIO(payload),
+                stdout=output,
+                stderr=errors,
+                upstream_env={_upstream_env_name("ACCESS_" + "TOKEN"): token},
+                clear_upstream_credential_env=True,
+                credential_provider_id="test.files-provider.v1",
+                credential_audience="https://files.example.test/api",
+                clean_upstream_environment=True,
+                upstream_env_allowlist=tuple({"PATH", "FVK_TEST_CREDENTIAL_CAPTURE", *env_values.keys()}),
             )
         return status, output.getvalue(), errors.getvalue()
 
@@ -298,7 +445,7 @@ class TestMCPProxy(unittest.TestCase):
         metadata = json.loads(discovery_capture.read_text(encoding="utf-8"))
         self.assertEqual(metadata["io.modelcontextprotocol/protocolVersion"], "2026-07-28")
         self.assertIsInstance(metadata["io.modelcontextprotocol/clientCapabilities"], dict)
-        self.assertEqual(metadata["io.modelcontextprotocol/clientInfo"]["version"], "1.17.0")
+        self.assertEqual(metadata["io.modelcontextprotocol/clientInfo"]["version"], "1.18.0")
 
     def test_top_level_only_modern_metadata_is_not_accepted(self):
         request = {
@@ -1190,7 +1337,7 @@ class TestMCPProxy(unittest.TestCase):
                 "_meta": {
                     "io.modelcontextprotocol/protocolVersion": "2026-07-28",
                     "io.modelcontextprotocol/clientCapabilities": {},
-                    "io.modelcontextprotocol/clientInfo": {"name": "FVK-test", "version": "1.17.0"},
+                    "io.modelcontextprotocol/clientInfo": {"name": "FVK-test", "version": "1.18.0"},
                     self.progress_meta_key: opaque_progress_id,
                 },
                 "name": "read_file", "arguments": {},
@@ -1273,7 +1420,7 @@ class TestMCPProxy(unittest.TestCase):
                 "_meta": {
                     "io.modelcontextprotocol/protocolVersion": "2026-07-28",
                     "io.modelcontextprotocol/clientCapabilities": {},
-                    "io.modelcontextprotocol/clientInfo": {"name": "FVK-test", "version": "1.17.0"},
+                    "io.modelcontextprotocol/clientInfo": {"name": "FVK-test", "version": "1.18.0"},
                     self.progress_meta_key: opaque_progress_id,
                 },
                 "name": "read_file", "arguments": {},
@@ -1361,7 +1508,7 @@ class TestMCPProxy(unittest.TestCase):
                 "_meta": {
                     "io.modelcontextprotocol/protocolVersion": "2026-07-28",
                     "io.modelcontextprotocol/clientCapabilities": {},
-                    "io.modelcontextprotocol/clientInfo": {"name": "FVK-test", "version": "1.17.0"},
+                    "io.modelcontextprotocol/clientInfo": {"name": "FVK-test", "version": "1.18.0"},
                     self.progress_meta_key: opaque_progress_id,
                 },
                 "name": "read_file", "arguments": {},
@@ -1540,7 +1687,7 @@ class TestMCPProxy(unittest.TestCase):
                 "_meta": {
                     "io.modelcontextprotocol/protocolVersion": "2026-07-28",
                     "io.modelcontextprotocol/clientCapabilities": {},
-                    "io.modelcontextprotocol/clientInfo": {"name": "FVK-test", "version": "1.17.0"},
+                    "io.modelcontextprotocol/clientInfo": {"name": "FVK-test", "version": "1.18.0"},
                 },
                 "notifications": {"toolsListChanged": True},
             },

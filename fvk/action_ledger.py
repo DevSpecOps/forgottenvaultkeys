@@ -23,6 +23,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import socket
 import stat
@@ -36,6 +37,7 @@ from dataclasses import field as dataclass_field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple
+from urllib.parse import urlsplit
 
 from fvk.capability_leases import _check_protected_parent_chain
 from fvk.policy_store import (
@@ -146,6 +148,30 @@ def _digest(value: Any, label: str) -> str:
 def _label(value: Any, label: str, maximum: int = 128) -> str:
     if not isinstance(value, str) or not value or len(value) > maximum or any(ord(char) < 33 or ord(char) == 127 for char in value):
         raise ActionLedgerError("{0} must be a bounded non-empty printable label".format(label))
+    return value
+
+
+def _credential_audience(value: Any) -> str:
+    if (
+        not isinstance(value, str) or not value or len(value) > 2048 or not value.isascii()
+        or any(ord(char) < 33 or ord(char) == 127 for char in value)
+        or re.search(r'[\s<>"{}|\\^`]', value)
+        or re.search(r"%(?![0-9A-Fa-f]{2})", value)
+    ):
+        raise ActionLedgerError("credential audience must be a bounded HTTPS URI")
+    try:
+        parsed = urlsplit(value)
+        if (
+            parsed.scheme.lower() != "https" or not parsed.hostname
+            or parsed.username is not None or parsed.password is not None
+            or parsed.query or parsed.fragment
+        ):
+            raise ValueError("unsafe audience URI")
+        port = parsed.port
+        if port is not None and not 1 <= port <= 65535:
+            raise ValueError("audience port is outside the valid range")
+    except ValueError as exc:
+        raise ActionLedgerError("credential audience must be an absolute HTTPS URI without credentials/query/fragment") from exc
     return value
 
 
@@ -572,14 +598,26 @@ def _validate_receipt_chain(context: ActionLedgerContext) -> Tuple[List[Dict[str
             raise ActionLedgerError("action receipt sequence has a gap, duplicate or reordered file")
         required = {
             "schema", "schema_version", "sequence", "record_id", "timestamp_utc", "operator_uid", "gateway_uid",
-            "agent_uid", "server_uid", "transport", "phase", "action_id", "principal", "task_id", "session_id",
+            "agent_uid", "server_uid", "phase", "action_id", "principal", "task_id", "session_id",
             "server_id", "method", "target_hmac_sha256", "policy_sha256", "lease_id", "lease_sha256",
             "lease_expires_at", "delegation_parent_lease_ids", "delegation_parent_lease_digests", "approval_provider_id", "approval_id", "approver_uid",
             "approved_at", "descriptor_sha256", "decision", "reason", "matched_rule_hmac_sha256",
             "request_hmac_sha256", "response_hmac_sha256", "outcome_class", "latency_ms", "error_category",
             "intent_record_id", "previous_receipt_hmac_sha256", "receipt_hmac_sha256",
         }
-        if set(record) != required or record.get("schema") != ACTION_RECEIPT_SCHEMA or type(record.get("schema_version")) is not int or record["schema_version"] != 1 or type(record.get("sequence")) is not int or record["sequence"] != expected_seq:
+        credential_fields = {"credential_provider_id", "credential_audience"}
+        caller_fields = {"caller_subject_hmac_sha256", "caller_client_id_hmac_sha256"}
+        allowed_record_fields = {
+            frozenset(required),
+            frozenset(required | {"transport"}),
+            frozenset(required | credential_fields),
+            frozenset(required | {"transport"} | credential_fields),
+            frozenset(required | caller_fields),
+            frozenset(required | {"transport"} | caller_fields),
+            frozenset(required | credential_fields | caller_fields),
+            frozenset(required | {"transport"} | credential_fields | caller_fields),
+        }
+        if frozenset(record) not in allowed_record_fields or record.get("schema") != ACTION_RECEIPT_SCHEMA or type(record.get("schema_version")) is not int or record["schema_version"] != 1 or type(record.get("sequence")) is not int or record["sequence"] != expected_seq:
             raise ActionLedgerError("action receipt has an unsupported schema, field set or sequence")
         if record.get("previous_receipt_hmac_sha256") != previous:
             raise ActionLedgerError("action receipt chain is discontinuous")
@@ -591,7 +629,9 @@ def _validate_receipt_chain(context: ActionLedgerContext) -> Tuple[List[Dict[str
         }
         if any(type(record.get(field)) is not int or record[field] != expected for field, expected in expected_identities.items()):
             raise ActionLedgerError("action receipt OS identity binding changed")
-        if not isinstance(record.get("transport"), str) or record["transport"] not in {"mcp-stdio", "mcp-streamable-http"} or record.get("policy_sha256") != context.policy_sha256 or record.get("decision") != "allow":
+        # Historical v1.15 receipts predate the transport field and are stdio by default.
+        transport = record.get("transport", "mcp-stdio")
+        if not isinstance(transport, str) or transport not in {"mcp-stdio", "mcp-streamable-http"} or record.get("policy_sha256") != context.policy_sha256 or record.get("decision") != "allow":
             raise ActionLedgerError("action receipt transport, policy or decision binding is invalid")
         if record.get("method") not in {"tools/call", "resources/read", "prompts/get", "subscriptions/listen"} or record.get("reason") not in {"profile_allow", "capability_lease_allow"}:
             raise ActionLedgerError("action receipt method or policy reason is invalid")
@@ -632,6 +672,30 @@ def _validate_receipt_chain(context: ActionLedgerContext) -> Tuple[List[Dict[str
                 raise ActionLedgerError("action receipt approval identity or timestamp is invalid")
         if record["descriptor_sha256"] is not None:
             _digest(record["descriptor_sha256"], "descriptor digest")
+        if credential_fields.issubset(record):
+            provider_id = record["credential_provider_id"]
+            audience = record["credential_audience"]
+            if provider_id is None and audience is None:
+                pass
+            elif provider_id is not None and audience is not None:
+                if transport != "mcp-streamable-http":
+                    raise ActionLedgerError("upstream credential provider provenance requires Streamable HTTP transport")
+                _label(provider_id, "credential provider ID")
+                _credential_audience(audience)
+            else:
+                raise ActionLedgerError("credential provider ID and audience receipt fields must be both present or both null")
+        if caller_fields.issubset(record):
+            subject_digest = record["caller_subject_hmac_sha256"]
+            client_digest = record["caller_client_id_hmac_sha256"]
+            if subject_digest is None and client_digest is None:
+                pass
+            elif subject_digest is not None and client_digest is not None:
+                if transport != "mcp-streamable-http":
+                    raise ActionLedgerError("downstream OAuth caller provenance requires Streamable HTTP transport")
+                _digest(subject_digest, "caller subject HMAC")
+                _digest(client_digest, "caller client ID HMAC")
+            else:
+                raise ActionLedgerError("caller subject and client ID HMACs must be both present or both null")
         if record["matched_rule_hmac_sha256"] is not None:
             _digest(record["matched_rule_hmac_sha256"], "matched rule HMAC")
         try:
@@ -812,12 +876,15 @@ def _action_index(records: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
             if outcome_time < intent_time:
                 raise ActionLedgerError("action outcome timestamp predates its intent")
             for field in (
-                "principal", "task_id", "session_id", "server_id", "transport", "method", "target_hmac_sha256",
+                "principal", "task_id", "session_id", "server_id", "transport", "credential_provider_id",
+                "credential_audience", "caller_subject_hmac_sha256", "caller_client_id_hmac_sha256",
+                "method", "target_hmac_sha256",
                 "policy_sha256", "lease_id", "lease_sha256", "lease_expires_at", "delegation_parent_lease_ids",
                 "delegation_parent_lease_digests", "approval_provider_id", "approval_id", "approver_uid", "approved_at", "descriptor_sha256",
                 "decision", "reason", "matched_rule_hmac_sha256", "request_hmac_sha256",
             ):
-                if record.get(field) != intent.get(field):
+                expected_value = intent.get(field, "mcp-stdio" if field == "transport" else None)
+                if record.get(field, "mcp-stdio" if field == "transport" else None) != expected_value:
                     raise ActionLedgerError("action outcome metadata differs from its intent receipt")
             action["outcome"] = record
         else:
@@ -946,13 +1013,34 @@ def _validate_intent_metadata(context: ActionLedgerContext, metadata: Any) -> Di
         "lease_id", "lease_sha256", "lease_expires_at", "delegation_parent_lease_ids", "delegation_parent_lease_digests", "approval_provider_id", "approval_id",
         "approver_uid", "approved_at", "descriptor_sha256", "decision", "reason", "matched_rule",
     }
-    if not isinstance(metadata, dict) or frozenset(metadata) not in {frozenset(required), frozenset(required | {"transport"})}:
+    optional_fields = {
+        "transport", "credential_provider_id", "credential_audience",
+        "caller_subject", "caller_client_id",
+    }
+    if not isinstance(metadata, dict):
+        raise ActionLedgerError("action intent metadata has an unsupported field set")
+    supplied_optional = set(metadata) - required
+    allowed_optional = {
+        frozenset(),
+        frozenset({"transport"}),
+        frozenset({"credential_provider_id", "credential_audience"}),
+        frozenset({"caller_subject", "caller_client_id"}),
+        frozenset({"transport", "credential_provider_id", "credential_audience"}),
+        frozenset({"transport", "caller_subject", "caller_client_id"}),
+        frozenset({"credential_provider_id", "credential_audience", "caller_subject", "caller_client_id"}),
+        frozenset(optional_fields),
+    }
+    if set(metadata) - (required | optional_fields) or frozenset(supplied_optional) not in allowed_optional or not required.issubset(metadata):
         raise ActionLedgerError("action intent metadata has an unsupported field set")
     transport = metadata.get("transport", "mcp-stdio")
     if not isinstance(transport, str) or transport not in {"mcp-stdio", "mcp-streamable-http"}:
         raise ActionLedgerError("action receipt transport is unsupported")
     clean: Dict[str, Any] = {
         "transport": transport,
+        "credential_provider_id": metadata.get("credential_provider_id"),
+        "credential_audience": metadata.get("credential_audience"),
+        "caller_subject_hmac_sha256": None,
+        "caller_client_id_hmac_sha256": None,
         "principal": _label(metadata["principal"], "principal"),
         "task_id": _label(metadata["task_id"], "task ID"),
         "session_id": _label(metadata["session_id"], "session ID"),
@@ -976,6 +1064,26 @@ def _validate_intent_metadata(context: ActionLedgerContext, metadata: Any) -> Di
     }
     if not isinstance(clean["method"], str) or clean["method"] not in {"tools/call", "resources/read", "prompts/get", "subscriptions/listen"}:
         raise ActionLedgerError("action receipt method is unsupported")
+    provider_id = clean["credential_provider_id"]
+    audience = clean["credential_audience"]
+    if (provider_id is None) != (audience is None):
+        raise ActionLedgerError("credential provider ID and audience must be supplied together")
+    if provider_id is not None:
+        if transport != "mcp-streamable-http":
+            raise ActionLedgerError("upstream credential provider provenance requires Streamable HTTP transport")
+        _label(provider_id, "credential provider ID")
+        clean["credential_audience"] = _credential_audience(audience)
+    caller_subject = metadata.get("caller_subject")
+    caller_client_id = metadata.get("caller_client_id")
+    if (caller_subject is None) != (caller_client_id is None):
+        raise ActionLedgerError("caller subject and client ID must be supplied together")
+    if caller_subject is not None and caller_client_id is not None:
+        if transport != "mcp-streamable-http":
+            raise ActionLedgerError("downstream OAuth caller provenance requires Streamable HTTP transport")
+        caller_subject = _label(caller_subject, "downstream OAuth subject", 256)
+        caller_client_id = _label(caller_client_id, "downstream OAuth client ID", 256)
+        clean["caller_subject_hmac_sha256"] = _hmac(context.key, "fvk.action.caller-subject.v1", caller_subject)
+        clean["caller_client_id_hmac_sha256"] = _hmac(context.key, "fvk.action.caller-client.v1", caller_client_id)
     if clean["policy_sha256"] != context.policy_sha256 or clean["decision"] != "allow":
         raise ActionLedgerError("action receipt policy binding or decision is invalid")
     if clean["reason"] not in {"profile_allow", "capability_lease_allow"}:
@@ -1093,6 +1201,10 @@ def _append_intent(context: ActionLedgerContext, action_id: str, metadata: Dict[
                 "session_id": metadata_clean["session_id"],
                 "server_id": metadata_clean["server_id"],
                 "transport": metadata_clean["transport"],
+                "credential_provider_id": metadata_clean["credential_provider_id"],
+                "credential_audience": metadata_clean["credential_audience"],
+                "caller_subject_hmac_sha256": metadata_clean["caller_subject_hmac_sha256"],
+                "caller_client_id_hmac_sha256": metadata_clean["caller_client_id_hmac_sha256"],
                 "method": metadata_clean["method"],
                 "target_hmac_sha256": _hmac(context.key, "fvk.action.target.v1", metadata_clean["target"]),
                 "policy_sha256": metadata_clean["policy_sha256"],
@@ -1113,7 +1225,10 @@ def _append_intent(context: ActionLedgerContext, action_id: str, metadata: Dict[
             if (
                 existing is None
                 or existing.get("request_hmac_sha256") != request_hmac
-                or any(existing.get(field) != value for field, value in expected_metadata.items())
+                or any(
+                    existing.get(field, "mcp-stdio" if field == "transport" else None) != value
+                    for field, value in expected_metadata.items()
+                )
             ):
                 raise ActionLedgerError("action ID was already used for a different invocation or authorization context")
             if previous["outcome"] is not None:
@@ -1127,6 +1242,10 @@ def _append_intent(context: ActionLedgerContext, action_id: str, metadata: Dict[
             "session_id": metadata_clean["session_id"],
             "server_id": metadata_clean["server_id"],
             "transport": metadata_clean["transport"],
+            "credential_provider_id": metadata_clean["credential_provider_id"],
+            "credential_audience": metadata_clean["credential_audience"],
+            "caller_subject_hmac_sha256": metadata_clean["caller_subject_hmac_sha256"],
+            "caller_client_id_hmac_sha256": metadata_clean["caller_client_id_hmac_sha256"],
             "method": metadata_clean["method"],
             "target_hmac_sha256": _hmac(context.key, "fvk.action.target.v1", metadata_clean["target"]),
             "policy_sha256": metadata_clean["policy_sha256"],
@@ -1199,7 +1318,11 @@ def _append_outcome(context: ActionLedgerContext, action_id: str, outcome_class:
             "task_id": intent["task_id"],
             "session_id": intent["session_id"],
             "server_id": intent["server_id"],
-            "transport": intent["transport"],
+            "transport": intent.get("transport", "mcp-stdio"),
+            "credential_provider_id": intent.get("credential_provider_id"),
+            "credential_audience": intent.get("credential_audience"),
+            "caller_subject_hmac_sha256": intent.get("caller_subject_hmac_sha256"),
+            "caller_client_id_hmac_sha256": intent.get("caller_client_id_hmac_sha256"),
             "method": intent["method"],
             "target_hmac_sha256": intent["target_hmac_sha256"],
             "policy_sha256": intent["policy_sha256"],
@@ -1613,7 +1736,12 @@ def reconcile_action(store_dir: Path, project_root: Path, action_id: str, outcom
         body = {
             "phase": "outcome", "action_id": action_id,
             "principal": intent["principal"], "task_id": intent["task_id"], "session_id": intent["session_id"],
-            "server_id": intent["server_id"], "transport": intent["transport"], "method": intent["method"],
+            "server_id": intent["server_id"], "transport": intent.get("transport", "mcp-stdio"),
+            "credential_provider_id": intent.get("credential_provider_id"),
+            "credential_audience": intent.get("credential_audience"),
+            "caller_subject_hmac_sha256": intent.get("caller_subject_hmac_sha256"),
+            "caller_client_id_hmac_sha256": intent.get("caller_client_id_hmac_sha256"),
+            "method": intent["method"],
             "target_hmac_sha256": intent["target_hmac_sha256"], "policy_sha256": intent["policy_sha256"],
             "lease_id": intent["lease_id"], "lease_sha256": intent["lease_sha256"],
             "lease_expires_at": intent["lease_expires_at"],

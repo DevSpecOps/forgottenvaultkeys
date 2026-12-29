@@ -1,5 +1,5 @@
 """
-Comprehensive unit tests for ForgottenVaultKeys (fvk) v1.17.0.
+Comprehensive unit tests for ForgottenVaultKeys (fvk) v1.18.0.
 Dynamic test fixtures prevent false positives from external secret crawlers.
 """
 
@@ -47,7 +47,7 @@ class TestForgottenVaultKeysV2(unittest.TestCase):
         return fpath
 
     def test_public_exports_and_version(self) -> None:
-        self.assertEqual(fvk.__version__, "1.17.0")
+        self.assertEqual(fvk.__version__, "1.18.0")
         for sym in (
             "scan_directory",
             "analyze_blast_radius",
@@ -171,7 +171,7 @@ class TestForgottenVaultKeysV2(unittest.TestCase):
         self.assertEqual(len(first_run["results"]), 1)
         self.assertEqual(sarif["$schema"], "https://json.schemastore.org/sarif-2.1.0.json")
         self.assertEqual(sarif["version"], "2.1.0")
-        self.assertEqual(first_run["tool"]["driver"]["version"], "1.17.0")
+        self.assertEqual(first_run["tool"]["driver"]["version"], "1.18.0")
         self.assertEqual(first_run["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"], "cfg.py")
         self.assertNotIn("qwerty123", repr(findings))
         self.assertNotIn("qwerty123", sarif_f.read_text(encoding="utf-8"))

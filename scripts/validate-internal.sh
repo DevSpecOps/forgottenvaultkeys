@@ -61,7 +61,7 @@ wheel = Path(sys.argv[1])
 with ZipFile(wheel) as archive:
     metadata_name = next(name for name in archive.namelist() if name.endswith(".dist-info/METADATA"))
     metadata = Parser().parsestr(archive.read(metadata_name).decode("utf-8"))
-    assert metadata.get("Version") == "1.17.0", metadata.get("Version")
+    assert metadata.get("Version") == "1.18.0", metadata.get("Version")
     assert metadata.get("Requires-Python") == ">=3.9", metadata.get("Requires-Python")
     assert not metadata.get_all("Requires-Dist", []), metadata.get_all("Requires-Dist", [])
     assert "fvk/agent_adapter.py" in archive.namelist()
@@ -69,6 +69,9 @@ with ZipFile(wheel) as archive:
     assert "fvk/agent_policy.py" in archive.namelist()
     assert "fvk/mcp_proxy.py" in archive.namelist()
     assert "fvk/streamable_http.py" in archive.namelist()
+    assert "fvk/credentials.py" in archive.namelist()
+    assert "fvk/schemas/fvk.upstream-credential-request.v1.schema.json" in archive.namelist()
+    assert "fvk/schemas/fvk.upstream-credential.v1.schema.json" in archive.namelist()
     assert "fvk/policy_engine.py" in archive.namelist()
     assert "fvk/policy_tooling.py" in archive.namelist()
     assert "fvk/policy_store.py" in archive.namelist()
@@ -77,6 +80,7 @@ with ZipFile(wheel) as archive:
     assert "fvk/action_ledger.py" in archive.namelist()
     assert "fvk/tool_descriptors.py" in archive.namelist()
     assert "fvk/streamable_http.py" in archive.namelist()
+    assert "fvk/credentials.py" in archive.namelist()
     assert "fvk/schemas/fvk.tool-descriptor-store.v1.schema.json" in archive.namelist()
     assert "fvk/schemas/fvk.tool-descriptor-pins.v1.schema.json" in archive.namelist()
     assert "fvk/schemas/fvk.action-ledger-store.v1.schema.json" in archive.namelist()
@@ -131,7 +135,7 @@ for python_version in 3.9 3.13; do
   grep -q -- '--require-tool-descriptors' "$TMP_ROOT/mcp-proxy-help-$python_tag.txt"
   printf 'Installed-wheel CLI smoke (%s): mcp-http help\n' "$python_version"
   "$environment/bin/fvk" mcp-http --help > "$TMP_ROOT/mcp-http-help-$python_tag.txt"
-  for http_option in --trusted-policy-store --trusted-policy-sha256 --capability-store --capability-lease --capability-state-dir --approval-store --action-ledger-socket --tool-descriptor-store --bind --port --allowed-origin --allowed-host --allow-remote-bind --socket-timeout --max-workers --max-body-bytes; do
+  for http_option in --trusted-policy-store --trusted-policy-sha256 --capability-store --capability-lease --capability-state-dir --approval-store --action-ledger-socket --tool-descriptor-store --bind --port --allowed-origin --allowed-host --allow-remote-bind --socket-timeout --max-workers --max-body-bytes --tls-certfile --tls-keyfile --downstream-introspection-endpoint --downstream-issuer --downstream-authorization-server --downstream-resource-uri --downstream-introspection-client-id --downstream-introspection-client-secret-file --downstream-subject --downstream-allowed-client-id --downstream-required-scope --upstream-credential-provider --upstream-credential-provider-id --upstream-audience --upstream-required-scope --upstream-token-env --upstream-env; do
     grep -q -- "$http_option" "$TMP_ROOT/mcp-http-help-$python_tag.txt"
   done
   printf 'Installed-wheel CLI smoke (%s): tool-descriptor help\n' "$python_version"
@@ -205,7 +209,7 @@ from fvk.agent_guard import (
     verify_agent_audit_log,
 )
 
-assert fvk.__version__ == "1.17.0", fvk.__version__
+assert fvk.__version__ == "1.18.0", fvk.__version__
 from fvk.action_ledger import ActionLedgerClient, ActionLedgerError, verify_action_ledger
 assert ActionLedgerClient and ActionLedgerError and verify_action_ledger
 from fvk.streamable_http import StreamableHTTPConfig, StreamableHTTPError, serve_streamable_http
@@ -216,11 +220,25 @@ from fvk.tool_descriptors import (
 )
 from fvk.streamable_http import StreamableHTTPConfig, StreamableHTTPError, serve_streamable_http
 assert StreamableHTTPConfig and StreamableHTTPError and serve_streamable_http
+from fvk.credentials import (
+    CommandCredentialProvider, OAuthIntrospectionAuthenticator,
+    UpstreamCredentialRequest, protected_resource_metadata_uri,
+)
+assert CommandCredentialProvider and OAuthIntrospectionAuthenticator
+assert UpstreamCredentialRequest and protected_resource_metadata_uri
 assert ToolDescriptorError and initialize_tool_descriptor_store and pin_tool_descriptor
 assert review_tool_descriptor and revoke_tool_descriptor and tool_descriptor_digest
 assert verify_tool_descriptor_pin and verify_tool_descriptor_store
 assert StreamableHTTPConfig and StreamableHTTPError and serve_streamable_http
+from fvk.credentials import (
+    CommandCredentialProvider, OAuthIntrospectionAuthenticator,
+    UpstreamCredentialRequest, protected_resource_metadata_uri,
+)
+assert CommandCredentialProvider and OAuthIntrospectionAuthenticator
+assert UpstreamCredentialRequest and protected_resource_metadata_uri
 for schema_name in (
+    "fvk.upstream-credential-request.v1.schema.json",
+    "fvk.upstream-credential.v1.schema.json",
     "fvk.action-ledger-store.v1.schema.json",
     "fvk.action-receipt.v1.schema.json",
     "fvk.action-checkpoint.v1.schema.json",
@@ -446,7 +464,7 @@ with tempfile.TemporaryDirectory() as proxy_temp:
             "_meta": {
                 "io.modelcontextprotocol/protocolVersion": "2026-07-28",
                 "io.modelcontextprotocol/clientCapabilities": {},
-                "io.modelcontextprotocol/clientInfo": {"name": "FVK", "version": "1.17.0"},
+                "io.modelcontextprotocol/clientInfo": {"name": "FVK", "version": "1.18.0"},
             },
             "name": "read_file", "arguments": {"path": "README.md"},
         },
@@ -508,7 +526,7 @@ with tempfile.TemporaryDirectory() as mrtr_temp:
             "_meta": {
                 "io.modelcontextprotocol/protocolVersion": "2026-07-28",
                 "io.modelcontextprotocol/clientCapabilities": {},
-                "io.modelcontextprotocol/clientInfo": {"name": "FVK", "version": "1.17.0"},
+                "io.modelcontextprotocol/clientInfo": {"name": "FVK", "version": "1.18.0"},
             },
             "name": "read_file", "arguments": {},
             "inputResponses": {"elicitation-1": {"api_token": secret}},
@@ -550,7 +568,7 @@ with tempfile.TemporaryDirectory() as state_temp:
             "_meta": {
                 "io.modelcontextprotocol/protocolVersion": "2026-07-28",
                 "io.modelcontextprotocol/clientCapabilities": {},
-                "io.modelcontextprotocol/clientInfo": {"name": "FVK", "version": "1.17.0"},
+                "io.modelcontextprotocol/clientInfo": {"name": "FVK", "version": "1.18.0"},
             },
             "name": "read_file", "arguments": {}, "requestState": state,
         },
@@ -587,7 +605,7 @@ with tempfile.TemporaryDirectory() as content_temp:
     common_meta = {
         "io.modelcontextprotocol/protocolVersion": "2026-07-28",
         "io.modelcontextprotocol/clientCapabilities": {},
-        "io.modelcontextprotocol/clientInfo": {"name": "FVK-wheel-content-smoke", "version": "1.17.0"},
+        "io.modelcontextprotocol/clientInfo": {"name": "FVK-wheel-content-smoke", "version": "1.18.0"},
     }
     requests = [
         {"jsonrpc": "2.0", "id": 81, "method": "resources/read",

@@ -23,6 +23,7 @@
 - [Policy-as-Code Tooling](policy-as-code.md) — validate active configuration, test policy decisions and explain matched rules with versioned JSON contracts.
 - [MCP stdio proxy, capability leases and invocation-bound operator approval](mcp-proxy.md)
 - [Stateless MCP Streamable HTTP](streamable-http.md) — v1.17 POST ingress, request-scoped SSE, Origin/Host validation, pinned `Mcp-Param` bindings and capability-bound subscriptions.
+- [HTTP Security and Credential Providers](http-security-credentials.md) — v1.18 TLS, RFC 9728 metadata, RFC 7662 downstream OAuth introspection, separate audience-bound upstream credentials and credential-safe action receipt provenance.
 - [MCP Tool Descriptor Integrity](tool-descriptor-integrity.md) — v1.16 operator-reviewed canonical descriptors, live drift checks, re-pin and revocation.
 - [Operator Action Receipt Ledger](action-receipt-ledger.md) — v1.15 intent/outcome receipts, operator-owned socket sink, HMAC checkpoints, verification and unresolved-action reconciliation.
 - [Policy ledger lifecycle](policy-ledger-lifecycle.md)

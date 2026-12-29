@@ -14,7 +14,6 @@
     "gateway_uid",
     "agent_uid",
     "server_uid",
-    "transport",
     "phase",
     "action_id",
     "principal",
@@ -84,6 +83,25 @@
     },
     "transport": {
       "enum": ["mcp-stdio", "mcp-streamable-http"]
+    },
+    "credential_provider_id": {
+      "type": ["string", "null"],
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$"
+    },
+    "credential_audience": {
+      "type": ["string", "null"],
+      "format": "uri",
+      "maxLength": 2048,
+      "pattern": "^https://"
+    },
+    "caller_subject_hmac_sha256": {
+      "type": ["string", "null"],
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "caller_client_id_hmac_sha256": {
+      "type": ["string", "null"],
+      "pattern": "^[0-9a-f]{64}$"
     },
     "phase": {
       "enum": [

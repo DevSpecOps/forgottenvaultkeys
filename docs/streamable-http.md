@@ -1,4 +1,4 @@
-# Stateless MCP Streamable HTTP (v1.17)
+# Stateless MCP Streamable HTTP (v1.17–v1.18)
 
 ## Security model
 
@@ -6,7 +6,9 @@
 
 The listener verifies all operator-controlled trust anchors before binding its TCP socket: trusted policy/digest, capability store and lease, gateway runtime-state path, descriptor store identity/digests, and the action-receipt peer handshake. A failure prevents the listener from starting. Per-request stdio proxy startup repeats its own trust checks before spawning the upstream process.
 
-The default bind is numeric loopback (`127.0.0.1`). Loopback reduces network exposure but is **not client authentication**: any local process able to reach the socket can use the configured agent principal and lease. Run it only on a trusted single-user host or behind a separately protected local process boundary. A non-loopback bind requires the explicit `--allow-remote-bind` flag, a Host allowlist and an Origin allowlist. It emits a security warning. **This flag is not authentication and does not provide TLS.** Do not expose the listener directly to an untrusted network. A remote deployment requires an authenticated TLS ingress with audience-bound credentials; those controls are intentionally deferred to v1.18. `Origin` is a browser boundary, not proof of client identity. The endpoint rejects `Authorization`, `Proxy-Authorization` and `Cookie` headers rather than silently forwarding or accepting credentials that it cannot validate.
+The default bind is numeric loopback (`127.0.0.1`). Loopback reduces network exposure but is **not client authentication**: any local process able to reach the socket can use the configured agent principal and lease. Run it only on a trusted single-user host or behind a separately protected local process boundary. A local operator may configure downstream OAuth as an additional identity boundary, and/or an independent upstream credential provider.
+
+Whenever downstream OAuth is enabled, the protected-resource URI must use HTTPS and the listener must terminate TLS itself—even on loopback. Plain HTTP is permitted only for a loopback listener with downstream OAuth disabled. A non-loopback bind additionally requires the explicit `--allow-remote-bind` flag, listener TLS (`--tls-certfile`/`--tls-keyfile`), downstream OAuth resource authentication, an audience-bound upstream credential provider, an explicit Host allowlist and an explicit Origin allowlist. Plaintext remote mode, unauthenticated remote mode and token passthrough are rejected. `Origin` is a browser boundary, not proof of client identity. See [HTTP Security and Credential Providers](http-security-credentials.md) for the full OAuth/TLS/provider configuration and threat boundary.
 
 ## Start the gateway
 
@@ -40,18 +42,7 @@ fvk mcp-http \
 
 The upstream command follows `--`. Use one protected launcher configuration per configured server/lease identity. Do not copy the opaque lease handle into client-visible URLs, logs or browser code.
 
-Remote binding (for an authenticated TLS reverse proxy only):
-
-```bash
-fvk mcp-http ... \
-  --bind 10.20.0.15 --port 8765 \
-  --allow-remote-bind \
-  --allowed-host mcp-gateway.example.internal \
-  --allowed-origin https://approved-client.example \
-  -- python -m workspace_mcp_server
-```
-
-A firewall and reverse proxy must restrict network reachability and authenticate the caller. FVK does not treat an Origin/Host match as authentication and does not trust incoming bearer tokens at this milestone. Remote bind is an interim integration hook, not a supported production deployment topology in v1.17.
+Remote binding (v1.18) requires a complete TLS + downstream OAuth + upstream credential configuration. A full command with protected certificate/key, introspection client secret, allowlists and provider is in [HTTP Security and Credential Providers](http-security-credentials.md#authenticated-remote-listener). Do not use a TLS-terminating reverse proxy to expose a plaintext FVK remote listener; TLS must terminate at FVK itself in this milestone.
 
 ## HTTP and JSON-RPC contract
 
@@ -94,11 +85,15 @@ Long-lived SSE subscriptions keep the upstream stdio process alive while the HTT
 
 Action receipts for HTTP calls carry `transport = "mcp-streamable-http"`; stdio calls retain `mcp-stdio`. The transport value is covered by the immutable receipt HMAC/checkpoint chain and must match between intent and outcome. v1.15 receipts without an explicit transport field remain valid as stdio; no historical record is rewritten or backfilled. A subscription intent remains unresolved until the upstream sends its terminal response and the outcome checkpoint is committed, or the operator reconciles it after a disconnect/crash.
 
+## Authentication and credential handling
+
+v1.18 adds optional RFC 7662 downstream OAuth introspection and an independent command-backed upstream credential provider. Their trust boundaries, operator CLI flags, RFC 9728 metadata/WWW-Authenticate behavior, TLS key rules, JSON provider contract, audience/scope/expiry validation and receipt provenance are documented in [HTTP Security and Credential Providers](http-security-credentials.md). The incoming downstream bearer token is never copied into the provider request or upstream MCP process; the upstream token is supplied through one reserved child-only environment variable. HTTP child processes inherit only a minimal environment allowlist (extra variables require explicit `--upstream-env NAME`) and the token is not persisted.
+
 ## Explicit non-goals and limits
 
 - No GET/SSE streaming, server-initiated stream outside a POST, session IDs, session resumption, Last-Event-ID or SSE event replay.
 - No legacy 2025-11-25 protocol downgrade.
-- No arbitrary Authorization, Proxy-Authorization or Cookie forwarding/acceptance; no audience-bound remote credential provider yet.
-- No claim that an Origin or Host allowlist authenticates a caller.
+- No token query parameters, cookies, Proxy-Authorization or arbitrary token passthrough. Authorization is accepted only when the RFC 7662 downstream authenticator is configured.
+- No claim that an Origin or Host allowlist authenticates a caller; remote bind requires TLS and downstream OAuth independently.
 - No rollback guarantee after an upstream side effect; a lost response leaves an unresolved receipt.
 - Per-request isolated upstream process, not a persistent multiplexed upstream connection. This bounds state sharing but adds process startup overhead; benchmark it on the target deployment before sizing concurrency.

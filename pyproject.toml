@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "forgottenvaultkeys"
-version = "1.17.0"
+version = "1.18.0"
 description = "Zero-dependency secret scanning, policy-as-code tooling, trusted policy store, task-scoped capability leases, invocation-bound operator approval, transport-neutral agent policy engine and stateless MCP stdio/Streamable HTTP gateways for Python 3.9+"
 readme = "README.md"
 requires-python = ">=3.9"

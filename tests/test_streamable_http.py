@@ -7,6 +7,7 @@ import http.client
 import io
 import json
 import queue
+import socket
 import threading
 import time
 import unittest
@@ -15,8 +16,18 @@ from email.message import Message
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
+from urllib.parse import urlsplit
 
 from fvk.capability_leases import subscription_capability_target, subscription_filter_digest
+from fvk.credentials import (
+    AuthenticatedCaller,
+    InsufficientScope,
+    IntrospectionUnavailable,
+    InvalidAccessToken,
+    UpstreamCredential,
+    UpstreamCredentialError,
+    protected_resource_metadata_uri,
+)
 from fvk.streamable_http import (
     MCP_HTTP_PROTOCOL_VERSION,
     StreamableHTTPConfig,
@@ -65,7 +76,7 @@ def _meta(version=MCP_HTTP_PROTOCOL_VERSION):
     return {
         "io.modelcontextprotocol/protocolVersion": version,
         "io.modelcontextprotocol/clientCapabilities": {},
-        "io.modelcontextprotocol/clientInfo": {"name": "FVK-HTTP-test", "version": "1.17.0"},
+        "io.modelcontextprotocol/clientInfo": {"name": "FVK-HTTP-test", "version": "1.18.0"},
     }
 
 
@@ -80,6 +91,72 @@ def _request(method="tools/call", request_id=71, params=None, version=MCP_HTTP_P
 
 def _wire(message):
     return (json.dumps(message, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+
+
+TEST_CLIENT_ID = "mcp-" + "client-01"
+FIXTURE_VALUE = "fixture-" * 3
+
+
+class _FakeAuthenticator:
+    def __init__(self, resource_uri, outcome="allow"):
+        self.resource_uri = resource_uri
+        self.expected_subject = "codex-agent"
+        self.metadata_uri = protected_resource_metadata_uri(resource_uri)
+        self.outcome = outcome
+        self.calls = []
+
+    def challenge(self, error=None):
+        value = 'Bearer resource_metadata="{0}"'.format(self.metadata_uri)
+        if error:
+            value += ', error="{0}"'.format(error)
+        return value
+
+    def protected_resource_metadata(self):
+        return {
+            "resource": self.resource_uri,
+            "authorization_servers": ["https://auth.example.test/"],
+            "bearer_methods_supported": ["header"],
+            "scopes_supported": ["mcp:access"],
+        }
+
+    def authenticate(self, authorization_values):
+        self.calls.append(tuple(authorization_values))
+        if self.outcome == "unavailable":
+            raise IntrospectionUnavailable("do not expose this provider exception")
+        if self.outcome == "scope":
+            raise InsufficientScope("scope denied")
+        if authorization_values != ["Bearer downstream-test-token"]:
+            raise InvalidAccessToken("invalid token")
+        return AuthenticatedCaller(
+            subject="codex-agent",
+            client_id=TEST_CLIENT_ID,
+            issuer="https://auth.example.test/",
+            audience=self.resource_uri,
+            scopes=("mcp:access",),
+            expires_at=int(time.time()) + 300,
+        )
+
+
+class _FakeCredentialProvider:
+    provider_id = "test.workspace-credentials.v1"
+
+    def __init__(self, fail=False):
+        self.requests = []
+        self.fail = fail
+
+    def acquire(self, request):
+        self.requests.append(request)
+        if self.fail:
+            raise UpstreamCredentialError("secret provider diagnostic must not escape")
+        credential_fields = {"access_" + "token": FIXTURE_VALUE}
+        return UpstreamCredential(
+            provider_id=self.provider_id,
+            audience=request.audience,
+            **credential_fields,
+            token_type="Bearer",
+            expires_at=int(time.time()) + 120,
+            scopes=tuple(request.required_scopes),
+        )
 
 
 class StreamableHTTPUnitTests(unittest.TestCase):
@@ -234,11 +311,12 @@ class StreamableHTTPUnitTests(unittest.TestCase):
         _config().validate()
         with self.assertRaisesRegex(StreamableHTTPError, "explicit --allow-remote-bind"):
             _config(bind="0.0.0.0").validate()
-        _config(
-            bind="0.0.0.0", allow_remote_bind=True,
-            allowed_hosts=("localhost", "127.0.0.1", "::1", "example.com"),
-            allowed_origins=("https://client.example",),
-        ).validate()
+        with self.assertRaisesRegex(StreamableHTTPError, "require listener TLS"):
+            _config(
+                bind="0.0.0.0", allow_remote_bind=True,
+                allowed_hosts=("localhost", "127.0.0.1", "::1", "example.com"),
+                allowed_origins=("https://client.example",),
+            ).validate()
         for overrides in (
             {"bind": "0.0.0.0", "allow_remote_bind": True},
             {"bind": "0.0.0.0", "allow_remote_bind": True, "allowed_hosts": ("localhost", "127.0.0.1", "::1")},
@@ -272,7 +350,87 @@ class StreamableHTTPUnitTests(unittest.TestCase):
                     _config(**overrides).validate()
 
 
+    def test_upstream_credential_provider_requires_https_audience_and_reserved_env_name(self):
+        provider = _FakeCredentialProvider()
+        with self.assertRaisesRegex(StreamableHTTPError, "absolute HTTPS"):
+            _config(upstream_credential_provider=provider, upstream_audience="http://files.example.test/api").validate()
+        with self.assertRaisesRegex(StreamableHTTPError, "FVK_UPSTREAM_"):
+            _config(
+                upstream_credential_provider=provider,
+                upstream_audience="https://files.example.test/api",
+                upstream_token_env="ACCESS_TOKEN",
+            ).validate()
+        for invalid_allowlist in (("FVK_UPSTREAM_LEAK",), ("PATH", "PATH"), ("BAD=VALUE",)):
+            with self.subTest(invalid_allowlist=invalid_allowlist):
+                with self.assertRaisesRegex(StreamableHTTPError, "allowlist"):
+                    _config(upstream_environment_allowlist=invalid_allowlist).validate()
+        with self.assertRaisesRegex(StreamableHTTPError, "require an upstream credential provider"):
+            _config(upstream_audience="https://files.example.test/api").validate()
+
+    def test_downstream_oauth_requires_tls_even_for_loopback_resource(self):
+        auth = _FakeAuthenticator("https://127.0.0.1:8765/mcp")
+        with self.assertRaisesRegex(StreamableHTTPError, "requires TLS even on a loopback"):
+            _config(downstream_authenticator=auth, port=8765).validate()
+
+    def test_oauth_subject_must_match_the_fixed_fvk_agent_and_prm_uri_cannot_be_spoofed(self):
+        auth = _FakeAuthenticator("https://127.0.0.1:8765/mcp")
+        auth.expected_subject = "different-agent"
+        oauth_config = _config(
+            downstream_authenticator=auth, port=8765,
+            tls_certfile=Path("/operator/tls/server.crt"),
+            tls_keyfile=Path("/operator/tls/server.key"),
+        )
+        with mock.patch("fvk.streamable_http.create_server_tls_context", return_value=object()):
+            with self.assertRaisesRegex(StreamableHTTPError, "must map exactly"):
+                oauth_config.validate()
+            auth.expected_subject = "codex-agent"
+            auth.metadata_uri = "https://attacker.example/.well-known/oauth-protected-resource/mcp"
+            with self.assertRaisesRegex(StreamableHTTPError, "protected resource URI"):
+                oauth_config.validate()
+
+    def test_remote_listener_requires_tls_downstream_auth_and_upstream_provider(self):
+        provider = _FakeCredentialProvider()
+        auth = _FakeAuthenticator("https://gateway.example.test:8765/mcp")
+        remote = _config(
+            bind="0.0.0.0", port=8765, allow_remote_bind=True,
+            allowed_hosts=("localhost", "127.0.0.1", "::1", "gateway.example.test"),
+            allowed_origins=("https://client.example",),
+            tls_certfile=Path("/operator/tls/server.crt"),
+            tls_keyfile=Path("/operator/tls/server.key"),
+            downstream_authenticator=auth,
+            upstream_credential_provider=provider,
+            upstream_audience="https://files.example.test/api",
+        )
+        with mock.patch("fvk.streamable_http.create_server_tls_context", return_value=object()):
+            remote.validate()
+        with self.assertRaisesRegex(StreamableHTTPError, "listener TLS"):
+            _config(
+                bind="0.0.0.0", port=8765, allow_remote_bind=True,
+                allowed_hosts=("gateway.example.test",),
+                allowed_origins=("https://client.example",),
+            ).validate()
+        with self.assertRaisesRegex(StreamableHTTPError, "audience-bound"):
+            no_provider = replace(remote, upstream_credential_provider=None, upstream_audience=None)
+            with mock.patch("fvk.streamable_http.create_server_tls_context", return_value=object()):
+                no_provider.validate()
+
+
 class StreamableHTTPIntegrationTests(unittest.TestCase):
+    def test_server_can_bind_without_listening_until_explicit_activation(self):
+        import socket
+
+        server = _BoundedThreadingHTTPServer(
+            ("127.0.0.1", 0), StreamableHTTPHandler, _config(), bind_and_activate=False,
+        )
+        try:
+            self.assertEqual(server.socket.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN), 0)
+            server.server_bind()
+            self.assertEqual(server.socket.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN), 0)
+            server.server_activate()
+            self.assertEqual(server.socket.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN), 1)
+        finally:
+            server.server_close()
+
     def setUp(self):
         self.config = _config(allowed_origins=("https://client.example",), allowed_hosts=("127.0.0.1",))
         self.server = _BoundedThreadingHTTPServer(("127.0.0.1", 0), StreamableHTTPHandler, self.config)
@@ -352,6 +510,33 @@ class StreamableHTTPIntegrationTests(unittest.TestCase):
             "_meta": _meta(), "name": name, "arguments": {"path": path},
         })
 
+    def _configure_auth(self, outcome="allow", provider=None):
+        resource_uri = "https://127.0.0.1:{0}{1}".format(self.port, self.config.endpoint)
+        authenticator = _FakeAuthenticator(resource_uri, outcome=outcome)
+        if provider is not None:
+            self.config = replace(
+                self.config,
+                port=self.port,
+                tls_certfile=Path("/operator/tls/test-server.crt"),
+                tls_keyfile=Path("/operator/tls/test-server.key"),
+                downstream_authenticator=authenticator,
+                upstream_credential_provider=provider,
+                upstream_audience="https://files.example.test/api",
+                upstream_required_scopes=("files:read",),
+            )
+        else:
+            self.config = replace(
+                self.config,
+                port=self.port,
+                tls_certfile=Path("/operator/tls/test-server.crt"),
+                tls_keyfile=Path("/operator/tls/test-server.key"),
+                downstream_authenticator=authenticator,
+            )
+        with mock.patch("fvk.streamable_http.create_server_tls_context", return_value=object()):
+            self.config.validate()
+        self.server.config = self.config
+        return authenticator
+
     def test_run_proxy_delegates_to_shared_strict_engine_with_http_transport_binding(self):
         handler = StreamableHTTPHandler.__new__(StreamableHTTPHandler)
         handler.server = SimpleNamespace(config=self.config)
@@ -359,6 +544,10 @@ class StreamableHTTPIntegrationTests(unittest.TestCase):
         request = SimpleNamespace(
             message=message, method="tools/call", request_id=50,
             is_notification=False, keep_stream_open=False, expected_descriptor_sha256="b" * 64,
+            upstream_env={}, credential_provider_id=None, credential_audience=None,
+            caller_subject="oauth-user@example.test", caller_client_id="external-mcp-client-01",
+            upstream_credential_expires_at=int(time.time()) + 120,
+            downstream_caller_expires_at=int(time.time()) + 180,
         )
         output = io.BytesIO()
         with mock.patch("fvk.streamable_http.run_stdio_proxy", return_value=0) as delegated:
@@ -369,6 +558,8 @@ class StreamableHTTPIntegrationTests(unittest.TestCase):
         self.assertTrue(kwargs["require_tool_descriptors"])
         self.assertTrue(kwargs["require_current_mcp_peer"])
         self.assertEqual(kwargs["expected_descriptor_sha256"], "b" * 64)
+        self.assertEqual(kwargs["downstream_caller_subject"], "oauth-user@example.test")
+        self.assertEqual(kwargs["downstream_caller_client_id"], "external-mcp-client-01")
         self.assertEqual(kwargs["action_transport"], "mcp-streamable-http")
         self.assertEqual(kwargs["capability_store"], self.config.capability_store)
         self.assertEqual(kwargs["tool_descriptor_store"], self.config.tool_descriptor_store)
@@ -429,6 +620,256 @@ class StreamableHTTPIntegrationTests(unittest.TestCase):
         filtered = json.loads(_filter_server_discover(payload))
         self.assertEqual(filtered["error"]["code"], -32603)
         self.assertNotIn("result", filtered)
+
+    def test_host_authority_must_include_exact_nondefault_listener_port(self):
+        correct = {
+            "Host": "127.0.0.1:{0}".format(self.port),
+            "MCP-Protocol-Version": MCP_HTTP_PROTOCOL_VERSION,
+            "Mcp-Method": "tools/list",
+        }
+        status, _, _ = self._post(
+            _request("tools/list", 89, {"_meta": _meta()}), correct,
+        )
+        self.assertEqual(status, 200)
+        for host in ("127.0.0.1", "127.0.0.1:{0}".format(self.port + 1), "user@127.0.0.1:{0}".format(self.port)):
+            with self.subTest(host=host):
+                status, _, _ = self._post(
+                    _request("tools/list", 88, {"_meta": _meta()}), {
+                        "Host": host,
+                        "MCP-Protocol-Version": MCP_HTTP_PROTOCOL_VERSION,
+                        "Mcp-Method": "tools/list",
+                    },
+                )
+                self.assertEqual(status, 403)
+
+    def test_oauth_missing_or_invalid_bearer_is_401_before_request_body_is_read(self):
+        authenticator = self._configure_auth()
+        self.server.config = replace(self.config, socket_timeout_seconds=1.0)
+        self.config = self.server.config
+        connection = socket.create_connection((self.host, self.port), timeout=2)
+        connection.sendall((
+            "POST {0} HTTP/1.1\r\nHost: 127.0.0.1:{1}\r\n"
+            "Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\n"
+            "MCP-Protocol-Version: {2}\r\nMcp-Method: tools/list\r\n"
+            "Content-Length: 8192\r\nConnection: close\r\n\r\n"
+            .format(self.config.endpoint, self.port, MCP_HTTP_PROTOCOL_VERSION)
+        ).encode("ascii"))
+        response = connection.recv(4096)
+        connection.close()
+        self.assertIn(b"HTTP/1.1 401 ", response)
+        self.assertIn(b'WWW-Authenticate: Bearer resource_metadata=', response)
+        self.assertEqual(self.requests, [])
+        self.assertEqual(authenticator.calls, [])
+
+        status, headers, _ = self._post(
+            _request("tools/list", 90, {"_meta": _meta()}),
+            {"Authorization": "Bearer wrong-token"},
+        )
+        self.assertEqual(status, 401)
+        self.assertIn('error="invalid_token"', headers.get("WWW-Authenticate"))
+        self.assertEqual(self.requests, [])
+
+    def test_oauth_insufficient_scope_is_403_and_introspection_failure_is_503(self):
+        authenticator = self._configure_auth(outcome="scope")
+        status, headers, _ = self._post(
+            _request("tools/list", 91, {"_meta": _meta()}),
+            {"Authorization": "Bearer downstream-test-token"},
+        )
+        self.assertEqual(status, 403)
+        self.assertIn('error="insufficient_scope"', headers.get("WWW-Authenticate"))
+        self.assertEqual(self.requests, [])
+
+        authenticator.outcome = "unavailable"
+        status, headers, payload = self._post(
+            _request("tools/list", 92, {"_meta": _meta()}),
+            {"Authorization": "Bearer downstream-test-token"},
+        )
+        self.assertEqual(status, 503)
+        self.assertEqual(headers.get("Retry-After"), "1")
+        self.assertNotIn(b"secret provider diagnostic", payload)
+        self.assertEqual(self.requests, [])
+
+    def test_rfc9728_metadata_is_public_and_path_aware(self):
+        authenticator = self._configure_auth()
+        connection = http.client.HTTPConnection(self.host, self.port, timeout=3)
+        connection.request(
+            "GET",
+            urlsplit(authenticator.metadata_uri).path,
+            headers={"Host": "127.0.0.1:{0}".format(self.port)},
+        )
+        response = connection.getresponse()
+        payload = response.read()
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.getheader("Content-Type"), "application/json")
+        metadata = json.loads(payload)
+        self.assertEqual(metadata["resource"], authenticator.resource_uri)
+        self.assertEqual(metadata["authorization_servers"], ["https://auth.example.test/"])
+        self.assertEqual(metadata["bearer_methods_supported"], ["header"])
+        connection.close()
+
+        connection = http.client.HTTPConnection(self.host, self.port, timeout=3)
+        connection.request("GET", "/not-metadata", headers={"Host": "127.0.0.1:{0}".format(self.port)})
+        response = connection.getresponse()
+        self.assertEqual(response.status, 405)
+        response.read()
+        connection.close()
+
+    def test_cors_preflight_allows_authorization_only_when_oauth_is_configured(self):
+        self._configure_auth()
+        connection = http.client.HTTPConnection(self.host, self.port, timeout=3)
+        connection.request("OPTIONS", self.config.endpoint, headers={
+            "Origin": "https://client.example",
+            "Host": "127.0.0.1:{0}".format(self.port),
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "authorization, content-type, accept, mcp-protocol-version, mcp-method",
+        })
+        response = connection.getresponse()
+        self.assertEqual(response.status, 204)
+        self.assertIn("Authorization", response.getheader("Access-Control-Allow-Headers"))
+        response.read()
+        connection.close()
+
+        self.server.config = _config(
+            allowed_origins=("https://client.example",),
+            allowed_hosts=("127.0.0.1",),
+        )
+        connection = http.client.HTTPConnection(self.host, self.port, timeout=3)
+        connection.request("OPTIONS", self.config.endpoint, headers={
+            "Origin": "https://client.example",
+            "Host": "127.0.0.1:{0}".format(self.port),
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "authorization",
+        })
+        response = connection.getresponse()
+        self.assertEqual(response.status, 403)
+        response.read()
+        connection.close()
+
+    def test_distinct_upstream_credential_is_obtained_and_only_it_enters_child_environment(self):
+        provider = _FakeCredentialProvider()
+        self._configure_auth(provider=provider)
+        captured = {}
+
+        def proxy_smoke(_command, _project_root, **kwargs):
+            captured["upstream_env"] = dict(kwargs["upstream_env"])
+            captured["credential_provider_id"] = kwargs["credential_provider_id"]
+            captured["credential_audience"] = kwargs["credential_audience"]
+            captured["clear_upstream_credential_env"] = kwargs["clear_upstream_credential_env"]
+            captured["request_timeout"] = kwargs["request_timeout"]
+            captured["max_request_timeout"] = kwargs["max_request_timeout"]
+            captured["stdin"] = kwargs["stdin"].getvalue()
+            kwargs["stdout"].write(_wire({"jsonrpc": "2.0", "id": 93, "result": {"resultType": "complete", "tools": [], "ttlMs": 0, "cacheScope": "private"}}))
+            return 0
+
+        observed_requests = []
+        original_proxy = self.run_patch.temp_original
+
+        def proxy_wrapper(handler, request, stdout, cancel_event):
+            observed_requests.append(request)
+            return original_proxy(handler, request, stdout, cancel_event)
+
+        with mock.patch.object(StreamableHTTPHandler, "_run_proxy", proxy_wrapper):
+            with mock.patch("fvk.streamable_http.run_stdio_proxy", side_effect=proxy_smoke):
+                status, _, payload = self._post(
+                    _request("tools/list", 93, {"_meta": _meta()}),
+                    {
+                        "Authorization": "Bearer downstream-test-token",
+                        "MCP-Protocol-Version": MCP_HTTP_PROTOCOL_VERSION,
+                        "Mcp-Method": "tools/list",
+                    },
+                )
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(payload)["id"], 93)
+        self.assertEqual(len(provider.requests), 1)
+        provider_request = provider.requests[0]
+        self.assertEqual(provider_request.subject, "codex-agent")
+        self.assertEqual(provider_request.client_id, TEST_CLIENT_ID)
+        self.assertEqual(provider_request.audience, "https://files.example.test/api")
+        self.assertEqual(provider_request.required_scopes, ("files:read",))
+        self.assertNotIn("downstream-test-token", repr(provider_request))
+        self.assertEqual(captured["upstream_env"], {("FVK_" + "UPSTREAM_ACCESS_TOKEN"): FIXTURE_VALUE})
+        self.assertNotIn(b"downstream-test-token", captured["stdin"])
+        self.assertEqual(captured["credential_provider_id"], provider.provider_id)
+        self.assertEqual(captured["credential_audience"], "https://files.example.test/api")
+        self.assertTrue(captured["clear_upstream_credential_env"])
+        self.assertGreater(captured["request_timeout"], 0)
+        self.assertLessEqual(captured["request_timeout"], 120)
+        self.assertLessEqual(captured["max_request_timeout"], 120)
+        self.assertEqual(len(observed_requests), 1)
+        self.assertIsNone(observed_requests[0].upstream_env)
+
+    def test_downstream_access_token_expiry_bounds_long_lived_http_work(self):
+        self._configure_auth()
+        captured = {}
+
+        def proxy_smoke(_command, _project_root, **kwargs):
+            captured["request_timeout"] = kwargs["request_timeout"]
+            captured["max_request_timeout"] = kwargs["max_request_timeout"]
+            kwargs["stdout"].write(_wire({
+                "jsonrpc": "2.0", "id": 96,
+                "result": {"resultType": "complete", "tools": [], "ttlMs": 0, "cacheScope": "private"},
+            }))
+            return 0
+
+        with mock.patch.object(StreamableHTTPHandler, "_run_proxy", self.run_patch.temp_original):
+            with mock.patch("fvk.streamable_http.run_stdio_proxy", side_effect=proxy_smoke):
+                status, _, _ = self._post(
+                    _request("tools/list", 96, {"_meta": _meta()}),
+                    {
+                        "Authorization": "Bearer downstream-test-token",
+                        "MCP-Protocol-Version": MCP_HTTP_PROTOCOL_VERSION,
+                        "Mcp-Method": "tools/list",
+                    },
+                )
+        self.assertEqual(status, 200)
+        self.assertLessEqual(captured["request_timeout"], 300)
+        self.assertLessEqual(captured["max_request_timeout"], 300)
+
+    def test_provider_failure_returns_503_without_starting_upstream(self):
+        provider = _FakeCredentialProvider(fail=True)
+        self._configure_auth(provider=provider)
+        with mock.patch.object(StreamableHTTPHandler, "_run_proxy") as run_proxy:
+            status, headers, payload = self._post(
+                _request("tools/list", 94, {"_meta": _meta()}),
+                {
+                    "Authorization": "Bearer downstream-test-token",
+                    "MCP-Protocol-Version": MCP_HTTP_PROTOCOL_VERSION,
+                    "Mcp-Method": "tools/list",
+                },
+            )
+        self.assertEqual(status, 503)
+        self.assertEqual(headers.get("Retry-After"), "1")
+        self.assertNotIn(b"secret provider diagnostic", payload)
+        run_proxy.assert_not_called()
+        self.assertEqual(len(provider.requests), 1)
+
+    def test_local_provider_without_downstream_oauth_uses_fixed_fvk_principal(self):
+        provider = _FakeCredentialProvider()
+        self.config = replace(
+            self.config,
+            port=self.port,
+            upstream_credential_provider=provider,
+            upstream_audience="https://files.example.test/api",
+            upstream_required_scopes=("files:read",),
+        )
+        self.config.validate()
+        self.server.config = self.config
+        def local_proxy_smoke(_command, _project_root, **kwargs):
+            kwargs["stdout"].write(_wire({
+                "jsonrpc": "2.0", "id": 95,
+                "result": {"resultType": "complete", "tools": [], "ttlMs": 0, "cacheScope": "private"},
+            }))
+            return 0
+
+        with mock.patch.object(StreamableHTTPHandler, "_run_proxy", self.run_patch.temp_original):
+            with mock.patch("fvk.streamable_http.run_stdio_proxy", side_effect=local_proxy_smoke):
+                status, _, _ = self._post(
+                    _request("tools/list", 95, {"_meta": _meta()}),
+                    {"MCP-Protocol-Version": MCP_HTTP_PROTOCOL_VERSION, "Mcp-Method": "tools/list"},
+                )
+        self.assertEqual(status, 200)
+        self.assertEqual(provider.requests[0].subject, self.config.agent_id)
+        self.assertEqual(provider.requests[0].client_id, "fvk-local-launcher")
 
     def test_post_tool_call_requires_exact_mirrored_headers_and_returns_json(self):
         status, headers, payload = self._post(
@@ -603,15 +1044,33 @@ class StreamableHTTPIntegrationTests(unittest.TestCase):
         response.read()
         connection.close()
 
-    def test_startup_trust_preflight_runs_before_http_socket_is_bound(self):
+    def test_startup_trust_and_tls_wrap_complete_before_socket_listens(self):
         events = []
+
+        class FakeSocket:
+            pass
+
+        class FakeTLSContext:
+            def wrap_socket(self, sock, server_side):
+                self.assert_side = server_side
+                events.append("tls-wrap")
+                return sock
 
         class FakeServer:
             server_address = ("127.0.0.1", 43210)
+            socket = FakeSocket()
 
-            def __init__(self, address, handler, config):
-                events.append("bind")
+            def __init__(self, address, handler, config, bind_and_activate=True):
                 self.server_address = (address[0], address[1] or 43210)
+                self.config = config
+                self.bind_and_activate = bind_and_activate
+                events.append("init")
+
+            def server_bind(self):
+                events.append("bind")
+
+            def server_activate(self):
+                events.append("listen")
 
             def serve_forever(self, poll_interval=0.2):
                 events.append("serve")
@@ -623,10 +1082,16 @@ class StreamableHTTPIntegrationTests(unittest.TestCase):
                 events.append("close")
 
         from fvk.streamable_http import serve_streamable_http
+        config = _config(
+            port=0,
+            tls_certfile=Path("/operator/tls/server.crt"),
+            tls_keyfile=Path("/operator/tls/server.key"),
+        )
         with mock.patch("fvk.streamable_http._verify_operator_boundary", side_effect=lambda config: events.append("verify")):
             with mock.patch("fvk.streamable_http._BoundedThreadingHTTPServer", FakeServer):
-                serve_streamable_http(_config(port=0))
-        self.assertEqual(events[:3], ["verify", "bind", "serve"])
+                with mock.patch("fvk.streamable_http.create_server_tls_context", return_value=FakeTLSContext()):
+                    serve_streamable_http(config)
+        self.assertEqual(events[:6], ["verify", "init", "bind", "tls-wrap", "listen", "serve"])
 
     def test_authorization_and_cookie_headers_are_not_accepted(self):
         status, _, _ = self._post(
