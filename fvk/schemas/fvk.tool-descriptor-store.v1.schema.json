@@ -1,0 +1,104 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://forgottenvaultkeys.dev/schemas/fvk.tool-descriptor-store.v1.schema.json",
+  "title": "ForgottenVaultKeys MCP Tool Descriptor Store Manifest v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "schema_version",
+    "created_at",
+    "updated_at",
+    "owner_uid",
+    "owner_gid",
+    "gateway_uid",
+    "agent_uid",
+    "server_uid",
+    "server_id",
+    "policy_sha256",
+    "capability_manifest_sha256",
+    "pins_sha256"
+  ],
+  "properties": {
+    "schema": {
+      "const": "fvk.tool-descriptor-store.v1"
+    },
+    "schema_version": {
+      "const": 1
+    },
+    "created_at": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "updated_at": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "owner_uid": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "owner_gid": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "gateway_uid": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "agent_uid": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "server_uid": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "server_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "policy_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "capability_manifest_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "pins_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  },
+  "allOf": [
+    {
+      "not": {
+        "properties": {
+          "gateway_uid": {
+            "const": 0
+          }
+        }
+      }
+    },
+    {
+      "not": {
+        "properties": {
+          "agent_uid": {
+            "const": 0
+          }
+        }
+      }
+    },
+    {
+      "not": {
+        "properties": {
+          "server_uid": {
+            "const": 0
+          }
+        }
+      }
+    }
+  ]
+}

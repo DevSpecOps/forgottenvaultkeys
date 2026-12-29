@@ -1,0 +1,186 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://forgottenvaultkeys.dev/schemas/fvk.tool-descriptor-pins.v1.schema.json",
+  "title": "ForgottenVaultKeys MCP Tool Descriptor Pins v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "schema_version",
+    "server_id",
+    "policy_sha256",
+    "capability_manifest_sha256",
+    "pins",
+    "history"
+  ],
+  "properties": {
+    "schema": {
+      "const": "fvk.tool-descriptor-pins.v1"
+    },
+    "schema_version": {
+      "const": 1
+    },
+    "server_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "policy_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "capability_manifest_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "pins": {
+      "type": "object",
+      "maxProperties": 10000,
+      "propertyNames": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 128
+      },
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "status",
+          "descriptor",
+          "descriptor_sha256",
+          "reviewer_uid",
+          "reviewed_at",
+          "reason"
+        ],
+        "properties": {
+          "status": {
+            "enum": [
+              "pinned",
+              "revoked"
+            ]
+          },
+          "descriptor": {
+            "type": "object",
+            "required": [
+              "name",
+              "inputSchema"
+            ],
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "title": {
+                "type": "string"
+              },
+              "description": {
+                "type": "string"
+              },
+              "inputSchema": {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "const": "object"
+                  }
+                },
+                "required": [
+                  "type"
+                ]
+              },
+              "outputSchema": {
+                "type": "object"
+              },
+              "icons": {
+                "type": "array"
+              },
+              "annotations": {
+                "type": "object"
+              },
+              "_meta": {
+                "type": "object"
+              }
+            },
+            "additionalProperties": true
+          },
+          "descriptor_sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "reviewer_uid": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "reviewed_at": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          }
+        }
+      }
+    },
+    "history": {
+      "type": "array",
+      "maxItems": 20000,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "sequence",
+          "action",
+          "tool_name",
+          "descriptor_sha256",
+          "previous_descriptor_sha256",
+          "actor_uid",
+          "timestamp",
+          "reason"
+        ],
+        "properties": {
+          "sequence": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "action": {
+            "enum": [
+              "pin",
+              "revoke"
+            ]
+          },
+          "tool_name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "descriptor_sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "previous_descriptor_sha256": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "actor_uid": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "timestamp": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          }
+        }
+      }
+    }
+  }
+}

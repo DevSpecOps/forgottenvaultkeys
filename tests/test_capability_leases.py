@@ -1175,7 +1175,7 @@ class CapabilityLeaseStoreTests(unittest.TestCase):
         base_meta = {
             "io.modelcontextprotocol/protocolVersion": "2026-07-28",
             "io.modelcontextprotocol/clientCapabilities": {},
-            "io.modelcontextprotocol/clientInfo": {"name": "FVK-capability-test", "version": "1.15.0"},
+            "io.modelcontextprotocol/clientInfo": {"name": "FVK-capability-test", "version": "1.16.0"},
         }
         requests = [
             {"jsonrpc": "2.0", "id": 71, "method": "tools/call", "params": {"_meta": base_meta, "name": "read_file", "arguments": {"path": "/workspace/docs/readme.md"}}},
@@ -1252,7 +1252,7 @@ class CapabilityLeaseStoreTests(unittest.TestCase):
         base_meta = {
             "io.modelcontextprotocol/protocolVersion": "2026-07-28",
             "io.modelcontextprotocol/clientCapabilities": {},
-            "io.modelcontextprotocol/clientInfo": {"name": "FVK-action-receipt-test", "version": "1.15.0"},
+            "io.modelcontextprotocol/clientInfo": {"name": "FVK-action-receipt-test", "version": "1.16.0"},
         }
         request = {
             "jsonrpc": "2.0", "id": 81, "method": "tools/call",
@@ -1310,6 +1310,220 @@ class CapabilityLeaseStoreTests(unittest.TestCase):
         response = json.loads(output.getvalue().decode("utf-8").splitlines()[0])
         self.assertEqual(response["result"]["content"][0]["text"], "executed-result-secret")
 
+    def test_mcp_tool_descriptor_pin_is_checked_live_before_call_and_bound_to_receipt(self):
+        from fvk.mcp_proxy import run_stdio_proxy
+        from fvk.tool_descriptors import (
+            initialize_tool_descriptor_store,
+            pin_tool_descriptor,
+            tool_descriptor_digest,
+        )
+
+        issued = self._issue(_spec(self.agent_uid, max_uses=3))
+        runtime_uid = os.geteuid() + 3201 if os.geteuid() != 3201 else 3202
+        descriptor_parent = self.base / "operator-descriptor-parent"
+        descriptor_parent.mkdir(mode=0o2750)
+        descriptor_parent.chmod(0o2750)
+        descriptor_store = descriptor_parent / "tool-descriptors"
+        operator_gid = os.getegid()
+
+        def account_groups(uid):
+            return {operator_gid} if uid == runtime_uid else set()
+
+        descriptor_document = {
+            "name": "read_file",
+            "title": "Read file",
+            "description": "Read one document without modifying it.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"],
+                "additionalProperties": False,
+            },
+            "annotations": {"readOnlyHint": True, "destructiveHint": False},
+            "_meta": {"vendor.example/schema-version": "v1"},
+        }
+        with mock.patch("fvk.tool_descriptors._account_groups", side_effect=account_groups):
+            store_report = initialize_tool_descriptor_store(
+                descriptor_store, self.project, self.policy_store,
+                self.policy_report["policy_sha256"], self.capability_store,
+                runtime_uid, self.agent_uid, self.server_uid, "workspace-files",
+            )
+            pin_tool_descriptor(
+                descriptor_store, self.project, "workspace-files", descriptor_document,
+                "Reviewed and approved tool schema for the exam workspace",
+            )
+
+        upstream_trace = self.base / "descriptor-upstream-order.jsonl"
+        receipt_trace = self.base / "descriptor-receipt.jsonl"
+        marker = self.base / "descriptor-pinned-call.txt"
+
+        def run_one(observed_descriptor, request_id, marker_path, legacy=False):
+            unpinned_descriptor = {
+                "name": "list_files", "description": "List files in the workspace.",
+                "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+            }
+            upstream = "\n".join([
+                "import json,sys",
+                "descriptor = " + repr(observed_descriptor),
+                "unpinned_descriptor = " + repr(unpinned_descriptor),
+                "trace = " + repr(str(upstream_trace)),
+                "marker = " + repr(str(marker_path)),
+                "for line in sys.stdin:",
+                " m=json.loads(line); method=m.get('method')",
+                " with open(trace,'a') as f: f.write(method+chr(10))",
+                " if method == 'server/discover':",
+                "  result={'resultType':'complete','supportedVersions':['2026-07-28','2025-11-25'],'capabilities':{},'ttlMs':30000,'cacheScope':'private'}",
+                " elif method == 'initialize':",
+                "  result={'protocolVersion':'2025-11-25','capabilities':{},'serverInfo':{'name':'descriptor-test','version':'1.0'}}",
+                " elif method == 'tools/list':",
+                "  result={'resultType':'complete','tools':[descriptor,unpinned_descriptor],'ttlMs':30000,'cacheScope':'private'}",
+                " elif method == 'tools/call':",
+                "  open(marker,'a').write(m['params']['name']+chr(10))",
+                "  result={'resultType':'complete','content':[{'type':'text','text':'pinned-result'}],'isError':False}",
+                " else: result={'resultType':'complete'}",
+                " if m.get('id') is not None: print(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':result}),flush=True)",
+            ]) + "\n"
+            meta = {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {},
+                "io.modelcontextprotocol/clientInfo": {"name": "FVK-descriptor-pin-test", "version": "1.16.0"},
+            }
+            request = {
+                "jsonrpc": "2.0", "id": request_id, "method": "tools/call",
+                "params": {"name": "read_file", "arguments": {"path": "/workspace/docs/readme.md"}},
+            }
+            if legacy:
+                initialize_request = {
+                    "jsonrpc": "2.0", "id": request_id - 1, "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-11-25", "capabilities": {},
+                        "clientInfo": {"name": "legacy-descriptor-test", "version": "0.1"},
+                    },
+                }
+                wire = (
+                    json.dumps(initialize_request, separators=(",", ":")).encode("utf-8") + bytes([10])
+                    + json.dumps(request, separators=(",", ":")).encode("utf-8") + bytes([10])
+                )
+            else:
+                list_request = {"jsonrpc": "2.0", "id": request_id - 1, "method": "tools/list", "params": {"_meta": meta}}
+                request["params"]["_meta"] = meta
+                wire = (
+                    json.dumps(list_request, separators=(",", ":")).encode("utf-8") + bytes([10])
+                    + json.dumps(request, separators=(",", ":")).encode("utf-8") + bytes([10])
+                )
+            state_dir = self.base / ("descriptor-runtime-" + str(request_id))
+            state_dir.mkdir(mode=0o700)
+            os.chown(state_dir, runtime_uid, os.getegid())
+            state_dir.chmod(0o700)
+            output = io.BytesIO()
+            errors = io.StringIO()
+            input_stream = io.BytesIO(wire)
+            if legacy:
+                class DelayedLegacyInput(io.BytesIO):
+                    def __init__(self, value):
+                        super().__init__(value)
+                        self._read_count = 0
+
+                    def readline(self, *args, **kwargs):
+                        if self._read_count:
+                            time.sleep(0.2)
+                        result = super().readline(*args, **kwargs)
+                        self._read_count += 1
+                        return result
+                input_stream = DelayedLegacyInput(wire)
+
+            class FakeActionLedgerClient:
+                def __init__(self, *args, **kwargs):
+                    pass
+
+                def verify_peer(self):
+                    return None
+
+                def record_intent(self, action_id, metadata, request_payload):
+                    with receipt_trace.open("a", encoding="utf-8") as handle:
+                        handle.write(json.dumps({"event": "intent", "descriptor_sha256": metadata["descriptor_sha256"]}) + chr(10))
+                    return {"committed": True}
+
+                def record_outcome(self, action_id, outcome_class, response, latency_ms, error_category="none"):
+                    with receipt_trace.open("a", encoding="utf-8") as handle:
+                        handle.write(json.dumps({"event": "outcome", "outcome_class": outcome_class}) + chr(10))
+                    return {"committed": True}
+
+            with mock.patch.dict(os.environ, {
+                "FVK_DESCRIPTOR_UPSTREAM_TRACE": str(upstream_trace),
+                "FVK_DESCRIPTOR_MARKER": str(marker_path),
+            }):
+                with mock.patch("fvk.capability_leases.os.geteuid", return_value=runtime_uid):
+                    with mock.patch("fvk.capability_leases._assert_untrusted_uid_excluded_from_operator_groups"):
+                        with mock.patch("fvk.tool_descriptors._account_groups", side_effect=account_groups):
+                            with mock.patch("fvk.mcp_proxy.ActionLedgerClient", FakeActionLedgerClient):
+                                status = run_stdio_proxy(
+                                    [sys.executable, "-c", upstream], self.project,
+                                    agent_id="codex", session_id="session-001",
+                                    stdin=input_stream, stdout=output, stderr=errors,
+                                    trusted_policy_store=self.policy_store,
+                                    trusted_policy_sha256=self.policy_report["policy_sha256"],
+                                    require_trusted_policy=True,
+                                    capability_store=self.capability_store,
+                                    capability_lease_id=issued["lease_id"],
+                                    capability_state_dir=state_dir,
+                                    task_id="review-task", server_id="workspace-files",
+                                    agent_uid=self.agent_uid, server_uid=self.server_uid,
+                                    action_ledger_socket=self.base / "operator-action-ledger.sock",
+                                    tool_descriptor_store=descriptor_store,
+                                    require_tool_descriptors=True,
+                                )
+            return status, output.getvalue(), errors.getvalue()
+
+        status, output, errors = run_one(descriptor_document, 181, marker)
+        self.assertEqual(status, 0, errors)
+        self.assertEqual(marker.read_text(encoding="utf-8").splitlines(), ["read_file"])
+        event_names = upstream_trace.read_text(encoding="utf-8").splitlines()
+        self.assertLess(event_names.index("tools/list"), event_names.index("tools/call"))
+        receipt_events = [json.loads(line) for line in receipt_trace.read_text(encoding="utf-8").splitlines()]
+        intent = next(item for item in receipt_events if item["event"] == "intent")
+        self.assertEqual(intent["descriptor_sha256"], tool_descriptor_digest("workspace-files", descriptor_document))
+        responses = [json.loads(line) for line in output.decode("utf-8").splitlines()]
+        listing = next(item for item in responses if item["id"] == 180)
+        self.assertEqual([item["name"] for item in listing["result"]["tools"]], ["read_file"])
+        response = next(item for item in responses if item["id"] == 181)
+        self.assertEqual(response["result"]["content"][0]["text"], "pinned-result")
+
+        drifted = dict(descriptor_document)
+        drifted["description"] = "Changed behavior: this version may delete files."
+        drift_marker = self.base / "descriptor-drifted-call.txt"
+        before_intents = len([line for line in receipt_trace.read_text(encoding="utf-8").splitlines() if '"intent"' in line])
+        drift_status, drift_output, drift_errors = run_one(drifted, 182, drift_marker)
+        self.assertEqual(drift_status, 0, drift_errors)
+        self.assertFalse(drift_marker.exists(), "descriptor drift must block before upstream tools/call")
+        drift_responses = [json.loads(line) for line in drift_output.decode("utf-8").splitlines()]
+        drift_listing = next(item for item in drift_responses if item["id"] == 181)
+        self.assertEqual(drift_listing["result"]["tools"], [], "drifted and unpinned tools must be hidden from tools/list")
+        drift_response = next(item for item in drift_responses if item["id"] == 182)
+        self.assertTrue(drift_response["result"]["isError"])
+        self.assertIn("unpinned", drift_response["result"]["content"][0]["text"].lower())
+        after_intents = len([line for line in receipt_trace.read_text(encoding="utf-8").splitlines() if '"intent"' in line])
+        self.assertEqual(before_intents, after_intents, "a drifted descriptor must not create an action intent")
+
+        legacy_marker = self.base / "descriptor-legacy-call.txt"
+        upstream_events_before = len(upstream_trace.read_text(encoding="utf-8").splitlines())
+        legacy_status, legacy_output, legacy_errors = run_one(
+            descriptor_document, 184, legacy_marker, legacy=True,
+        )
+        self.assertEqual(legacy_status, 0, legacy_errors)
+        self.assertFalse(legacy_marker.exists(), "legacy MCP clients must be rejected before upstream tools/call")
+        legacy_methods = upstream_trace.read_text(encoding="utf-8").splitlines()[upstream_events_before:]
+        self.assertIn("initialize", legacy_methods)
+        self.assertNotIn("tools/list", legacy_methods)
+        self.assertNotIn("tools/call", legacy_methods)
+        legacy_responses = [json.loads(line) for line in legacy_output.decode("utf-8").splitlines()]
+        legacy_call_response = next(item for item in legacy_responses if item["id"] == 184)
+        self.assertTrue(legacy_call_response["result"]["isError"])
+        self.assertIn("2026-07-28", legacy_call_response["result"]["content"][0]["text"])
+        after_legacy_intents = len([line for line in receipt_trace.read_text(encoding="utf-8").splitlines() if '"intent"' in line])
+        self.assertEqual(after_intents, after_legacy_intents, "legacy clients must be rejected before action intent")
+        self.assertTrue(store_report["created"])
+
     def test_mcp_action_outcome_checkpoint_failure_withholds_upstream_result(self):
         from fvk.action_ledger import ActionLedgerError
         from fvk.mcp_proxy import run_stdio_proxy
@@ -1336,7 +1550,7 @@ class CapabilityLeaseStoreTests(unittest.TestCase):
         base_meta = {
             "io.modelcontextprotocol/protocolVersion": "2026-07-28",
             "io.modelcontextprotocol/clientCapabilities": {},
-            "io.modelcontextprotocol/clientInfo": {"name": "FVK-action-receipt-failure-test", "version": "1.15.0"},
+            "io.modelcontextprotocol/clientInfo": {"name": "FVK-action-receipt-failure-test", "version": "1.16.0"},
         }
         request = {"jsonrpc": "2.0", "id": 82, "method": "tools/call", "params": {"_meta": base_meta, "name": "read_file", "arguments": {"path": "/workspace/docs/readme.md"}}}
         wire = (json.dumps(request, separators=(",", ":")) + "\n").encode("utf-8")
@@ -1415,7 +1629,7 @@ class CapabilityLeaseStoreTests(unittest.TestCase):
         meta = {
             "io.modelcontextprotocol/protocolVersion": "2026-07-28",
             "io.modelcontextprotocol/clientCapabilities": {},
-            "io.modelcontextprotocol/clientInfo": {"name": "FVK-approval-test", "version": "1.15.0"},
+            "io.modelcontextprotocol/clientInfo": {"name": "FVK-approval-test", "version": "1.16.0"},
             "progress" + "T" + "oken": "request-only-correlation",
         }
         params = {
@@ -1567,7 +1781,7 @@ class CapabilityLeaseStoreTests(unittest.TestCase):
                         "_meta": {
                             "io.modelcontextprotocol/protocolVersion": "2026-07-28",
                             "io.modelcontextprotocol/clientCapabilities": {},
-                            "io.modelcontextprotocol/clientInfo": {"name": "FVK-approval-test", "version": "1.15.0"},
+                            "io.modelcontextprotocol/clientInfo": {"name": "FVK-approval-test", "version": "1.16.0"},
                         },
                         "name": "read_file",
                         "arguments": {"path": "/workspace/docs/approval-review.md"},

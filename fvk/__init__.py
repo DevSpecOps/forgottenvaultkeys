@@ -1,10 +1,10 @@
 """
-ForgottenVaultKeys (fvk) v1.15.0 — Zero-dependency secret scanner, AI-agent
+ForgottenVaultKeys (fvk) v1.16.0 — Zero-dependency secret scanner, AI-agent
 security adapter, Policy-as-Code tooling, immutable trusted policy store,
 transport-neutral agent policy engine, MCP stdio policy proxy, HMAC audit tooling, adaptive Markov
 false-positive suppressor, AST blast-radius analyzer and Merkle commit shield.
 """
-__version__ = "1.15.0"
+__version__ = "1.16.0"
 
 from fvk.action_ledger import (
     ActionLedgerClient,
@@ -95,6 +95,17 @@ from fvk.scanner import (
     scan_git_history,
     shannon_entropy,
 )
+from fvk.tool_descriptors import (
+    ToolDescriptorError,
+    initialize_tool_descriptor_store,
+    list_tool_descriptor_pins,
+    pin_tool_descriptor,
+    review_tool_descriptor,
+    revoke_tool_descriptor,
+    tool_descriptor_digest,
+    verify_tool_descriptor_pin,
+    verify_tool_descriptor_store,
+)
 
 __all__ = [
     "__version__",
@@ -104,6 +115,15 @@ __all__ = [
     "serve_action_ledger",
     "verify_action_ledger",
     "reconcile_action",
+    "ToolDescriptorError",
+    "initialize_tool_descriptor_store",
+    "list_tool_descriptor_pins",
+    "pin_tool_descriptor",
+    "review_tool_descriptor",
+    "revoke_tool_descriptor",
+    "tool_descriptor_digest",
+    "verify_tool_descriptor_pin",
+    "verify_tool_descriptor_store",
     "analyze_blast_radius",
     "AgentGuardAdapter",
     "AgentGuardBlockedError",

@@ -17,7 +17,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, BinaryIO, Dict, List, Optional, Tuple, cast
+from typing import Any, BinaryIO, Dict, List, Optional, Set, Tuple, cast
 
 from fvk.action_ledger import ActionLedgerClient, ActionLedgerError, capability_manifest_digest
 from fvk.agent_adapter import AgentGuardAdapter, AgentGuardBlockedError
@@ -33,6 +33,14 @@ from fvk.capability_leases import (
 from fvk.config import FVKConfigError, load_config
 from fvk.policy_engine import ProfilePolicyEngine
 from fvk.policy_store import PolicyStoreError, load_policy_store
+from fvk.tool_descriptors import (
+    TOOL_DESCRIPTOR_PROTOCOL_VERSION,
+    ToolDescriptorError,
+    list_tool_descriptor_pins,
+    tool_descriptor_digest,
+    verify_tool_descriptor_pin,
+    verify_tool_descriptor_store,
+)
 
 MAX_MCP_LINE_BYTES = 16 * 1024 * 1024
 CURRENT_MCP_VERSION = "2026-07-28"
@@ -739,6 +747,8 @@ def run_stdio_proxy(
     approval_store: Optional[Path] = None,
     approval_timeout_seconds: int = 120,
     action_ledger_socket: Optional[Path] = None,
+    tool_descriptor_store: Optional[Path] = None,
+    require_tool_descriptors: bool = False,
 ) -> int:
     """Run an upstream MCP stdio server and guard tool, resource and prompt boundaries."""
     input_stream = cast(BinaryIO, stdin if stdin is not None else getattr(sys.stdin, "buffer", sys.stdin))
@@ -796,6 +806,18 @@ def run_stdio_proxy(
     if action_ledger_socket is not None and not capability_requested:
         error_stream.write("[FVK MCP] --action-ledger-socket requires strict capability mode\n")
         return 2
+    if not isinstance(require_tool_descriptors, bool):
+        error_stream.write("[FVK MCP] --require-tool-descriptors must be a boolean flag\n")
+        return 2
+    if (tool_descriptor_store is not None or require_tool_descriptors) and not capability_requested:
+        error_stream.write("[FVK MCP] tool descriptor pins require strict capability mode\n")
+        return 2
+    if require_tool_descriptors and tool_descriptor_store is None:
+        error_stream.write("[FVK MCP] --require-tool-descriptors requires --tool-descriptor-store\n")
+        return 2
+    if tool_descriptor_store is not None and not require_tool_descriptors:
+        error_stream.write("[FVK MCP] --tool-descriptor-store requires --require-tool-descriptors\n")
+        return 2
     if isinstance(approval_timeout_seconds, bool) or not isinstance(approval_timeout_seconds, int) or not 1 <= approval_timeout_seconds <= 600:
         error_stream.write("[FVK MCP] approval timeout must be between 1 and 600 seconds\n")
         return 2
@@ -817,6 +839,7 @@ def run_stdio_proxy(
         trusted_config: Optional[Dict[str, Any]] = None
         capability_context: Optional[CapabilityLeaseContext] = None
         action_ledger_client: Optional[ActionLedgerClient] = None
+        descriptor_store_verified = False
         if trusted_policy_store is not None:
             trusted_config, trust_report = load_policy_store(
                 Path(trusted_policy_store), str(trusted_policy_sha256), root
@@ -858,6 +881,19 @@ def run_stdio_proxy(
             error_stream.write(
                 "[FVK MCP] capability lease verified; task/server bindings are active\n"
             )
+            if tool_descriptor_store is not None:
+                descriptor_report = verify_tool_descriptor_store(
+                    Path(tool_descriptor_store), root, capability_context.server_id,
+                    capability_context.policy_sha256,
+                    capability_manifest_digest(capability_context.store_dir),
+                    capability_context.gateway_uid, capability_context.agent_uid,
+                    capability_context.server_uid, capability_context.owner_uid,
+                    capability_context.owner_gid,
+                )
+                descriptor_store_verified = bool(descriptor_report.get("valid"))
+                if not descriptor_store_verified:
+                    raise ToolDescriptorError("operator tool descriptor pin store did not verify")
+                error_stream.write("[FVK MCP] operator tool descriptor pin store verified; live descriptor checks are required\n")
             if action_ledger_socket is not None:
                 action_ledger_client = ActionLedgerClient(
                     Path(action_ledger_socket),
@@ -922,6 +958,7 @@ def run_stdio_proxy(
             params: Dict[str, Any],
             policy_decision: Any,
             capability_report: Dict[str, Any],
+            descriptor_sha256: Optional[str] = None,
         ) -> Optional[str]:
             if action_ledger_client is None:
                 return None
@@ -946,7 +983,7 @@ def run_stdio_proxy(
                 "approval_id": capability_report.get("approval_id"),
                 "approver_uid": capability_report.get("approver_uid"),
                 "approved_at": capability_report.get("approved_at"),
-                "descriptor_sha256": None,
+                "descriptor_sha256": descriptor_sha256,
                 "decision": policy_decision.decision,
                 "reason": policy_decision.reason,
                 "matched_rule": policy_decision.matched_pattern,
@@ -1120,6 +1157,12 @@ def run_stdio_proxy(
                         log("unmatched upstream JSON-RPC response was suppressed")
                         continue
                     original_response = copy.deepcopy(message)
+                    if request.get("internal_descriptor_probe"):
+                        request["internal_response"] = original_response
+                        internal_event = request.get("internal_event")
+                        if isinstance(internal_event, threading.Event):
+                            internal_event.set()
+                        continue
                     if request.get("cancelled"):
                         if request.get("action_receipt_id") is not None:
                             cancelled_class = "late_after_timeout" if request.get("cancel_reason") == "timeout" else "late_after_cancel"
@@ -1338,6 +1381,32 @@ def run_stdio_proxy(
                                         if denied_targets:
                                             message["result"] = filtered_result
                                             changed = True
+                                    if method_name == "tools/list" and tool_descriptor_store is not None:
+                                        if capability_context is None:
+                                            raise ToolDescriptorError("tool descriptor store lost its strict capability context")
+                                        pins_report = list_tool_descriptor_pins(
+                                            Path(tool_descriptor_store), root, capability_context.server_id,
+                                            capability_context.policy_sha256,
+                                            capability_manifest_digest(capability_context.store_dir),
+                                            capability_context.gateway_uid, capability_context.agent_uid,
+                                            capability_context.server_uid, capability_context.owner_uid,
+                                            capability_context.owner_gid,
+                                        )
+                                        pinned_tools = []
+                                        for descriptor in message["result"].get("tools", []):
+                                            pin = pins_report["pins"].get(descriptor.get("name"))
+                                            if (
+                                                pin is not None and pin.get("status") == "pinned"
+                                                and pin.get("descriptor_sha256") == tool_descriptor_digest(capability_context.server_id, descriptor)
+                                            ):
+                                                pinned_tools.append(descriptor)
+                                            else:
+                                                log("unrecognized, revoked or drifted MCP tool was omitted from tools/list")
+                                        if len(pinned_tools) != len(message["result"].get("tools", [])):
+                                            filtered_tools = dict(message["result"])
+                                            filtered_tools["tools"] = pinned_tools
+                                            message["result"] = filtered_tools
+                                            changed = True
                                 except AgentGuardBlockedError:
                                     target = request.get("policy_target") or "mcp-method:" + str(request.get("method", "unknown"))
                                     try:
@@ -1350,6 +1419,20 @@ def run_stdio_proxy(
                                     message = _json_rpc_error(
                                         message["id"], -32001,
                                         "FVK blocked an unsafe MCP server response before release.",
+                                    )
+                                    changed = True
+                                except ToolDescriptorError:
+                                    target = request.get("policy_target") or "mcp-method:" + str(request.get("method", "unknown"))
+                                    try:
+                                        _record_policy_decision(
+                                            root, guard.agent_id, guard.session_id, selected_profile_name,
+                                            target, "deny", "res_error",
+                                        )
+                                    except AgentGuardError:
+                                        pass
+                                    message = _json_rpc_error(
+                                        message["id"], -32001,
+                                        "FVK could not verify the MCP tool descriptor catalogue; it was not released.",
                                     )
                                     changed = True
                                 except (AgentGuardError, MCPProxyError):
@@ -1616,7 +1699,7 @@ def run_stdio_proxy(
                 "_meta": {
                     _PROTOCOL_VERSION_KEY: CURRENT_MCP_VERSION,
                     "io.modelcontextprotocol/clientCapabilities": {},
-                    "io.modelcontextprotocol/clientInfo": {"name": "ForgottenVaultKeys", "version": "1.15.0"},
+                    "io.modelcontextprotocol/clientInfo": {"name": "ForgottenVaultKeys", "version": "1.16.0"},
                 },
             },
         }
@@ -1709,6 +1792,121 @@ def run_stdio_proxy(
 
     stdout_thread = threading.Thread(target=upstream_stdout_reader, name="fvk-mcp-upstream-stdout", daemon=True)
     stdout_thread.start()
+
+    def _probe_live_tool_descriptor(tool_name: str) -> Tuple[Dict[str, Any], str]:
+        """Fetch the current upstream tools/list before each invocation and verify its pin."""
+        if not descriptor_store_verified or tool_descriptor_store is None or capability_context is None:
+            raise ToolDescriptorError("operator descriptor pinning is not active")
+        if TOOL_DESCRIPTOR_PROTOCOL_VERSION not in upstream_versions:
+            raise ToolDescriptorError("upstream does not support the pinned MCP descriptor protocol version")
+        cursor: Optional[str] = None
+        seen_cursors = set()
+        found: Optional[Dict[str, Any]] = None
+        seen_names: Set[str] = set()
+        probe_deadline = time.monotonic() + min(float(request_timeout), 30.0)
+        for _page in range(100):
+            probe_id_value = "fvk-descriptor-probe-" + uuid.uuid4().hex
+            probe_key = _id_key(probe_id_value)
+            completed = threading.Event()
+            pending_record = {
+                "request_id": probe_id_value,
+                "method": "tools/list",
+                "started_at": time.monotonic(),
+                "last_progress_at": time.monotonic(),
+                "last_progress": None,
+                "last_progress_seen_at": None,
+                "cancelled": False,
+                "internal_descriptor_probe": True,
+                "internal_event": completed,
+                "internal_response": None,
+            }
+            with pending_lock:
+                if len(pending) >= MAX_PENDING_REQUESTS or probe_key in pending:
+                    raise ToolDescriptorError("gateway could not reserve an internal descriptor verification request")
+                pending[probe_key] = pending_record
+            metadata: Dict[str, Any] = {
+                "io.modelcontextprotocol/protocolVersion": TOOL_DESCRIPTOR_PROTOCOL_VERSION,
+                "io.modelcontextprotocol/clientCapabilities": {},
+                "io.modelcontextprotocol/clientInfo": {"name": "ForgottenVaultKeys", "version": "1.16.0"},
+            }
+            params: Dict[str, Any] = {"_meta": metadata}
+            if cursor is not None:
+                params["cursor"] = cursor
+            internal_request = {
+                "jsonrpc": "2.0", "id": probe_id_value, "method": "tools/list", "params": params,
+            }
+            try:
+                _write_process_input(upstream_stdin, _encode_message(internal_request))
+            except (BrokenPipeError, OSError, ValueError) as exc:
+                with pending_lock:
+                    pending.pop(probe_key, None)
+                raise ToolDescriptorError("upstream closed while FVK refreshed tool descriptors") from exc
+            remaining = probe_deadline - time.monotonic()
+            if remaining <= 0 or not completed.wait(remaining):
+                with pending_lock:
+                    pending.pop(probe_key, None)
+                cancellation = {
+                    "jsonrpc": "2.0",
+                    "method": "notifications/cancelled",
+                    "params": {"requestId": probe_id_value, "reason": "FVK descriptor refresh deadline"},
+                }
+                try:
+                    _write_process_input(upstream_stdin, _encode_message(cancellation))
+                except (BrokenPipeError, OSError, ValueError):
+                    pass
+                raise ToolDescriptorError("upstream tools/list descriptor refresh exceeded its total deadline")
+            response = pending_record.get("internal_response")
+            if not isinstance(response, dict) or response.get("id") != probe_id_value:
+                raise ToolDescriptorError("upstream returned no valid tools/list descriptor response")
+            if "error" in response:
+                raise ToolDescriptorError("upstream rejected the tools/list descriptor refresh")
+            result = response.get("result")
+            if (
+                not isinstance(result, dict) or result.get("resultType") != "complete"
+                or not isinstance(result.get("tools"), list)
+                or isinstance(result.get("ttlMs"), bool) or not isinstance(result.get("ttlMs"), int)
+                or result["ttlMs"] < 0 or result.get("cacheScope") not in {"public", "private"}
+            ):
+                raise ToolDescriptorError("upstream tools/list descriptor response is malformed")
+            try:
+                guard.enforce("mcp_response", _scan_result_payload(_mcp_result_inspection_view(result)))
+            except (AgentGuardBlockedError, AgentGuardError, MCPProxyError) as exc:
+                raise ToolDescriptorError("upstream tool descriptor catalogue failed response inspection") from exc
+            for descriptor in result["tools"]:
+                if len(seen_names) >= 10000:
+                    raise ToolDescriptorError("upstream tools/list exceeded the 10,000-tool catalogue bound")
+                if not isinstance(descriptor, dict) or not isinstance(descriptor.get("name"), str):
+                    raise ToolDescriptorError("upstream tools/list contains a malformed descriptor")
+                name = descriptor["name"]
+                if name in seen_names:
+                    raise ToolDescriptorError("upstream tools/list contains a duplicate tool name")
+                seen_names.add(name)
+                # Validate and canonicalize every descriptor returned by the server,
+                # not just the requested name, so malformed catalogue entries fail closed.
+                tool_descriptor_digest(capability_context.server_id, descriptor)
+                if name == tool_name:
+                    found = descriptor
+            next_cursor = result.get("nextCursor")
+            if next_cursor is None:
+                break
+            if not isinstance(next_cursor, str) or not next_cursor or len(next_cursor) > 8192 or next_cursor in seen_cursors:
+                raise ToolDescriptorError("upstream tools/list pagination cursor is invalid, oversized or repeated")
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
+        else:
+            raise ToolDescriptorError("upstream tools/list exceeded the 100-page descriptor bound")
+        if found is None:
+            raise ToolDescriptorError("requested tool is absent from the current upstream descriptor catalogue")
+        pin_report = verify_tool_descriptor_pin(
+            Path(tool_descriptor_store), root, capability_context.server_id, found,
+            capability_context.policy_sha256,
+            capability_manifest_digest(capability_context.store_dir),
+            capability_context.gateway_uid, capability_context.agent_uid,
+            capability_context.server_uid, capability_context.owner_uid,
+            capability_context.owner_gid,
+        )
+        return found, pin_report["descriptor_sha256"]
+
     reader_thread = threading.Thread(target=client_reader, name="fvk-mcp-client-reader", daemon=True)
     reader_thread.start()
 
@@ -2260,6 +2458,31 @@ def run_stdio_proxy(
                     )
                     continue
 
+                descriptor_sha256: Optional[str] = None
+                if require_tool_descriptors and legacy_peer:
+                    _write_all(
+                        output_stream,
+                        _encode_message(_tool_execution_error(
+                            request_id, False,
+                            "FVK descriptor pin enforcement requires MCP 2026-07-28 per-request metadata; legacy initialize clients are not supported.",
+                        )),
+                        output_lock,
+                    )
+                    continue
+                if require_tool_descriptors:
+                    try:
+                        _, descriptor_sha256 = _probe_live_tool_descriptor(tool_name)
+                    except ToolDescriptorError as exc:
+                        log("MCP tool invocation blocked by descriptor pin enforcement: {0}".format(str(exc)[:240]))
+                        _write_all(
+                            output_stream,
+                            _encode_message(_tool_execution_error(
+                                request_id, _request_is_modern(message, legacy_peer),
+                                "FVK blocked this tool call because its upstream descriptor is unpinned, revoked or has drifted. Operator review and re-pin are required.",
+                            )),
+                            output_lock,
+                        )
+                        continue
                 capability_allowed, capability_reservation_fd, capability_report = _authorize_capability(
                     method, tool_name, arguments, _approval_request_context(params)
                 )
@@ -2310,7 +2533,10 @@ def run_stdio_proxy(
                     capability_reservation_fd = None
                     raise MCPProxyError("Internal MCP request ID tracking error")
                 try:
-                    action_receipt_id = _record_action_intent(method, tool_name, params, tool_decision, capability_report)
+                    action_receipt_id = _record_action_intent(
+                        method, tool_name, params, tool_decision, capability_report,
+                        descriptor_sha256=descriptor_sha256,
+                    )
                 except ActionLedgerError:
                     _release_capability_reservation(capability_reservation_fd)
                     capability_reservation_fd = None

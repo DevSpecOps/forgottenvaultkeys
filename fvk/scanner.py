@@ -1,5 +1,5 @@
 """
-ForgottenVaultKeys (fvk) v1.15.0 — Zero-dependency secret scanner, ML bigram
+ForgottenVaultKeys (fvk) v1.16.0 — Zero-dependency secret scanner, ML bigram
 false-positive suppressor, AST blast-radius analyzer, runtime vault injector,
 and cryptographic commit shield.
 """
@@ -1259,6 +1259,145 @@ def main(argv: Optional[List[str]] = None) -> None:
             sys.exit(0 if report.get("valid") and report.get("unresolved_intents") == 0 else 1)
         sys.exit(0)
 
+    if subcmd == "tool-descriptor":
+        from fvk.tool_descriptors import (
+            ToolDescriptorError,
+            initialize_tool_descriptor_store,
+            list_tool_descriptor_pins,
+            load_tool_descriptor_file,
+            pin_tool_descriptor,
+            review_tool_descriptor,
+            revoke_tool_descriptor,
+            verify_tool_descriptor_store,
+        )
+
+        descriptor_parser = argparse.ArgumentParser(
+            prog="fvk tool-descriptor",
+            description="Provision and operate operator-reviewed canonical MCP tool descriptor pins.",
+        )
+        descriptor_commands = descriptor_parser.add_subparsers(dest="descriptor_command")
+
+        init_parser = descriptor_commands.add_parser(
+            "store-init", help="Create an operator-owned descriptor pin store bound to policy, lease registry and OS identities."
+        )
+        init_parser.add_argument("--store", required=True, type=Path)
+        init_parser.add_argument("--root", required=True, type=Path)
+        init_parser.add_argument("--trusted-policy-store", required=True, type=Path)
+        init_parser.add_argument("--trusted-policy-sha256", required=True)
+        init_parser.add_argument("--capability-store", required=True, type=Path)
+        init_parser.add_argument("--gateway-uid", required=True, type=int)
+        init_parser.add_argument("--agent-uid", required=True, type=int)
+        init_parser.add_argument("--server-uid", required=True, type=int)
+        init_parser.add_argument("--server-id", required=True)
+        init_parser.add_argument("--json", action="store_true")
+
+        pin_parser = descriptor_commands.add_parser(
+            "pin", help="Approve and pin the complete descriptor in an operator-reviewed snapshot."
+        )
+        pin_parser.add_argument("--store", required=True, type=Path)
+        pin_parser.add_argument("--root", required=True, type=Path)
+        pin_parser.add_argument("--server-id", required=True)
+        pin_parser.add_argument("--descriptor", required=True, type=Path, help="JSON file captured from trusted upstream tools/list")
+        pin_parser.add_argument("--reason", required=True, help="Operator review rationale, 1..512 printable characters")
+        pin_parser.add_argument("--json", action="store_true")
+
+        revoke_parser = descriptor_commands.add_parser(
+            "revoke", help="Immediately revoke a pinned tool; gateways fail closed on their next invocation."
+        )
+        revoke_parser.add_argument("--store", required=True, type=Path)
+        revoke_parser.add_argument("--root", required=True, type=Path)
+        revoke_parser.add_argument("--server-id", required=True)
+        revoke_parser.add_argument("--tool-name", required=True)
+        revoke_parser.add_argument("--reason", required=True)
+        revoke_parser.add_argument("--json", action="store_true")
+
+        review_parser = descriptor_commands.add_parser(
+            "review", help="Compare a newly captured descriptor with the active operator pin without mutating it."
+        )
+        review_parser.add_argument("--store", required=True, type=Path)
+        review_parser.add_argument("--root", required=True, type=Path)
+        review_parser.add_argument("--server-id", required=True)
+        review_parser.add_argument("--descriptor", required=True, type=Path)
+        review_parser.add_argument("--json", action="store_true")
+
+        list_parser = descriptor_commands.add_parser("list", help="List active/revoked pins and review history.")
+        list_parser.add_argument("--store", required=True, type=Path)
+        list_parser.add_argument("--root", required=True, type=Path)
+        list_parser.add_argument("--server-id", required=True)
+        list_parser.add_argument("--json", action="store_true")
+
+        verify_parser = descriptor_commands.add_parser("verify", help="Verify the complete store binding, pin registry and operator review history.")
+        verify_parser.add_argument("--store", required=True, type=Path)
+        verify_parser.add_argument("--root", required=True, type=Path)
+        verify_parser.add_argument("--server-id", required=True)
+        verify_parser.add_argument("--json", action="store_true")
+
+        descriptor_args = descriptor_parser.parse_args(arguments[1:])
+        if descriptor_args.descriptor_command is None:
+            descriptor_parser.error("choose a command: store-init, pin, revoke, review, list or verify")
+        try:
+            if descriptor_args.descriptor_command == "store-init":
+                report = initialize_tool_descriptor_store(
+                    descriptor_args.store, descriptor_args.root,
+                    descriptor_args.trusted_policy_store, descriptor_args.trusted_policy_sha256,
+                    descriptor_args.capability_store, descriptor_args.gateway_uid,
+                    descriptor_args.agent_uid, descriptor_args.server_uid, descriptor_args.server_id,
+                )
+            elif descriptor_args.descriptor_command == "pin":
+                descriptor = load_tool_descriptor_file(descriptor_args.descriptor)
+                report = pin_tool_descriptor(
+                    descriptor_args.store, descriptor_args.root, descriptor_args.server_id,
+                    descriptor, descriptor_args.reason,
+                )
+            elif descriptor_args.descriptor_command == "revoke":
+                report = revoke_tool_descriptor(
+                    descriptor_args.store, descriptor_args.root, descriptor_args.server_id,
+                    descriptor_args.tool_name, descriptor_args.reason,
+                )
+            elif descriptor_args.descriptor_command == "review":
+                descriptor = load_tool_descriptor_file(descriptor_args.descriptor)
+                report = review_tool_descriptor(
+                    descriptor_args.store, descriptor_args.root, descriptor_args.server_id, descriptor,
+                )
+            elif descriptor_args.descriptor_command == "list":
+                report = list_tool_descriptor_pins(
+                    descriptor_args.store, descriptor_args.root, descriptor_args.server_id,
+                )
+            else:
+                report = verify_tool_descriptor_store(
+                    descriptor_args.store, descriptor_args.root, descriptor_args.server_id,
+                )
+        except (ToolDescriptorError, OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
+            if getattr(descriptor_args, "json", False):
+                print(json.dumps({"schema": "fvk.tool-descriptor-report.v1", "valid": False, "error": str(exc)}, indent=2, sort_keys=True))
+            else:
+                print("[FVK TOOL DESCRIPTOR ERROR] {0}".format(exc), file=sys.stderr)
+            sys.exit(2)
+        if getattr(descriptor_args, "json", False):
+            print(json.dumps(report, indent=2, sort_keys=True))
+        else:
+            print("[FVK TOOL DESCRIPTOR] {0}".format(descriptor_args.descriptor_command))
+            if descriptor_args.descriptor_command == "list":
+                for name, entry in sorted(report["pins"].items()):
+                    print("  {0}: {1} {2}".format(name, entry["status"], entry["descriptor_sha256"]))
+                print("  operator review history entries: {0}".format(report["history_count"]))
+            else:
+                for key in (
+                    "store", "server_id", "policy_sha256", "capability_manifest_sha256",
+                    "gateway_uid", "agent_uid", "server_uid", "tool_name", "status",
+                    "descriptor_sha256", "previous_descriptor_sha256", "matches_pin",
+                    "active_pins", "revoked_tools", "history_count",
+                ):
+                    if key in report:
+                        print("  {0}: {1}".format(key, report[key]))
+                if report.get("message"):
+                    print("  {0}".format(report["message"]))
+        if descriptor_args.descriptor_command == "verify":
+            sys.exit(0 if report.get("valid") else 1)
+        if descriptor_args.descriptor_command == "review":
+            sys.exit(0 if report.get("matches_pin") else 1)
+        sys.exit(0)
+
     if subcmd == "mcp-proxy":
         from fvk.mcp_proxy import (
             DEFAULT_MCP_MAX_REQUEST_TIMEOUT_SECONDS,
@@ -1296,6 +1435,8 @@ def main(argv: Optional[List[str]] = None) -> None:
         proxy_parser.add_argument("--approval-store", type=Path, help="Operator-owned invocation approval inbox for approval=required leases")
         proxy_parser.add_argument("--approval-timeout", type=int, default=120, help="Maximum operator approval wait in seconds (1..600; default: 120)")
         proxy_parser.add_argument("--action-ledger-socket", type=Path, help="Required operator-owned receipt socket for durable pre-call intent and pre-release outcome checkpoints")
+        proxy_parser.add_argument("--tool-descriptor-store", type=Path, help="Operator-owned canonical MCP tool descriptor pin store")
+        proxy_parser.add_argument("--require-tool-descriptors", action="store_true", help="Fail closed unless every tools/call descriptor is freshly fetched and matches an active operator pin")
         proxy_parser.add_argument("--shutdown-timeout", type=float, default=5.0)
         proxy_parser.add_argument(
             "--request-timeout", type=float, default=DEFAULT_MCP_REQUEST_TIMEOUT_SECONDS,
@@ -1335,6 +1476,8 @@ def main(argv: Optional[List[str]] = None) -> None:
                 approval_store=proxy_args.approval_store,
                 approval_timeout_seconds=proxy_args.approval_timeout,
                 action_ledger_socket=proxy_args.action_ledger_socket,
+                tool_descriptor_store=proxy_args.tool_descriptor_store,
+                require_tool_descriptors=proxy_args.require_tool_descriptors,
             )
         )
 
