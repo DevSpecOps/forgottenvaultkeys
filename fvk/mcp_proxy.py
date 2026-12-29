@@ -8,6 +8,7 @@ import copy
 import hashlib
 import json
 import math
+import os
 import queue
 import re
 
@@ -79,6 +80,13 @@ MCP_CONTENT_RESPONSE_METHODS = frozenset({
     "completion/complete",
     "subscriptions/listen",
 })
+_FVK_UPSTREAM_ENV_RE = re.compile(r"^FVK_UPSTREAM_[A-Z0-9_]{1,48}$")
+_FVK_UPSTREAM_TOKEN_RE = re.compile(r"^[A-Za-z0-9._~+/-]+=*$")
+_UPSTREAM_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
+DEFAULT_UPSTREAM_ENV_ALLOWLIST = (
+    "PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR",
+)
+
 
 
 class MCPProxyError(RuntimeError):
@@ -813,6 +821,56 @@ def _write_all(stream: BinaryIO, payload: bytes, lock: threading.Lock) -> None:
             flush()
 
 
+def _build_upstream_child_environment(
+    upstream_env: Mapping[str, str],
+    clear_upstream_credential_env: bool,
+    parent_environment: Optional[Mapping[str, str]] = None,
+    clean_upstream_environment: bool = False,
+    upstream_env_allowlist: Sequence[str] = (),
+) -> Optional[Dict[str, str]]:
+    """Build a child-only environment, optionally from an explicit HTTP allowlist."""
+    if not clear_upstream_credential_env:
+        if upstream_env or clean_upstream_environment or upstream_env_allowlist:
+            raise MCPProxyError("upstream credential isolation requires explicit HTTP environment mode")
+        return None
+    if upstream_env_allowlist and not clean_upstream_environment:
+        raise MCPProxyError("upstream environment allowlist requires clean child environment mode")
+    seen_names: Set[str] = set()
+    for name in upstream_env_allowlist:
+        if (
+            not isinstance(name, str)
+            or _UPSTREAM_ENV_NAME_RE.fullmatch(name) is None
+            or name.upper().startswith("FVK_UPSTREAM_")
+            or name.upper() in seen_names
+        ):
+            raise MCPProxyError("upstream environment allowlist contains an invalid or duplicate variable name")
+        seen_names.add(name.upper())
+    parent = os.environ if parent_environment is None else parent_environment
+    if clean_upstream_environment:
+        result = {name: parent[name] for name in upstream_env_allowlist if name in parent}
+    else:
+        result = dict(parent)
+    for name in tuple(result):
+        if name.upper().startswith("FVK_UPSTREAM_"):
+            result.pop(name, None)
+    result.update(upstream_env)
+    return result
+
+
+def _contains_upstream_credential(payload: bytes, credential_values: Sequence[bytes]) -> bool:
+    return any(secret and secret in payload for secret in credential_values)
+
+
+def _redact_upstream_credentials(text: str, credential_values: Sequence[bytes]) -> str:
+    for secret in sorted(credential_values, key=len, reverse=True):
+        try:
+            value = secret.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        text = text.replace(value, "[REDACTED_UPSTREAM_CREDENTIAL]")
+    return text
+
+
 def _write_process_input(stream: BinaryIO, payload: bytes) -> None:
     """Handle partial writes from unbuffered subprocess stdin."""
     view = memoryview(payload)
@@ -856,6 +914,14 @@ def run_stdio_proxy(
     action_transport: str = "mcp-stdio",
     require_current_mcp_peer: bool = False,
     expected_descriptor_sha256: Optional[str] = None,
+    upstream_env: Optional[Mapping[str, str]] = None,
+    clear_upstream_credential_env: bool = False,
+    credential_provider_id: Optional[str] = None,
+    credential_audience: Optional[str] = None,
+    downstream_caller_subject: Optional[str] = None,
+    downstream_caller_client_id: Optional[str] = None,
+    clean_upstream_environment: bool = False,
+    upstream_env_allowlist: Sequence[str] = (),
 ) -> int:
     """Run an upstream MCP stdio server and guard tool, resource and prompt boundaries."""
     input_stream = cast(BinaryIO, stdin if stdin is not None else getattr(sys.stdin, "buffer", sys.stdin))
@@ -884,6 +950,91 @@ def run_stdio_proxy(
     if not isinstance(action_transport, str) or action_transport not in {"mcp-stdio", "mcp-streamable-http"}:
         error_stream.write("[FVK MCP] unsupported action receipt transport\n")
         return 2
+    if not isinstance(clear_upstream_credential_env, bool):
+        error_stream.write("[FVK MCP] clear_upstream_credential_env must be a boolean\n")
+        return 2
+    if not isinstance(clean_upstream_environment, bool):
+        error_stream.write("[FVK MCP] clean_upstream_environment must be a boolean\n")
+        return 2
+    if isinstance(upstream_env_allowlist, (str, bytes)) or not isinstance(upstream_env_allowlist, Sequence) or len(upstream_env_allowlist) > 128:
+        error_stream.write("[FVK MCP] upstream_env_allowlist must be a bounded sequence of variable names\n")
+        return 2
+    clean_allowlist: List[str] = []
+    for name in upstream_env_allowlist:
+        if (
+            not isinstance(name, str)
+            or _UPSTREAM_ENV_NAME_RE.fullmatch(name) is None
+            or name.upper().startswith("FVK_UPSTREAM_")
+            or name in clean_allowlist
+        ):
+            error_stream.write("[FVK MCP] upstream environment allowlist contains an invalid or duplicate variable name\n")
+            return 2
+        clean_allowlist.append(name)
+    if clean_upstream_environment and not clear_upstream_credential_env:
+        error_stream.write("[FVK MCP] clean HTTP environment requires isolated credential environment mode\n")
+        return 2
+    if action_transport == "mcp-streamable-http" and not clean_upstream_environment:
+        error_stream.write("[FVK MCP] Streamable HTTP requires an isolated upstream child environment\n")
+        return 2
+    if clean_allowlist and not clean_upstream_environment:
+        error_stream.write("[FVK MCP] upstream environment allowlist requires clean child environment mode\n")
+        return 2
+    if upstream_env is not None and not isinstance(upstream_env, Mapping):
+        error_stream.write("[FVK MCP] upstream_env must be a mapping\n")
+        return 2
+    clean_upstream_env: Dict[str, str] = {}
+    if upstream_env:
+        if not clear_upstream_credential_env or len(upstream_env) != 1:
+            error_stream.write("[FVK MCP] HTTP upstream credential injection requires one isolated FVK environment variable\n")
+            return 2
+        for key, value in upstream_env.items():
+            if (
+                not isinstance(key, str) or _FVK_UPSTREAM_ENV_RE.fullmatch(key) is None
+                or not isinstance(value, str) or not value or len(value.encode("utf-8")) > 16 * 1024
+                or _FVK_UPSTREAM_TOKEN_RE.fullmatch(value) is None
+            ):
+                error_stream.write("[FVK MCP] upstream credential environment entry is invalid\n")
+                return 2
+            clean_upstream_env[key] = value
+    if bool(clean_upstream_env) != (credential_provider_id is not None and credential_audience is not None):
+        error_stream.write("[FVK MCP] an upstream token requires its provider identity and exact audience metadata\n")
+        return 2
+    if (credential_provider_id is None) != (credential_audience is None):
+        error_stream.write("[FVK MCP] upstream credential provider identity and audience must be supplied together\n")
+        return 2
+    if (downstream_caller_subject is None) != (downstream_caller_client_id is None):
+        error_stream.write("[FVK MCP] downstream caller subject and client identity must be supplied together\n")
+        return 2
+    if downstream_caller_subject is not None and (
+        not isinstance(downstream_caller_subject, str) or not downstream_caller_subject
+        or len(downstream_caller_subject) > 256 or any(ord(char) < 33 or ord(char) == 127 for char in downstream_caller_subject)
+        or not isinstance(downstream_caller_client_id, str) or not downstream_caller_client_id
+        or len(downstream_caller_client_id) > 256 or any(ord(char) < 33 or ord(char) == 127 for char in downstream_caller_client_id)
+    ):
+        error_stream.write("[FVK MCP] downstream caller identity metadata is invalid\n")
+        return 2
+    if credential_provider_id is not None:
+        if (
+            not isinstance(credential_provider_id, str)
+            or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}", credential_provider_id) is None
+            or not isinstance(credential_audience, str)
+            or len(credential_audience) > 2048
+            or any(ord(char) < 33 or ord(char) == 127 for char in credential_audience)
+        ):
+            error_stream.write("[FVK MCP] upstream credential provider metadata is invalid\n")
+            return 2
+        try:
+            parsed_audience = urlsplit(credential_audience)
+            _ = parsed_audience.port
+            if (
+                parsed_audience.scheme.lower() != "https" or not parsed_audience.hostname
+                or parsed_audience.username is not None or parsed_audience.password is not None
+                or parsed_audience.query or parsed_audience.fragment
+            ):
+                raise ValueError("unsafe audience")
+        except ValueError:
+            error_stream.write("[FVK MCP] upstream credential audience must be an absolute HTTPS URI\n")
+            return 2
     if cancel_event is not None and not isinstance(cancel_event, threading.Event):
         error_stream.write("[FVK MCP] cancel_event must be a threading.Event\n")
         return 2
@@ -1105,6 +1256,10 @@ def run_stdio_proxy(
                 "session_id": capability_context.session_id,
                 "server_id": capability_context.server_id,
                 "transport": action_transport,
+                "credential_provider_id": credential_provider_id,
+                "credential_audience": credential_audience,
+                "caller_subject": downstream_caller_subject,
+                "caller_client_id": downstream_caller_client_id,
                 "method": method_name,
                 "target": target_name,
                 "policy_sha256": capability_context.policy_sha256,
@@ -1153,17 +1308,30 @@ def run_stdio_proxy(
         error_stream.write("[FVK MCP] startup refused: {0}\n".format(str(exc)))
         return 2
 
+    child_environment: Optional[Dict[str, str]] = None
+    credential_values = tuple(value.encode("utf-8") for value in clean_upstream_env.values())
     try:
+        child_environment = _build_upstream_child_environment(
+            clean_upstream_env,
+            clear_upstream_credential_env,
+            clean_upstream_environment=clean_upstream_environment,
+            upstream_env_allowlist=tuple(clean_allowlist),
+        )
         process = subprocess.Popen(
             list(command),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             bufsize=0,
+            env=child_environment,
             # The argv vector is passed unchanged; shell parsing/interpolation is never used.
             shell=False,  # nosec B603
         )
+        if child_environment is not None:
+            child_environment.clear()
     except (OSError, ValueError) as exc:
+        if child_environment is not None:
+            child_environment.clear()
         error_stream.write("[FVK MCP] upstream process could not be started ({0})\n".format(type(exc).__name__))
         return 127
 
@@ -1280,6 +1448,9 @@ def run_stdio_proxy(
                 if isinstance(raw, MCPProxyError):
                     raise raw
                 message = _parse_message(raw, "upstream")
+                if _contains_upstream_credential(raw, credential_values) and "id" not in message:
+                    log("upstream notification echoing a credential was suppressed")
+                    continue
                 request: Optional[Dict[str, Any]] = None
                 if message.get("id") == probe_id and "method" not in message:
                     # A discover response may arrive after the fallback timeout.
@@ -1295,6 +1466,7 @@ def run_stdio_proxy(
                         log("unmatched upstream JSON-RPC response was suppressed")
                         continue
                     original_response = copy.deepcopy(message)
+                    credential_echoed = _contains_upstream_credential(raw, credential_values)
                     if request.get("internal_descriptor_probe"):
                         request["internal_response"] = original_response
                         internal_event = request.get("internal_event")
@@ -1312,6 +1484,34 @@ def run_stdio_proxy(
                             except ActionLedgerError:
                                 log("late MCP action outcome could not be checkpointed; intent remains unresolved")
                         log("late upstream response for a cancelled request was suppressed")
+                        continue
+                    if credential_echoed:
+                        log("upstream response echoing an upstream credential was withheld")
+                        if request.get("tools_call"):
+                            safe_message = _tool_execution_error(
+                                message.get("id"), bool(request.get("modern")),
+                                "FVK withheld an upstream response that echoed an upstream credential.",
+                            )
+                        else:
+                            safe_message = _json_rpc_error(
+                                message.get("id"), -32001,
+                                "FVK withheld an upstream response that echoed an upstream credential.",
+                            )
+                        if request.get("action_receipt_id") is not None:
+                            try:
+                                _record_action_outcome(request, original_response, "suppressed", "response_blocked")
+                            except ActionLedgerError:
+                                if request.get("tools_call"):
+                                    safe_message = _tool_execution_error(
+                                        message.get("id"), bool(request.get("modern")),
+                                        "FVK could not durably commit the action outcome; result withheld and action may already have executed.",
+                                    )
+                                else:
+                                    safe_message = _json_rpc_error(
+                                        message.get("id"), -32001,
+                                        "FVK could not durably commit the action outcome; result withheld and action may already have executed.",
+                                    )
+                        _write_all(output_stream, _encode_message(safe_message), output_lock)
                         continue
                     if request is not None:
                         changed = False
@@ -1968,7 +2168,7 @@ def run_stdio_proxy(
                 "_meta": {
                     _PROTOCOL_VERSION_KEY: CURRENT_MCP_VERSION,
                     "io.modelcontextprotocol/clientCapabilities": {},
-                    "io.modelcontextprotocol/clientInfo": {"name": "ForgottenVaultKeys", "version": "1.17.0"},
+                    "io.modelcontextprotocol/clientInfo": {"name": "ForgottenVaultKeys", "version": "1.18.0"},
                 },
             },
         }
@@ -1982,6 +2182,8 @@ def run_stdio_proxy(
             raise MCPProxyError("MCP upstream exited before completing the server/discover probe")
         if isinstance(item, MCPProxyError):
             raise item
+        if any(secret and secret in item for secret in credential_values):
+            raise MCPProxyError("MCP upstream discovery response echoed an upstream credential; response suppressed")
         message = _parse_message(item, "upstream discovery")
         if message.get("id") != probe_id or "method" in message:
             raise MCPProxyError("MCP upstream sent an unexpected frame during server/discover")
@@ -2098,7 +2300,7 @@ def run_stdio_proxy(
             metadata: Dict[str, Any] = {
                 "io.modelcontextprotocol/protocolVersion": TOOL_DESCRIPTOR_PROTOCOL_VERSION,
                 "io.modelcontextprotocol/clientCapabilities": {},
-                "io.modelcontextprotocol/clientInfo": {"name": "ForgottenVaultKeys", "version": "1.17.0"},
+                "io.modelcontextprotocol/clientInfo": {"name": "ForgottenVaultKeys", "version": "1.18.0"},
             }
             params: Dict[str, Any] = {"_meta": metadata}
             if cursor is not None:
@@ -3067,7 +3269,7 @@ def run_stdio_proxy(
     elif stderr_state["chunks"]:
         raw_stderr = b"".join(stderr_state["chunks"])
         try:
-            text = raw_stderr.decode("utf-8")
+            text = _redact_upstream_credentials(raw_stderr.decode("utf-8"), credential_values)
             if text:
                 guard.enforce("command_output", text)
             if raw_stderr:
@@ -3078,6 +3280,10 @@ def run_stdio_proxy(
         except (UnicodeDecodeError, AgentGuardBlockedError, AgentGuardError):
             log("upstream stderr was suppressed by Agent Guard")
 
+    credential_values = ()
+    clean_upstream_env.clear()
+    if child_environment is not None:
+        child_environment.clear()
     return exit_status if exit_status else (process.returncode or 0)
 
 

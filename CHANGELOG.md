@@ -2,6 +2,26 @@
 
 All notable changes to ForgottenVaultKeys are documented here.
 
+## [1.18.0] — 2026-12-29
+
+### Added
+
+- Separate `OAuthIntrospectionAuthenticator` for downstream HTTP resource authentication using RFC 7662 over verified HTTPS, operator-owned private client-secret files, exact issuer/single audience/expiry/not-before/subject/client-ID allowlist and required-scope checks.
+- RFC 9728 path-aware Protected Resource Metadata endpoint and Bearer `WWW-Authenticate` challenges; generic 401/403/503 semantics, bounded introspection I/O, narrow CORS Authorization allowance and early auth before reading a POST body.
+- Independent `CommandCredentialProvider` invoked per HTTP request with a bounded JSON identity/audience/scope request and strict JSON credential grant response. Provider identity, exact HTTPS audience, Bearer token syntax, expiry and scope coverage are validated.
+- Listener TLS 1.2+ with protected private-key file checks. Non-loopback bind now requires TLS, downstream OAuth, upstream credential provider, explicit Host/Origin allowlists and explicit operator opt-in.
+- Child-only upstream token injection via one reserved `FVK_UPSTREAM_*` variable. The incoming HTTP bearer is never forwarded; inherited reserved variables are scrubbed, provider stdout is capped while read, provider stderr is discarded, upstream credential echoes are suppressed and matching stderr text is redacted.
+- Action receipts preserve credential provider ID and exact audience; downstream subject/client ID are recorded as purpose-separated keyed HMACs only. Raw OAuth identities and access tokens are not persisted. Historical receipt records without these optional fields remain verifiable.
+- Public credential/authentication API exports, CLI options and installed-wheel smoke coverage. Runtime dependencies remain empty.
+
+### Security and compatibility notes
+
+- FVK is an OAuth resource server, not an authorization server or token issuer. An external authorization server must issue the downstream token for exactly the configured FVK resource URI. A separate operator provider must obtain a distinct credential for the exact upstream audience; FVK does not assume one token is valid for both resources.
+- Tokens with multiple audiences, wrong issuer/subject/client ID, expired/not-yet-valid timestamps or insufficient scopes are rejected. Provider failures, wrong audience, expired/overlong grants, wrong scopes, malformed output and timeout fail closed before an upstream process is started.
+- Downstream bearer tokens are accepted only in the Authorization header when OAuth is explicitly configured. FVK does not accept credentials in URLs, cookies or Proxy-Authorization; no token passthrough, refresh-token storage, caching, JWT signing or JWT signature implementation is introduced.
+- Loopback remains available without OAuth for a trusted local single-user process boundary; it is not caller authentication. Non-loopback listener requires TLS at FVK itself, downstream OAuth resource authentication and an audience-bound upstream provider.
+- Python >=3.9, zero runtime dependencies. Version 1.18.0 is an internal milestone and is not individually tagged or published.
+
 ## [1.17.0] — 2026-12-29
 
 ### Added

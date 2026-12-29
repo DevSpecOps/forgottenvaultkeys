@@ -1,5 +1,5 @@
 """
-ForgottenVaultKeys (fvk) v1.17.0 — Zero-dependency secret scanner, ML bigram
+ForgottenVaultKeys (fvk) v1.18.0 — Zero-dependency secret scanner, ML bigram
 false-positive suppressor, AST blast-radius analyzer, runtime vault injector,
 and cryptographic commit shield.
 """
@@ -1439,7 +1439,26 @@ def main(argv: Optional[List[str]] = None) -> None:
         http_parser.add_argument("--max-" + "body-bytes", type=int, default=HTTP_BODY_LIMIT)
         http_parser.add_argument("--max-workers", type=int, default=16)
         http_parser.add_argument("--socket-timeout", type=float, default=30.0, help="HTTP read/write timeout in seconds (1..300)")
-        http_parser.add_argument("--allow-remote-bind", action="store_true", help="Explicitly permit a non-loopback bind; still requires an external authenticated TLS ingress")
+        http_parser.add_argument("--tls-certfile", type=Path, help="TLS server certificate chain PEM; required for non-loopback bind")
+        http_parser.add_argument("--tls-keyfile", type=Path, help="Private TLS server key PEM; owned by gateway identity and mode 0600")
+        http_parser.add_argument("--downstream-introspection-endpoint", help="HTTPS RFC 7662 token introspection endpoint")
+        http_parser.add_argument("--downstream-issuer", help="Exact OAuth access-token issuer URI")
+        http_parser.add_argument("--downstream-authorization-server", help="OAuth authorization server URI advertised in RFC 9728 metadata")
+        http_parser.add_argument("--downstream-resource-uri", help="Exact protected-resource URI, matching listener scheme/host/port/path")
+        http_parser.add_argument("--downstream-introspection-client-id", help="OAuth client ID used by FVK to authenticate to introspection")
+        http_parser.add_argument("--downstream-introspection-client-secret-file", type=Path, help="Operator-owned 0600 OAuth introspection client secret file")
+        http_parser.add_argument("--downstream-" + "subject", help="Exact OAuth subject mapped to this configured FVK principal")
+        http_parser.add_argument("--downstream-allowed-client-id", action="append", default=[], help="OAuth client_id allowlist entry; repeat for each accepted client")
+        http_parser.add_argument("--downstream-required-scope", action="append", default=[], help="Required incoming OAuth scope; repeatable")
+        http_parser.add_argument("--downstream-introspection-timeout", type=float, default=5.0, help="OAuth introspection HTTPS timeout (0.1..10 seconds)")
+        http_parser.add_argument("--upstream-credential-provider", type=Path, help="Absolute executable provider command; receives bounded JSON on stdin, no shell")
+        http_parser.add_argument("--upstream-credential-provider-id", help="Stable operator-assigned provider identity")
+        http_parser.add_argument("--upstream-credential-provider-timeout", type=float, default=5.0, help="Credential provider timeout (0.1..30 seconds)")
+        http_parser.add_argument("--upstream-audience", help="Exact HTTPS resource URI requested from the upstream credential provider")
+        http_parser.add_argument("--upstream-required-scope", action="append", default=[], help="Required upstream token scope; repeatable")
+        http_parser.add_argument("--upstream-token-env", default="FVK_UPSTREAM_ACCESS_TOKEN", help="The sole reserved child environment variable carrying the upstream token")
+        http_parser.add_argument("--upstream-env", action="append", default=None, help="Explicitly allow one parent environment variable into the isolated MCP child; repeat for each required setting")
+        http_parser.add_argument("--allow-remote-bind", action="store_true", help="Permit non-loopback bind only with TLS, OAuth resource auth, upstream provider and explicit Host/Origin allowlists")
         http_parser.add_argument("command", nargs=argparse.REMAINDER, help="Upstream MCP stdio server command after --")
         http_args = http_parser.parse_args(arguments[1:])
         command = list(http_args.command)
@@ -1448,6 +1467,49 @@ def main(argv: Optional[List[str]] = None) -> None:
         if not command:
             http_parser.error("an upstream stdio server command is required after --")
         try:
+            from fvk.credentials import (
+                CommandCredentialProvider,
+                CredentialError,
+                OAuthIntrospectionAuthenticator,
+            )
+            from fvk.mcp_proxy import DEFAULT_UPSTREAM_ENV_ALLOWLIST
+
+            downstream_values = (
+                http_args.downstream_introspection_endpoint,
+                http_args.downstream_issuer,
+                http_args.downstream_authorization_server,
+                http_args.downstream_resource_uri,
+                http_args.downstream_introspection_client_id,
+                http_args.downstream_introspection_client_secret_file,
+                http_args.downstream_subject,
+            )
+            downstream_authenticator = None
+            if any(value is not None for value in downstream_values) or http_args.downstream_allowed_client_id or http_args.downstream_required_scope:
+                if any(value is None for value in downstream_values) or not http_args.downstream_allowed_client_id:
+                    http_parser.error("downstream OAuth requires introspection endpoint, issuer, authorization server, resource URI, client ID, secret file, exact subject and at least one allowed client ID")
+                downstream_authenticator = OAuthIntrospectionAuthenticator(
+                    introspection_endpoint=http_args.downstream_introspection_endpoint,
+                    issuer=http_args.downstream_issuer,
+                    authorization_server=http_args.downstream_authorization_server,
+                    resource_uri=http_args.downstream_resource_uri,
+                    client_id=http_args.downstream_introspection_client_id,
+                    client_secret_file=http_args.downstream_introspection_client_secret_file,
+                    expected_subject=http_args.downstream_subject,
+                    allowed_client_ids=tuple(http_args.downstream_allowed_client_id),
+                    required_scopes=tuple(http_args.downstream_required_scope),
+                    timeout_seconds=http_args.downstream_introspection_timeout,
+                )
+
+            upstream_provider = None
+            if http_args.upstream_credential_provider is not None or http_args.upstream_credential_provider_id is not None or http_args.upstream_audience is not None or http_args.upstream_required_scope:
+                if http_args.upstream_credential_provider is None or not http_args.upstream_credential_provider_id or not http_args.upstream_audience:
+                    http_parser.error("upstream credentials require --upstream-credential-provider, --upstream-credential-provider-id and --upstream-audience")
+                upstream_provider = CommandCredentialProvider(
+                    (str(http_args.upstream_credential_provider),),
+                    http_args.upstream_credential_provider_id,
+                    timeout_seconds=http_args.upstream_credential_provider_timeout,
+                )
+
             http_config = StreamableHTTPConfig(
                 command=tuple(command), project_root=http_args.root, agent_id=http_args.agent,
                 profile_name=http_args.profile, session_id=http_args.session,
@@ -1466,9 +1528,20 @@ def main(argv: Optional[List[str]] = None) -> None:
                 shutdown_timeout=http_args.shutdown_timeout, max_body_bytes=http_args.max_body_bytes,
                 max_workers=http_args.max_workers, socket_timeout_seconds=http_args.socket_timeout,
                 allow_remote_bind=http_args.allow_remote_bind,
+                downstream_authenticator=downstream_authenticator,
+                upstream_credential_provider=upstream_provider,
+                upstream_audience=http_args.upstream_audience,
+                upstream_required_scopes=tuple(http_args.upstream_required_scope),
+                upstream_token_env=http_args.upstream_token_env,
+                upstream_environment_allowlist=(
+                    tuple(DEFAULT_UPSTREAM_ENV_ALLOWLIST) if http_args.upstream_env is None
+                    else tuple(dict.fromkeys(tuple(DEFAULT_UPSTREAM_ENV_ALLOWLIST) + tuple(http_args.upstream_env)))
+                ),
+                tls_certfile=http_args.tls_certfile,
+                tls_keyfile=http_args.tls_keyfile,
             )
             serve_streamable_http(http_config)
-        except (StreamableHTTPError, OSError, RuntimeError, ValueError, TypeError) as exc:
+        except (StreamableHTTPError, CredentialError, OSError, RuntimeError, ValueError, TypeError) as exc:
             print("[FVK MCP HTTP ERROR] {0}".format(exc), file=sys.stderr)
             sys.exit(2)
         sys.exit(0)

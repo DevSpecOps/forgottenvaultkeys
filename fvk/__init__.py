@@ -1,10 +1,10 @@
 """
-ForgottenVaultKeys (fvk) v1.17.0 — Zero-dependency secret scanner, AI-agent
+ForgottenVaultKeys (fvk) v1.18.0 — Zero-dependency secret scanner, AI-agent
 security adapter, Policy-as-Code tooling, immutable trusted policy store,
 transport-neutral agent policy engine, MCP stdio policy proxy, HMAC audit tooling, adaptive Markov
 false-positive suppressor, AST blast-radius analyzer and Merkle commit shield.
 """
-__version__ = "1.17.0"
+__version__ = "1.18.0"
 
 from fvk.action_ledger import (
     ActionLedgerClient,
@@ -72,6 +72,23 @@ from fvk.capability_leases import (
     subscription_filter_digest,
     verify_capability_lease,
 )
+from fvk.credentials import (
+    AuthenticatedCaller,
+    CommandCredentialProvider,
+    CredentialError,
+    DownstreamAuthenticationError,
+    DownstreamAuthenticator,
+    InsufficientScope,
+    IntrospectionUnavailable,
+    InvalidAccessToken,
+    OAuthIntrospectionAuthenticator,
+    UpstreamCredential,
+    UpstreamCredentialError,
+    UpstreamCredentialProvider,
+    UpstreamCredentialRequest,
+    create_server_tls_context,
+    protected_resource_metadata_uri,
+)
 from fvk.diff_scanner import scan_git_diff
 from fvk.explain import explain_finding, explain_why_not
 from fvk.git_shield import build_commit_trailer, verify_head_commit
@@ -131,6 +148,21 @@ __all__ = [
     "tool_descriptor_digest",
     "verify_tool_descriptor_pin",
     "verify_tool_descriptor_store",
+    "AuthenticatedCaller",
+    "CommandCredentialProvider",
+    "CredentialError",
+    "DownstreamAuthenticationError",
+    "DownstreamAuthenticator",
+    "InsufficientScope",
+    "IntrospectionUnavailable",
+    "InvalidAccessToken",
+    "OAuthIntrospectionAuthenticator",
+    "UpstreamCredential",
+    "UpstreamCredentialError",
+    "UpstreamCredentialRequest",
+    "UpstreamCredentialProvider",
+    "create_server_tls_context",
+    "protected_resource_metadata_uri",
     "StreamableHTTPConfig",
     "StreamableHTTPError",
     "serve_streamable_http",

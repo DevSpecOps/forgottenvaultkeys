@@ -343,6 +343,108 @@ class TestActionLedger(unittest.TestCase):
         self.assertEqual([item["transport"] for item in stdio_records], ["mcp-stdio", "mcp-stdio"])
         self.assertTrue(action_ledger.verify_action_ledger(self.store, self.root)["valid"])
 
+    def test_upstream_credential_provider_provenance_is_bound_to_intent_outcome_and_reconciliation(self):
+        action_id = "9" * 32
+        metadata = self._metadata()
+        metadata["transport"] = "mcp-streamable-http"
+        metadata["credential_provider_id"] = "fvk.workspace-credential-provider.v1"
+        metadata["credential_audience"] = "https://files.example.test/api"
+        self.client.record_intent(action_id, metadata, {"method": "tools/call", "params": {"name": "read_file"}})
+        self.client.record_outcome(action_id, "completed", {"result": {"ok": True}}, 2)
+        records = [json.loads(path.read_text(encoding="utf-8")) for path in sorted(self.records.glob("*.json"))]
+        pair = [record for record in records if record["action_id"] == action_id]
+        self.assertEqual([record["credential_provider_id"] for record in pair], [metadata["credential_provider_id"]] * 2)
+        self.assertEqual([record["credential_audience"] for record in pair], [metadata["credential_audience"]] * 2)
+        self.assertTrue(action_ledger.verify_action_ledger(self.store, self.root)["valid"])
+
+        rejected = dict(metadata)
+        rejected["transport"] = "mcp-stdio"
+        with self.assertRaisesRegex(action_ledger.ActionLedgerError, "requires Streamable HTTP"):
+            self.client.record_intent("3" * 32, rejected, {"method": "tools/call", "params": {}})
+        rejected = dict(metadata)
+        rejected["credential_audience"] = "http://files.example.test/api"
+        with self.assertRaises(action_ledger.ActionLedgerError):
+            self.client.record_intent("8" * 32, rejected, {"method": "tools/call", "params": {}})
+        rejected = dict(metadata)
+        rejected.pop("credential_provider_id")
+        with self.assertRaises(action_ledger.ActionLedgerError):
+            self.client.record_intent("7" * 32, rejected, {"method": "tools/call", "params": {}})
+
+    def test_authenticated_caller_identity_is_keyed_and_not_persisted_raw(self):
+        action_id = "5" * 32
+        metadata = self._metadata()
+        metadata["transport"] = "mcp-streamable-http"
+        metadata["caller_subject"] = "oauth-user@example.test"
+        metadata["caller_client_id"] = "external-mcp-client-01"
+        self.client.record_intent(action_id, metadata, {"method": "tools/call", "params": {"name": "read_file"}})
+        self.client.record_outcome(action_id, "completed", {"result": {"ok": True}}, 2)
+        records = [json.loads(path.read_text(encoding="utf-8")) for path in sorted(self.records.glob("*.json"))]
+        pair = [record for record in records if record["action_id"] == action_id]
+        self.assertEqual(len(pair), 2)
+        for record in pair:
+            self.assertRegex(record["caller_subject_hmac_sha256"], r"^[0-9a-f]{64}$")
+            self.assertRegex(record["caller_client_id_hmac_sha256"], r"^[0-9a-f]{64}$")
+            self.assertNotIn("caller_subject", record)
+            self.assertNotIn("caller_client_id", record)
+        serialized = b"".join(path.read_bytes() for path in self.records.glob("*.json"))
+        self.assertNotIn(b"oauth-user@example.test", serialized)
+        self.assertNotIn(b"external-mcp-client-01", serialized)
+        self.assertTrue(action_ledger.verify_action_ledger(self.store, self.root)["valid"])
+
+        changed = dict(metadata)
+        changed["caller_client_id"] = "other-external-client"
+        with self.assertRaises(action_ledger.ActionLedgerError):
+            self.client.record_intent(action_id, changed, {"method": "tools/call", "params": {"name": "read_file"}})
+
+    def test_historical_v115_receipts_without_transport_remain_valid_as_stdio(self):
+        action_id = "4" * 32
+        self.client.record_intent(action_id, self._metadata(), {"method": "tools/call", "params": {}})
+        self.client.record_outcome(action_id, "completed", {"result": {"ok": True}}, 1)
+
+        # Reconstruct the historical v1.15 field set and re-sign the two records
+        # as they were written at that milestone, with no v1.17 transport or
+        # v1.18 credential/caller-provenance extensions.
+        record_paths = sorted(self.records.glob("*.json"))
+        previous = "0" * 64
+        for path in record_paths:
+            record = json.loads(path.read_text(encoding="utf-8"))
+            for field in (
+                "transport", "credential_provider_id", "credential_audience",
+                "caller_subject_hmac_sha256", "caller_client_id_hmac_sha256",
+            ):
+                record.pop(field, None)
+            record["previous_receipt_hmac_sha256"] = previous
+            record.pop("receipt_hmac_sha256", None)
+            signed = action_ledger._sign(record, self.context.key)
+            previous = signed["receipt_hmac_sha256"]
+            os.chmod(path, 0o600)
+            path.write_bytes(action_ledger._canonical(signed) + b"\n")
+            os.chmod(path, 0o400)
+
+        validated, _entries = action_ledger._validate_receipt_chain(self.context)
+        self.assertEqual(len(validated), 2)
+        self.assertTrue(all("transport" not in record for record in validated))
+        self.assertTrue(all(record.get("transport", "mcp-stdio") == "mcp-stdio" for record in validated))
+        self.assertTrue(all("credential_provider_id" not in record for record in validated))
+        self.assertTrue(all("caller_subject_hmac_sha256" not in record for record in validated))
+        actions = action_ledger._action_index(validated)
+        self.assertIsNotNone(actions[action_id]["intent"])
+        self.assertIsNotNone(actions[action_id]["outcome"])
+        self.assertEqual(actions[action_id]["intent"].get("transport", "mcp-stdio"), "mcp-stdio")
+        from jsonschema import Draft202012Validator
+        schema = json.loads((Path(__file__).parents[1] / "fvk/schemas/fvk.action-receipt.v1.schema.json").read_text(encoding="utf-8"))
+        Draft202012Validator(schema).validate(validated[0])
+
+    def test_receipt_without_an_upstream_provider_records_null_provenance(self):
+        action_id = "6" * 32
+        self.client.record_intent(action_id, self._metadata(), {"method": "tools/call", "params": {}})
+        self.client.record_outcome(action_id, "completed", {"result": {"ok": True}}, 1)
+        for path in self.records.glob("*.json"):
+            record = json.loads(path.read_text(encoding="utf-8"))
+            self.assertIsNone(record["credential_provider_id"])
+            self.assertIsNone(record["credential_audience"])
+        self.assertTrue(action_ledger.verify_action_ledger(self.store, self.root)["valid"])
+
     def test_outcome_without_intent_is_rejected(self):
         with self.assertRaises(action_ledger.ActionLedgerError):
             self.client.record_outcome("7" * 32, "completed", {"result": {}}, 0)

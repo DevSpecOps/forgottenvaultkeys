@@ -18,6 +18,7 @@ import queue
 import re
 import socket
 import threading
+import time
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -27,7 +28,21 @@ from urllib.parse import urlsplit
 
 from fvk.action_ledger import ActionLedgerClient, capability_manifest_digest
 from fvk.capability_leases import load_capability_lease_context
-from fvk.mcp_proxy import run_stdio_proxy
+from fvk.credentials import (
+    AuthenticatedCaller,
+    CredentialError,
+    DownstreamAuthenticator,
+    InsufficientScope,
+    IntrospectionUnavailable,
+    InvalidAccessToken,
+    UpstreamCredentialError,
+    UpstreamCredentialProvider,
+    UpstreamCredentialRequest,
+    create_server_tls_context,
+    protected_resource_metadata_uri,
+    validate_scopes,
+)
+from fvk.mcp_proxy import DEFAULT_UPSTREAM_ENV_ALLOWLIST, run_stdio_proxy
 from fvk.policy_store import load_policy_store
 from fvk.tool_descriptors import (
     ToolDescriptorError,
@@ -122,6 +137,14 @@ class StreamableHTTPConfig:
     max_workers: int = MCP_HTTP_MAX_WORKERS
     socket_timeout_seconds: float = 30.0
     allow_remote_bind: bool = False
+    downstream_authenticator: Optional[DownstreamAuthenticator] = None
+    upstream_credential_provider: Optional[UpstreamCredentialProvider] = None
+    upstream_audience: Optional[str] = None
+    upstream_required_scopes: Tuple[str, ...] = ()
+    upstream_token_env: str = "FVK_UPSTREAM_ACCESS_TOKEN"
+    upstream_environment_allowlist: Tuple[str, ...] = DEFAULT_UPSTREAM_ENV_ALLOWLIST
+    tls_certfile: Optional[Path] = None
+    tls_keyfile: Optional[Path] = None
 
     def validate(self) -> None:
         if (
@@ -162,6 +185,97 @@ class StreamableHTTPConfig:
                 raise StreamableHTTPError("HTTP {0} must be finite and between {1} and {2} seconds".format(name, minimum, maximum))
         if self.max_request_timeout < self.request_timeout:
             raise StreamableHTTPError("maximum request timeout must not be smaller than request timeout")
+        if (self.tls_certfile is None) != (self.tls_keyfile is None):
+            raise StreamableHTTPError("TLS certificate and private key must be configured together")
+        if self.tls_certfile is not None and self.tls_keyfile is not None:
+            try:
+                create_server_tls_context(self.tls_certfile, self.tls_keyfile)
+            except CredentialError as exc:
+                raise StreamableHTTPError("TLS server identity failed protected validation") from exc
+        if self.downstream_authenticator is not None:
+            if (
+                not callable(getattr(self.downstream_authenticator, "authenticate", None))
+                or not callable(getattr(self.downstream_authenticator, "protected_resource_metadata", None))
+                or not callable(getattr(self.downstream_authenticator, "challenge", None))
+                or not isinstance(getattr(self.downstream_authenticator, "metadata_uri", None), str)
+            ):
+                raise StreamableHTTPError("downstream authenticator does not implement the protected-resource contract")
+            if getattr(self.downstream_authenticator, "expected_" + "subject", None) != self.agent_id:
+                raise StreamableHTTPError("downstream OAuth subject must map exactly to the configured FVK agent principal")
+            resource_uri = getattr(self.downstream_authenticator, "resource_uri", None)
+            try:
+                if not isinstance(resource_uri, str):
+                    raise ValueError("resource URI is missing")
+                resource = urlsplit(resource_uri)
+                if not isinstance(resource.hostname, str):
+                    raise ValueError("resource host is invalid")
+                resource_host = _normalize_host(resource.hostname)
+                resource_port = resource.port if resource.port is not None else (443 if resource.scheme.lower() == "https" else 80)
+            except (TypeError, ValueError, StreamableHTTPError) as exc:
+                raise StreamableHTTPError("downstream authenticator resource URI is invalid") from exc
+            if self.tls_certfile is None:
+                raise StreamableHTTPError("downstream OAuth requires TLS even on a loopback listener")
+            if (
+                resource.scheme.lower() != "https"
+                or resource.path != self.endpoint
+                or resource.query or resource.fragment
+                or resource.username is not None or resource.password is not None
+                or resource_port != self.port
+                or self.downstream_authenticator.metadata_uri != protected_resource_metadata_uri(resource_uri)
+            ):
+                raise StreamableHTTPError("downstream protected resource URI must match listener scheme, port and endpoint")
+            if not ipaddress.ip_address(self.bind).is_loopback and resource_host not in {
+                _normalize_host(host) for host in self.allowed_hosts
+            }:
+                raise StreamableHTTPError("remote protected resource host must appear in the explicit Host allowlist")
+            if ipaddress.ip_address(self.bind).is_loopback and resource_host not in {
+                "localhost", _normalize_host(self.bind), "127.0.0.1", "::1"
+            }:
+                raise StreamableHTTPError("local protected resource URI must identify the loopback listener")
+        if self.upstream_credential_provider is None:
+            if self.upstream_audience is not None or self.upstream_required_scopes:
+                raise StreamableHTTPError("upstream audience/scopes require an upstream credential provider")
+        else:
+            provider_id = getattr(self.upstream_credential_provider, "provider_id", None)
+            if not callable(getattr(self.upstream_credential_provider, "acquire", None)):
+                raise StreamableHTTPError("upstream credential provider does not implement acquire()")
+            if not isinstance(provider_id, str) or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}", provider_id) is None:
+                raise StreamableHTTPError("upstream credential provider must expose a stable bounded provider_id")
+            try:
+                parsed_audience = urlsplit(self.upstream_audience or "")
+                audience_port = parsed_audience.port
+                if audience_port is not None and not 1 <= audience_port <= 65535:
+                    raise ValueError("upstream audience port is outside the valid range")
+            except ValueError as exc:
+                raise StreamableHTTPError("upstream audience URI is malformed") from exc
+            if (
+                parsed_audience.scheme.lower() != "https" or not parsed_audience.hostname
+                or parsed_audience.username is not None or parsed_audience.password is not None
+                or parsed_audience.query or parsed_audience.fragment
+            ):
+                raise StreamableHTTPError("upstream credential audience must be an absolute HTTPS URI without credentials/query/fragment")
+            try:
+                validate_scopes(self.upstream_required_scopes, "upstream required scopes")
+            except CredentialError as exc:
+                raise StreamableHTTPError("upstream required scope list is invalid") from exc
+        if not isinstance(self.upstream_token_env, str) or re.fullmatch(r"FVK_UPSTREAM_[A-Z0-9_]{1,48}", self.upstream_token_env) is None:
+            raise StreamableHTTPError("upstream token environment name must use the reserved FVK_UPSTREAM_ namespace")
+        if (
+            isinstance(self.upstream_environment_allowlist, (str, bytes))
+            or not isinstance(self.upstream_environment_allowlist, Sequence)
+            or len(self.upstream_environment_allowlist) > 128
+        ):
+            raise StreamableHTTPError("upstream child environment allowlist must be a bounded sequence")
+        seen_environment_names: Set[str] = set()
+        for environment_name in self.upstream_environment_allowlist:
+            if (
+                not isinstance(environment_name, str)
+                or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", environment_name) is None
+                or environment_name.upper().startswith("FVK_UPSTREAM_")
+                or environment_name.upper() in seen_environment_names
+            ):
+                raise StreamableHTTPError("upstream child environment allowlist contains an invalid or duplicate name")
+            seen_environment_names.add(environment_name.upper())
         try:
             bind_ip = ipaddress.ip_address(self.bind)
         except ValueError as exc:
@@ -177,6 +291,10 @@ class StreamableHTTPConfig:
                 raise StreamableHTTPError("remote binds require an explicit non-loopback Host allowlist entry")
             if not self.allowed_origins:
                 raise StreamableHTTPError("remote binds require an explicit Origin allowlist")
+            if self.tls_certfile is None or self.downstream_authenticator is None:
+                raise StreamableHTTPError("remote binds require listener TLS and downstream OAuth resource authentication")
+            if self.upstream_credential_provider is None or self.upstream_audience is None:
+                raise StreamableHTTPError("remote binds require an audience-bound upstream credential provider")
         for origin in self.allowed_origins:
             _normalize_origin(origin)
         for host in self.allowed_hosts:
@@ -599,17 +717,30 @@ class _ValidatedRequest:
     wants_sse: bool
     keep_stream_open: bool
     expected_descriptor_sha256: Optional[str] = None
+    upstream_env: Optional[Dict[str, str]] = None
+    credential_provider_id: Optional[str] = None
+    credential_audience: Optional[str] = None
+    caller_subject: Optional[str] = None
+    caller_client_id: Optional[str] = None
+    upstream_credential_expires_at: Optional[int] = None
+    downstream_caller_expires_at: Optional[int] = None
 
 
 class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     block_on_close = True
 
-    def __init__(self, server_address: Tuple[str, int], handler_class: Any, config: StreamableHTTPConfig):
+    def __init__(
+        self,
+        server_address: Tuple[str, int],
+        handler_class: Any,
+        config: StreamableHTTPConfig,
+        bind_and_activate: bool = True,
+    ):
         self.config = config
         self._worker_slots = threading.BoundedSemaphore(config.max_workers)
         self.address_family = socket.AF_INET6 if ":" in config.bind else socket.AF_INET
-        super().__init__(server_address, handler_class)
+        super().__init__(server_address, handler_class, bind_and_activate=bind_and_activate)
 
     def process_request(self, request: Any, client_address: Any) -> None:
         if not self._worker_slots.acquire(blocking=False):
@@ -646,6 +777,7 @@ class StreamableHTTPHandler(BaseHTTPRequestHandler):
     def setup(self) -> None:
         super().setup()
         self._cors_origin: Optional[str] = None
+        self._authenticated_caller: Optional[AuthenticatedCaller] = None
         self.connection.settimeout(self.config.socket_timeout_seconds)
 
     def log_message(self, format_string: str, *args: Any) -> None:
@@ -704,7 +836,9 @@ class StreamableHTTPHandler(BaseHTTPRequestHandler):
             port = parsed.port
             if parsed.username is not None or parsed.password is not None or parsed.path or parsed.query or parsed.fragment:
                 return False
-            if port is not None and port != self.server.server_port:  # type: ignore[attr-defined]
+            actual_port = self.server.server_port  # type: ignore[attr-defined]
+            default_port = 443 if self.config.tls_certfile is not None else 80
+            if (port is None and actual_port != default_port) or (port is not None and port != actual_port):
                 return False
             allowed = {_normalize_host(item) for item in self.config.allowed_hosts}
             bind_ip = ipaddress.ip_address(self.config.bind)
@@ -760,7 +894,34 @@ class StreamableHTTPHandler(BaseHTTPRequestHandler):
         self._send_empty(405, {"Allow": "POST"})
 
     def do_GET(self) -> None:
-        self._reject_method()
+        if not self._validate_origin() or not self._validate_host():
+            self._send_empty(403)
+            return
+        authenticator = self.config.downstream_authenticator
+        if authenticator is not None:
+            metadata_uri = urlsplit(authenticator.metadata_uri)
+            if self.path == metadata_uri.path:
+                payload = (
+                    json.dumps(
+                        authenticator.protected_resource_metadata(),
+                        ensure_ascii=False,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    ) + "\n"
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Cache-Control", "public, max-age=300")
+                self.send_header("Connection", "close")
+                for name, value in self._cors_headers().items():
+                    self.send_header(name, value)
+                self.end_headers()
+                self.close_connection = True
+                self.wfile.write(payload)
+                self.wfile.flush()
+                return
+        self._send_empty(405, {"Allow": "POST"})
 
     def do_HEAD(self) -> None:
         self._reject_method()
@@ -784,6 +945,8 @@ class StreamableHTTPHandler(BaseHTTPRequestHandler):
             "mcp-method": "Mcp-Method",
             "mcp-name": "Mcp-Name",
         }
+        if self.config.downstream_authenticator is not None:
+            canonical_headers["authorization"] = "Authorization"
         requested: List[str] = []
         seen: Set[str] = set()
         if requested_header_value.strip():
@@ -932,6 +1095,97 @@ class StreamableHTTPHandler(BaseHTTPRequestHandler):
             raise StreamableHTTPError("pinned tool descriptor record is malformed")
         return descriptor, descriptor_sha256
 
+    def _authenticate_downstream(self) -> bool:
+        authenticator = self.config.downstream_authenticator
+        authorization_values = self.headers.get_all("Authorization", failobj=[])
+        if authenticator is None:
+            if authorization_values:
+                self._send_empty(400)
+                return False
+            self._authenticated_caller = None
+            return True
+        if not authorization_values:
+            self._send_empty(401, {"WWW-Authenticate": authenticator.challenge()})
+            return False
+        try:
+            self._authenticated_caller = authenticator.authenticate(authorization_values)
+            return True
+        except InvalidAccessToken:
+            self._send_empty(401, {"WWW-Authenticate": authenticator.challenge("invalid_token")})
+            return False
+        except InsufficientScope:
+            self._send_empty(403, {"WWW-Authenticate": authenticator.challenge("insufficient_scope")})
+            return False
+        except IntrospectionUnavailable:
+            self._send_empty(503, {"Retry-After": "1"})
+            return False
+        except Exception:
+            # An injected authenticator is operator code; its exception details
+            # must never be reflected to the network or into an HTTP access log.
+            self._send_empty(503, {"Retry-After": "1"})
+            return False
+
+    def _prepare_upstream_credentials(self, request: _ValidatedRequest) -> bool:
+        provider = self.config.upstream_credential_provider
+        caller = self._authenticated_caller
+        if self.config.downstream_authenticator is not None:
+            if caller is None:
+                return False
+            request.caller_subject = caller.subject
+            request.caller_client_id = caller.client_id
+            request.downstream_caller_expires_at = caller.expires_at
+        if provider is None:
+            request.upstream_env = {}
+            request.credential_provider_id = None
+            request.credential_audience = None
+            return True
+        if caller is None:
+            caller = AuthenticatedCaller(
+                subject=self.config.agent_id,
+                client_id="fvk-local-launcher",
+                issuer="local",
+                audience=self.config.upstream_audience or "",
+                scopes=(),
+                expires_at=0,
+            )
+        try:
+            credential = provider.acquire(
+                UpstreamCredentialRequest(
+                    server_id=self.config.server_id,
+                    audience=self.config.upstream_audience or "",
+                    subject=caller.subject,
+                    client_id=caller.client_id,
+                    required_scopes=self.config.upstream_required_scopes,
+                )
+            )
+            provider_id = getattr(provider, "provider_id", None)
+            now = int(time.time())
+            token = getattr(credential, "access_token", None)
+            granted_scopes = getattr(credential, "scopes", ())
+            if (
+                getattr(credential, "provider_id", None) != provider_id
+                or getattr(credential, "audience", None) != self.config.upstream_audience
+                or getattr(credential, "token_type", None) != "Bearer"
+                or not isinstance(token, str)
+                or not token
+                or len(token.encode("utf-8")) > 16 * 1024
+                or re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", token) is None
+                or isinstance(getattr(credential, "expires_at", None), bool)
+                or not isinstance(getattr(credential, "expires_at", None), int)
+                or not now < credential.expires_at <= now + 3600
+                or not set(self.config.upstream_required_scopes).issubset(set(granted_scopes))
+            ):
+                raise UpstreamCredentialError("upstream credential grant failed local contract validation")
+            request.upstream_env = {self.config.upstream_token_env: token}
+            request.credential_provider_id = provider_id
+            request.credential_audience = self.config.upstream_audience
+            request.upstream_credential_expires_at = credential.expires_at
+            return True
+        except Exception as exc:
+            if isinstance(exc, UpstreamCredentialError):
+                return False
+            return False
+
     def do_POST(self) -> None:
         if not self._validate_origin():
             self._send_empty(403)
@@ -945,10 +1199,11 @@ class StreamableHTTPHandler(BaseHTTPRequestHandler):
         if self.path != self.config.endpoint:
             self._send_empty(404)
             return
-        # v1.17 has no HTTP credential provider. Reject rather than accept or
-        # accidentally forward credentials with a different token audience.
-        if any(self.headers.get_all(name, failobj=[]) for name in ("Authorization", "Proxy-Authorization", "Cookie")):
+        # Cookies and proxy credentials are never part of the MCP OAuth contract.
+        if any(self.headers.get_all(name, failobj=[]) for name in ("Proxy-Authorization", "Cookie")):
             self._send_empty(400)
+            return
+        if not self._authenticate_downstream():
             return
         try:
             if self._single_header("Expect", required=False) is not None:
@@ -996,6 +1251,20 @@ class StreamableHTTPHandler(BaseHTTPRequestHandler):
             self._send_rpc_error(400, MCP_HTTP_JSONRPC_HEADER_MISMATCH, str(exc), request.request_id)
             return
 
+        if not self._prepare_upstream_credentials(request):
+            if request.is_notification:
+                self._send_empty(503, {"Retry-After": "1"})
+            else:
+                self._send_json(
+                    503,
+                    {"jsonrpc": "2.0", "id": request.request_id, "error": {
+                        "code": -32003,
+                        "message": "FVK could not obtain a credential for the configured upstream resource.",
+                    }},
+                    {"Retry-After": "1"},
+                )
+            return
+
         if request.is_notification:
             stdout = io.BytesIO()
             status = self._run_proxy(request, stdout, None)
@@ -1040,38 +1309,71 @@ class StreamableHTTPHandler(BaseHTTPRequestHandler):
     def _run_proxy(self, request: _ValidatedRequest, stdout: Any,
                    cancel_event: Optional[threading.Event]) -> int:
         payload = (json.dumps(request.message, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
-        return run_stdio_proxy(
-            list(self.config.command),
-            self.config.project_root,
-            agent_id=self.config.agent_id,
-            session_id=self.config.session_id,
-            stdin=io.BytesIO(payload),
-            stdout=stdout,
-            stderr=io.StringIO(),
-            shutdown_timeout=self.config.shutdown_timeout,
-            request_timeout=self.config.request_timeout,
-            max_request_timeout=self.config.max_request_timeout,
-            trusted_policy_store=self.config.trusted_policy_store,
-            trusted_policy_sha256=self.config.trusted_policy_sha256,
-            require_trusted_policy=True,
-            capability_store=self.config.capability_store,
-            capability_lease_id=self.config.capability_lease_id,
-            capability_state_dir=self.config.capability_state_dir,
-            task_id=self.config.task_id,
-            server_id=self.config.server_id,
-            agent_uid=self.config.agent_uid,
-            server_uid=self.config.server_uid,
-            approval_store=self.config.approval_store,
-            approval_timeout_seconds=self.config.approval_timeout_seconds,
-            action_ledger_socket=self.config.action_ledger_socket,
-            tool_descriptor_store=self.config.tool_descriptor_store,
-            require_tool_descriptors=True,
-            cancel_event=cancel_event,
-            keep_upstream_stdin_open=request.keep_stream_open,
-            action_transport="mcp-streamable-http",
-            require_current_mcp_peer=True,
-            expected_descriptor_sha256=request.expected_descriptor_sha256,
-        )
+        upstream_environment = getattr(request, "upstream_env", None)
+        if upstream_environment is None:
+            if self.config.upstream_credential_provider is not None:
+                raise UpstreamCredentialError("request has no validated upstream credential lease")
+            upstream_environment = {}
+        request_timeout = self.config.request_timeout
+        max_request_timeout = self.config.max_request_timeout
+        credential_expiries = [
+            expiry for expiry in (
+                getattr(request, "upstream_credential_expires_at", None),
+                getattr(request, "downstream_caller_expires_at", None),
+            ) if expiry is not None
+        ]
+        if credential_expiries:
+            remaining = min(float(expiry) - time.time() for expiry in credential_expiries)
+            if remaining < 0.1:
+                raise UpstreamCredentialError("downstream or upstream credential expired before the MCP request could start")
+            max_request_timeout = min(max_request_timeout, remaining)
+            request_timeout = min(request_timeout, max_request_timeout)
+        try:
+            return run_stdio_proxy(
+                list(self.config.command),
+                self.config.project_root,
+                agent_id=self.config.agent_id,
+                session_id=self.config.session_id,
+                stdin=io.BytesIO(payload),
+                stdout=stdout,
+                stderr=io.StringIO(),
+                shutdown_timeout=self.config.shutdown_timeout,
+                request_timeout=request_timeout,
+                max_request_timeout=max_request_timeout,
+                trusted_policy_store=self.config.trusted_policy_store,
+                trusted_policy_sha256=self.config.trusted_policy_sha256,
+                require_trusted_policy=True,
+                capability_store=self.config.capability_store,
+                capability_lease_id=self.config.capability_lease_id,
+                capability_state_dir=self.config.capability_state_dir,
+                task_id=self.config.task_id,
+                server_id=self.config.server_id,
+                agent_uid=self.config.agent_uid,
+                server_uid=self.config.server_uid,
+                approval_store=self.config.approval_store,
+                approval_timeout_seconds=self.config.approval_timeout_seconds,
+                action_ledger_socket=self.config.action_ledger_socket,
+                tool_descriptor_store=self.config.tool_descriptor_store,
+                require_tool_descriptors=True,
+                cancel_event=cancel_event,
+                keep_upstream_stdin_open=request.keep_stream_open,
+                action_transport="mcp-streamable-http",
+                require_current_mcp_peer=True,
+                expected_descriptor_sha256=request.expected_descriptor_sha256,
+                upstream_env=upstream_environment,
+                clear_upstream_credential_env=True,
+                clean_upstream_environment=True,
+                upstream_env_allowlist=self.config.upstream_environment_allowlist,
+                credential_provider_id=getattr(request, "credential_provider_id", None),
+                credential_audience=getattr(request, "credential_audience", None),
+                downstream_caller_subject=getattr(request, "caller_subject", None),
+                downstream_caller_client_id=getattr(request, "caller_client_id", None),
+            )
+        finally:
+            request_environment = getattr(request, "upstream_env", None)
+            if request_environment is not None:
+                request_environment.clear()
+                request.upstream_env = None
 
     def _send_sse_headers(self) -> None:
         self.send_response(200)
@@ -1238,13 +1540,28 @@ def serve_streamable_http(config: StreamableHTTPConfig) -> None:
         raise StreamableHTTPError(
             "operator trusted policy, capability lease, descriptor pin store or action receipt service failed startup verification ({0})".format(type(exc).__name__)
         ) from exc
-    server = _BoundedThreadingHTTPServer((config.bind, config.port), StreamableHTTPHandler, config)
+    # Bind without listen(): a remote TCP socket must never accept plaintext
+    # connections in the interval before its TLS context is installed.
+    server = _BoundedThreadingHTTPServer(
+        (config.bind, config.port), StreamableHTTPHandler, config, bind_and_activate=False,
+    )
+    try:
+        server.server_bind()
+        if config.tls_certfile is not None and config.tls_keyfile is not None:
+            tls_context = create_server_tls_context(config.tls_certfile, config.tls_keyfile)
+            server.socket = tls_context.wrap_socket(server.socket, server_side=True)
+        server.server_activate()
+    except CredentialError as exc:
+        server.server_close()
+        raise StreamableHTTPError("TLS listener could not load its protected server identity") from exc
+    except Exception as exc:
+        server.server_close()
+        raise StreamableHTTPError("HTTP listener could not bind or activate its protected socket ({0})".format(type(exc).__name__)) from exc
     actual_host, actual_port = server.server_address[:2]
     actual_host_text = actual_host.decode("ascii") if isinstance(actual_host, bytes) else actual_host
     if not ipaddress.ip_address(config.bind).is_loopback:
         print(
-            "[FVK HTTP SECURITY WARNING] non-loopback bind enabled; expose only behind authenticated TLS ingress. "
-            "Audience-bound remote credentials are not implemented until v1.18.",
+            "[FVK HTTP SECURITY] authenticated TLS listener enabled; downstream OAuth and upstream audience-bound credentials are required.",
             file=__import__("sys").stderr,
         )
     print(
