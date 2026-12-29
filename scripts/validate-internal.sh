@@ -61,7 +61,7 @@ wheel = Path(sys.argv[1])
 with ZipFile(wheel) as archive:
     metadata_name = next(name for name in archive.namelist() if name.endswith(".dist-info/METADATA"))
     metadata = Parser().parsestr(archive.read(metadata_name).decode("utf-8"))
-    assert metadata.get("Version") == "1.15.0", metadata.get("Version")
+    assert metadata.get("Version") == "1.16.0", metadata.get("Version")
     assert metadata.get("Requires-Python") == ">=3.9", metadata.get("Requires-Python")
     assert not metadata.get_all("Requires-Dist", []), metadata.get_all("Requires-Dist", [])
     assert "fvk/agent_adapter.py" in archive.namelist()
@@ -74,6 +74,9 @@ with ZipFile(wheel) as archive:
     assert "fvk/capability_leases.py" in archive.namelist()
     assert "fvk/approval.py" in archive.namelist()
     assert "fvk/action_ledger.py" in archive.namelist()
+    assert "fvk/tool_descriptors.py" in archive.namelist()
+    assert "fvk/schemas/fvk.tool-descriptor-store.v1.schema.json" in archive.namelist()
+    assert "fvk/schemas/fvk.tool-descriptor-pins.v1.schema.json" in archive.namelist()
     assert "fvk/schemas/fvk.action-ledger-store.v1.schema.json" in archive.namelist()
     assert "fvk/schemas/fvk.action-receipt.v1.schema.json" in archive.namelist()
     assert "fvk/schemas/fvk.action-checkpoint.v1.schema.json" in archive.namelist()
@@ -105,7 +108,9 @@ for python_version in 3.9 3.13; do
   uv venv --python "$python_version" "$environment"
   uv pip install --python "$environment/bin/python" --no-deps "$WHEEL"
   uv pip check --python "$environment/bin/python"
+  printf 'Installed-wheel CLI smoke (%s): version\n' "$python_version"
   "$environment/bin/fvk" --version
+  printf 'Installed-wheel CLI smoke (%s): mcp-proxy help\n' "$python_version"
   "$environment/bin/fvk" mcp-proxy --help > "$TMP_ROOT/mcp-proxy-help-$python_tag.txt"
   grep -q -- '--request-timeout SECONDS' "$TMP_ROOT/mcp-proxy-help-$python_tag.txt"
   grep -q -- '--max-request-timeout SECONDS' "$TMP_ROOT/mcp-proxy-help-$python_tag.txt"
@@ -120,6 +125,24 @@ for python_version in 3.9 3.13; do
   grep -q -- '--approval-store' "$TMP_ROOT/mcp-proxy-help-$python_tag.txt"
   grep -q -- '--approval-timeout' "$TMP_ROOT/mcp-proxy-help-$python_tag.txt"
   grep -q -- '--action-ledger-socket' "$TMP_ROOT/mcp-proxy-help-$python_tag.txt"
+  grep -q -- '--tool-descriptor-store' "$TMP_ROOT/mcp-proxy-help-$python_tag.txt"
+  grep -q -- '--require-tool-descriptors' "$TMP_ROOT/mcp-proxy-help-$python_tag.txt"
+  printf 'Installed-wheel CLI smoke (%s): tool-descriptor help\n' "$python_version"
+  "$environment/bin/fvk" tool-descriptor --help > "$TMP_ROOT/tool-descriptor-help-$python_tag.txt"
+  for descriptor_command in store-init pin revoke review list verify; do
+    grep -q "$descriptor_command" "$TMP_ROOT/tool-descriptor-help-$python_tag.txt"
+  done
+  "$environment/bin/fvk" tool-descriptor store-init --help > "$TMP_ROOT/tool-descriptor-store-init-help-$python_tag.txt"
+  grep -q -- '--server-id' "$TMP_ROOT/tool-descriptor-store-init-help-$python_tag.txt"
+  grep -q -- '--gateway-uid' "$TMP_ROOT/tool-descriptor-store-init-help-$python_tag.txt"
+  grep -q -- '--agent-uid' "$TMP_ROOT/tool-descriptor-store-init-help-$python_tag.txt"
+  grep -q -- '--server-uid' "$TMP_ROOT/tool-descriptor-store-init-help-$python_tag.txt"
+  "$environment/bin/fvk" tool-descriptor pin --help > "$TMP_ROOT/tool-descriptor-pin-help-$python_tag.txt"
+  grep -q -- '--descriptor' "$TMP_ROOT/tool-descriptor-pin-help-$python_tag.txt"
+  grep -q -- '--reason' "$TMP_ROOT/tool-descriptor-pin-help-$python_tag.txt"
+  "$environment/bin/fvk" tool-descriptor revoke --help > "$TMP_ROOT/tool-descriptor-revoke-help-$python_tag.txt"
+  grep -q -- '--tool-name' "$TMP_ROOT/tool-descriptor-revoke-help-$python_tag.txt"
+  printf 'Installed-wheel CLI smoke (%s): action-ledger help\n' "$python_version"
   "$environment/bin/fvk" action-ledger --help > "$TMP_ROOT/action-ledger-help-$python_tag.txt"
   for ledger_command in store-init serve verify reconcile; do
     grep -q "$ledger_command" "$TMP_ROOT/action-ledger-help-$python_tag.txt"
@@ -130,16 +153,19 @@ for python_version in 3.9 3.13; do
   grep -q -- '--server-uid' "$TMP_ROOT/action-ledger-store-init-help-$python_tag.txt"
   "$environment/bin/fvk" action-ledger reconcile --help > "$TMP_ROOT/action-ledger-reconcile-help-$python_tag.txt"
   grep -q -- '--action-id' "$TMP_ROOT/action-ledger-reconcile-help-$python_tag.txt"
+  printf 'Installed-wheel CLI smoke (%s): approval help\n' "$python_version"
   "$environment/bin/fvk" approval --help > "$TMP_ROOT/approval-help-$python_tag.txt"
   "$environment/bin/fvk" approval store-init --help > "$TMP_ROOT/approval-store-init-help-$python_tag.txt"
   grep -q -- '--state-dir' "$TMP_ROOT/approval-store-init-help-$python_tag.txt"
   for approval_command in store-init list approve deny prune; do
     grep -q "$approval_command" "$TMP_ROOT/approval-help-$python_tag.txt"
   done
+  printf 'Installed-wheel CLI smoke (%s): capability help\n' "$python_version"
   "$environment/bin/fvk" capability --help > "$TMP_ROOT/capability-help-$python_tag.txt"
   for capability_command in store-init issue attenuate verify revoke; do
     grep -q "$capability_command" "$TMP_ROOT/capability-help-$python_tag.txt"
   done
+  printf 'Installed-wheel repository self-scan (%s)\n' "$python_version"
   "$environment/bin/fvk" . --sarif "$TMP_ROOT/self-scan-$python_tag.sarif" --quiet
   test -s "$TMP_ROOT/self-scan-$python_tag.sarif"
 
@@ -172,13 +198,23 @@ from fvk.agent_guard import (
     verify_agent_audit_log,
 )
 
-assert fvk.__version__ == "1.15.0", fvk.__version__
+assert fvk.__version__ == "1.16.0", fvk.__version__
 from fvk.action_ledger import ActionLedgerClient, ActionLedgerError, verify_action_ledger
 assert ActionLedgerClient and ActionLedgerError and verify_action_ledger
+from fvk.tool_descriptors import (
+    ToolDescriptorError, initialize_tool_descriptor_store, pin_tool_descriptor,
+    review_tool_descriptor, revoke_tool_descriptor, tool_descriptor_digest,
+    verify_tool_descriptor_pin, verify_tool_descriptor_store,
+)
+assert ToolDescriptorError and initialize_tool_descriptor_store and pin_tool_descriptor
+assert review_tool_descriptor and revoke_tool_descriptor and tool_descriptor_digest
+assert verify_tool_descriptor_pin and verify_tool_descriptor_store
 for schema_name in (
     "fvk.action-ledger-store.v1.schema.json",
     "fvk.action-receipt.v1.schema.json",
     "fvk.action-checkpoint.v1.schema.json",
+    "fvk.tool-descriptor-store.v1.schema.json",
+    "fvk.tool-descriptor-pins.v1.schema.json",
 ):
     schema_document = json.loads((Path(fvk.__file__).parent / "schemas" / schema_name).read_text(encoding="utf-8"))
     assert schema_document["$schema"].endswith("2020-12" + "/schema")
@@ -342,6 +378,7 @@ with tempfile.TemporaryDirectory() as policy_temp:
 print("Installed-wheel Policy-as-Code + Trusted Policy Store install/verify CLI smoke: PASS")
 print("Installed-wheel Capability Store init/issue/attenuate/verify/revoke + ancestor revocation CLI smoke: PASS")
 print("Installed-wheel Action Receipt Ledger module/schema/CLI surface smoke: PASS")
+print("Installed-wheel MCP Tool Descriptor Pin module/schema/CLI surface smoke: PASS")
 with tempfile.TemporaryDirectory() as temp:
     root = Path(temp)
     guard = AgentGuardAdapter(project_root=root, agent_id="internal-gate", session_id="smoke")
@@ -397,7 +434,7 @@ with tempfile.TemporaryDirectory() as proxy_temp:
             "_meta": {
                 "io.modelcontextprotocol/protocolVersion": "2026-07-28",
                 "io.modelcontextprotocol/clientCapabilities": {},
-                "io.modelcontextprotocol/clientInfo": {"name": "FVK", "version": "1.15.0"},
+                "io.modelcontextprotocol/clientInfo": {"name": "FVK", "version": "1.16.0"},
             },
             "name": "read_file", "arguments": {"path": "README.md"},
         },
@@ -459,7 +496,7 @@ with tempfile.TemporaryDirectory() as mrtr_temp:
             "_meta": {
                 "io.modelcontextprotocol/protocolVersion": "2026-07-28",
                 "io.modelcontextprotocol/clientCapabilities": {},
-                "io.modelcontextprotocol/clientInfo": {"name": "FVK", "version": "1.15.0"},
+                "io.modelcontextprotocol/clientInfo": {"name": "FVK", "version": "1.16.0"},
             },
             "name": "read_file", "arguments": {},
             "inputResponses": {"elicitation-1": {"api_token": secret}},
@@ -501,7 +538,7 @@ with tempfile.TemporaryDirectory() as state_temp:
             "_meta": {
                 "io.modelcontextprotocol/protocolVersion": "2026-07-28",
                 "io.modelcontextprotocol/clientCapabilities": {},
-                "io.modelcontextprotocol/clientInfo": {"name": "FVK", "version": "1.15.0"},
+                "io.modelcontextprotocol/clientInfo": {"name": "FVK", "version": "1.16.0"},
             },
             "name": "read_file", "arguments": {}, "requestState": state,
         },
@@ -538,7 +575,7 @@ with tempfile.TemporaryDirectory() as content_temp:
     common_meta = {
         "io.modelcontextprotocol/protocolVersion": "2026-07-28",
         "io.modelcontextprotocol/clientCapabilities": {},
-        "io.modelcontextprotocol/clientInfo": {"name": "FVK-wheel-content-smoke", "version": "1.15.0"},
+        "io.modelcontextprotocol/clientInfo": {"name": "FVK-wheel-content-smoke", "version": "1.16.0"},
     }
     requests = [
         {"jsonrpc": "2.0", "id": 81, "method": "resources/read",

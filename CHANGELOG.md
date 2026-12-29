@@ -2,6 +2,23 @@
 
 All notable changes to ForgottenVaultKeys are documented here.
 
+## [1.16.0] — 2026-12-29
+
+### Added
+
+- Operator-owned, server/policy/capability/OS-identity-bound canonical MCP tool descriptor pin store with versioned Draft 2020-12 manifest/registry schemas, strict POSIX ownership/group/mode/ACL/symlink/parent-chain checks and a shared/exclusive coordination lock.
+- Canonical domain-separated descriptor SHA-256 covering server identity, MCP 2026-07-28 and the complete tool definition (input/output schemas, annotations, icons, `_meta` and extension fields).
+- `fvk tool-descriptor store-init|pin|review|revoke|list|verify` operator CLI; atomic pin/revoke registry replacement and sequence-validated review history.
+- Strict MCP stdio flags `--tool-descriptor-store --require-tool-descriptors`: startup trust verification, live paginated `tools/list` refresh immediately before each allowed `tools/call`, fail-closed drift/revocation block, and client-facing catalogue filtering to active matching pins.
+- v1.15 action intent/outcome receipts now bind the active descriptor digest when v1.16 descriptor enforcement is enabled. Historical receipts with a null descriptor digest remain compatible and are never backfilled.
+- Adversarial unit, schema, live-upstream integration, list-filter, drift-block, revocation, tamper and receipt-binding regression tests.
+
+### Security and compatibility notes
+
+- Tool annotations are fingerprinted but remain untrusted hints; they do not grant capabilities or supersede policy. Pinning confirms a descriptor returned at refresh time, not the upstream binary or actual implementation. A malicious server can lie about its descriptor, and a server can change behavior after refresh; capability limits, operator approval and response inspection remain independent controls.
+- Descriptor changes block calls until an operator reviews the captured descriptor and explicitly re-pins or revokes it. The operator store is protected from gateway/agent writes but remains in the operator/root/host trust domain; it is not remote WORM or public-key non-repudiation.
+- Python >=3.9, zero runtime dependencies. Version 1.16.0 is an internal milestone and is not individually tagged or published.
+
 ## [1.15.0] — 2026-12-29
 
 ### Added
