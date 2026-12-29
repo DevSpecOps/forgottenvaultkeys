@@ -33,13 +33,20 @@ Delegation is attenuation-only: child action set and constraints must be subsets
 
 ## Compilation and verification
 
-- `fvk policy validate <policy>` validates a source policy without writing or executing it.
-- `fvk policy test <policy> <fixtures>` evaluates positive, negative, ambiguous-rule and boundary fixtures without contacting an upstream server.
-- `fvk policy compile <policy> --out <compiled-policy>` writes a deterministic compilation envelope. It refuses overwrite and never modifies the source.
-- `fvk policy verify <compiled-policy> --expected-digest <digest>` independently recomputes the digest and validates the compilation envelope.
-- `fvk policy explain <policy> --action <fixture>` returns stable reason/rule IDs and redacted context only.
+The initial source-tree implementation is available under the separate v2 command namespace. This preserves the existing v1 `fvk policy validate`, `test` and `explain` contracts:
 
-Before canonicalization, the compiler applies only explicitly defined semantic normalization. It sorts `principals` and `servers` by ID, `rules` by `rule_id`, each rule's `principal_ids` by ID, each rule's `actions` by `(method, target)`, `allowed_keys` and `required_keys` lexicographically, `properties` by member name, and `one_of` values by their JCS-encoded scalar bytes. Duplicate entries are rejected before sorting. Object members are then serialized according to RFC 8785; descriptor arrays whose order is semantically meaningful remain in their original order.
+- `fvk policy v2 validate <policy.json>` validates the closed source schema and semantic references/constraints without writing or executing it.
+- `fvk policy v2 compile <policy.json> --out <compiled.json>` writes a deterministic compilation envelope. It refuses overwrite, creates a POSIX output with mode `0600`, and never modifies the source.
+- `fvk policy v2 verify <compiled.json> --expected-digest <digest>` independently validates the compiled policy, recomputes its semantic digest and compares it with the operator-supplied pin.
+- `fvk policy v2 explain <policy.json> --principal <id> --server <id> --method <method> --target <exact-target> [--arguments-file <json>]` evaluates one local fixture and returns stable reason/rule IDs without echoing argument values or executing an action.
+
+The first implementation slice deliberately does not install a trusted policy root, authenticate the principal/server identity, issue or validate capability leases, consume budgets, broker approval, enforce a filesystem/network boundary, or connect this evaluator to MCP stdio/HTTP forwarding. The `principal` value used by `explain` is only a registry lookup key, not proof of identity. An `allow` result from this offline command is not an execution authorization. The standalone v2 fixture runner and runtime gateway integration remain subsequent work.
+
+Source and optional argument JSON files are bounded to 4 MiB, must be regular files and cannot be symlinks. Parsing rejects duplicate object members, invalid UTF-8 and non-finite numeric constants. The semantic validator also rejects duplicate principal/server identities (one configured OS/OAuth identity cannot ambiguously map to multiple IDs), duplicate rule IDs/action pairs, unresolved references, transport/identity mismatches, malformed HTTPS audiences, non-normalized POSIX path prefixes, inverted ranges and out-of-contract numbers. These semantic rules supplement—not replace—the packaged JSON Schema validation.
+
+Verification recalculates `policy_sha256` from the normalized policy inside the compiled envelope and checks the independent expected digest. It validates the shape of `source_sha256`, but cannot prove that value corresponds to a source file unless the original source bytes are independently supplied and compared; the current CLI therefore reports `source_bytes_verified: false`. This is intentionally not presented as source-file verification or a digital signature.
+
+Before canonicalization, the compiler applies only explicitly defined semantic normalization. It sorts OAuth `client_ids`, `principals` and `servers` by ID, `rules` by `rule_id`, each rule's `principal_ids` by ID, each rule's `actions` by `(method, target)`, `allowed_keys` and `required_keys` lexicographically, `properties` by member name, and `one_of` values by their JCS-encoded scalar bytes. Duplicate entries are rejected before sorting. Object members are then serialized according to RFC 8785; descriptor arrays whose order is semantically meaningful remain in their original order.
 
 The compiler canonicalizes the normalized source with RFC 8785 JCS. The semantic policy digest is:
 
