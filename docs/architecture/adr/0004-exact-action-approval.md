@@ -20,7 +20,7 @@ The human summary is derived from validated data and deterministic policy metada
 
 - Concurrency, replay, expiry, changed-argument and provider outage tests are release-blocking.
 - Non-interactive approve/deny is refused; the operator TTY is separate from the agent stdio channel. The deployment must keep the operator UID/TTY separate from the gateway, agent and upstream-server identities.
-- The decision store contains no approval secret and the summary does not copy raw opaque context values. One durable consumption marker is retained per successful approval in gateway-private state; action outcome/independent checkpoints remain the next ledger milestone.
+- The decision store contains no approval secret and the summary does not copy raw opaque context values. One durable consumption marker is retained per successful approval in gateway-private state; the separate v1.15 operator-owned action receipt/checkpoint ledger now records outcome durability; canonical descriptor pinning and independently administered off-host checkpoint retention remain later milestones.
 
 ## Alternatives rejected
 

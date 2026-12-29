@@ -2,6 +2,24 @@
 
 All notable changes to ForgottenVaultKeys are documented here.
 
+## [1.15.0] — 2026-12-29
+
+### Added
+
+- Separate versioned `fvk.action-receipt.v1` intent/outcome records and `fvk.action-checkpoint.v1` checkpoints; legacy Agent Guard and MCP policy event schemas remain unchanged.
+- Operator-owned `fvk.action-ledger-socket.v1` service over a peer-credential-authenticated Unix socket. The gateway receives no receipt HMAC key and cannot write receipt/checkpoint files; the sink authenticates the gateway UID but trusts the gateway process to submit truthful events. Store, manifest, key, immutable records and checkpoints use strict POSIX owner/group/mode/ACL/symlink and protected-parent checks.
+- Receipt metadata binds trusted policy SHA-256, leaf capability lease ID/digest/expiry, every delegation parent lease ID/digest, approval provider/request/approver provenance, principal/task/session/server, policy reason and matched-rule HMAC. Request and response content, targets and matched rules are retained only as purpose-separated keyed HMAC digests; raw prompts, arguments, credentials and results are not persisted.
+- Two-phase enforcement for strict MCP stdio `tools/call`, `resources/read` and `prompts/get`: intent+checkpoint before upstream forwarding; inspected outcome+checkpoint before downstream response release. Intent persistence failure prevents forwarding. Outcome persistence failure withholds the upstream result and leaves an explicitly unresolved action.
+- `fvk action-ledger store-init|serve|verify|reconcile` commands, exclusive operator-service lock, idempotent ACK retry, bounded recovery of missing checkpoint suffixes after a crash, chain verification, unresolved-intent reporting and TTY-only operator reconciliation with full action-ID confirmation.
+- Three Draft 2020-12 schemas for the action-ledger store manifest, action receipt and checkpoint, with positive/negative, tamper, replay, identity, socket lifecycle and end-to-end failure tests.
+
+### Security and compatibility notes
+
+- The local checkpoint directory is separately permissioned from gateway/agent identities but shares the same operator-owned store and key; it is not remote WORM storage and does not withstand operator/root/host compromise. Deployments requiring protection from that threat must export verified checkpoints to independently administered off-host append-only storage. HMAC is not public non-repudiation.
+- Reconciliation records an operator assertion, not proof of rollback or non-execution. `unknown` is the correct choice when upstream state cannot be established. No automatic archival/deletion is performed; the store refuses writes at 100,000 receipts.
+- Descriptor digest is currently null until v1.16 canonical tool integrity; Streamable HTTP remains later work. The action ledger requires strict capability-enabled MCP stdio and an operator-owned sink.
+- Python >=3.9, zero runtime dependencies. Version 1.15.0 is an internal milestone and is not individually tagged or published.
+
 ## [1.14.0] — 2026-12-29
 
 ### Added

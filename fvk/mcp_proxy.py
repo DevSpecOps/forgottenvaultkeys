@@ -19,6 +19,7 @@ import uuid
 from pathlib import Path
 from typing import Any, BinaryIO, Dict, List, Optional, Tuple, cast
 
+from fvk.action_ledger import ActionLedgerClient, ActionLedgerError, capability_manifest_digest
 from fvk.agent_adapter import AgentGuardAdapter, AgentGuardBlockedError
 from fvk.agent_guard import AgentGuardError
 from fvk.agent_policy import record_mcp_tool_policy_decision
@@ -737,6 +738,7 @@ def run_stdio_proxy(
     server_uid: Optional[int] = None,
     approval_store: Optional[Path] = None,
     approval_timeout_seconds: int = 120,
+    action_ledger_socket: Optional[Path] = None,
 ) -> int:
     """Run an upstream MCP stdio server and guard tool, resource and prompt boundaries."""
     input_stream = cast(BinaryIO, stdin if stdin is not None else getattr(sys.stdin, "buffer", sys.stdin))
@@ -791,6 +793,9 @@ def run_stdio_proxy(
     if approval_store is not None and not capability_requested:
         error_stream.write("[FVK MCP] --approval-store requires strict capability mode\n")
         return 2
+    if action_ledger_socket is not None and not capability_requested:
+        error_stream.write("[FVK MCP] --action-ledger-socket requires strict capability mode\n")
+        return 2
     if isinstance(approval_timeout_seconds, bool) or not isinstance(approval_timeout_seconds, int) or not 1 <= approval_timeout_seconds <= 600:
         error_stream.write("[FVK MCP] approval timeout must be between 1 and 600 seconds\n")
         return 2
@@ -811,6 +816,7 @@ def run_stdio_proxy(
     try:
         trusted_config: Optional[Dict[str, Any]] = None
         capability_context: Optional[CapabilityLeaseContext] = None
+        action_ledger_client: Optional[ActionLedgerClient] = None
         if trusted_policy_store is not None:
             trusted_config, trust_report = load_policy_store(
                 Path(trusted_policy_store), str(trusted_policy_sha256), root
@@ -852,6 +858,19 @@ def run_stdio_proxy(
             error_stream.write(
                 "[FVK MCP] capability lease verified; task/server bindings are active\n"
             )
+            if action_ledger_socket is not None:
+                action_ledger_client = ActionLedgerClient(
+                    Path(action_ledger_socket),
+                    capability_context.owner_uid,
+                    capability_context.owner_gid,
+                    capability_context.gateway_uid,
+                    capability_context.agent_uid,
+                    capability_context.server_uid,
+                    capability_context.policy_sha256,
+                    capability_manifest_digest(capability_context.store_dir),
+                )
+                action_ledger_client.verify_peer()
+                error_stream.write("[FVK MCP] independent operator action receipt sink verified; two-phase receipts are required\n")
 
         active_capability_registry_locks: set = set()
 
@@ -865,9 +884,9 @@ def run_stdio_proxy(
         def _authorize_capability(
             method_name: str, target_name: str, args: Dict[str, Any],
             request_context: Optional[Dict[str, Any]] = None,
-        ) -> Tuple[bool, Optional[int]]:
+        ) -> Tuple[bool, Optional[int], Dict[str, Any]]:
             if capability_context is None:
-                return True, None
+                return True, None, {}
             try:
                 report = authorize_capability_invocation(
                     capability_context,
@@ -879,9 +898,9 @@ def run_stdio_proxy(
                 )
                 descriptor = int(report["_registry_lock_fd"])
                 active_capability_registry_locks.add(descriptor)
-                return True, descriptor
+                return True, descriptor, report
             except (CapabilityLeaseError, OSError, KeyError, TypeError, ValueError):
-                return False, None
+                return False, None, {}
 
         def _record_policy_decision(
             policy_root: Path,
@@ -897,6 +916,61 @@ def run_stdio_proxy(
                 tool_name, decision, reason, config_override=profile_config,
             )
 
+        def _record_action_intent(
+            method_name: str,
+            target_name: str,
+            params: Dict[str, Any],
+            policy_decision: Any,
+            capability_report: Dict[str, Any],
+        ) -> Optional[str]:
+            if action_ledger_client is None:
+                return None
+            if capability_context is None or not capability_report.get("allowed"):
+                raise ActionLedgerError("action receipt requires a successfully authorized capability lease")
+            action_id = uuid.uuid4().hex
+            parent_chain = capability_report.get("parent_chain", [])
+            metadata = {
+                "principal": guard.agent_id,
+                "task_id": capability_context.task_id,
+                "session_id": capability_context.session_id,
+                "server_id": capability_context.server_id,
+                "method": method_name,
+                "target": target_name,
+                "policy_sha256": capability_context.policy_sha256,
+                "lease_id": capability_report["lease_id"],
+                "lease_sha256": capability_report["lease_sha256"],
+                "lease_expires_at": capability_report["lease_expires_at"],
+                "delegation_parent_lease_ids": list(parent_chain[:-1]),
+                "delegation_parent_lease_digests": list(capability_report.get("parent_chain_digests", [])),
+                "approval_provider_id": capability_report.get("approval_provider_id"),
+                "approval_id": capability_report.get("approval_id"),
+                "approver_uid": capability_report.get("approver_uid"),
+                "approved_at": capability_report.get("approved_at"),
+                "descriptor_sha256": None,
+                "decision": policy_decision.decision,
+                "reason": policy_decision.reason,
+                "matched_rule": policy_decision.matched_pattern,
+            }
+            action_ledger_client.record_intent(
+                action_id,
+                metadata,
+                {"method": method_name, "params": params},
+            )
+            return action_id
+
+        def _record_action_outcome(request: Dict[str, Any], original_response: Dict[str, Any], outcome_class: str,
+                                   error_category: str) -> None:
+            action_id = request.get("action_receipt_id")
+            if action_id is None:
+                return
+            if action_ledger_client is None:
+                raise ActionLedgerError("action receipt client disappeared while an action was pending")
+            started = request.get("started_at", time.monotonic())
+            elapsed_ms = int(max(0.0, min(86_400.0, time.monotonic() - started)) * 1000)
+            action_ledger_client.record_outcome(
+                action_id, outcome_class, original_response, elapsed_ms, error_category
+            )
+
         guard = AgentGuardAdapter(
             root,
             agent_id=guard.agent_id,
@@ -904,7 +978,7 @@ def run_stdio_proxy(
             config=profile_config,
             stage_modes=stage_modes,
         )
-    except (AgentGuardError, FVKConfigError, PolicyStoreError, CapabilityLeaseError, OSError, ValueError) as exc:
+    except (AgentGuardError, FVKConfigError, PolicyStoreError, CapabilityLeaseError, ActionLedgerError, OSError, ValueError) as exc:
         error_stream.write("[FVK MCP] startup refused: {0}\n".format(str(exc)))
         return 2
 
@@ -1031,6 +1105,7 @@ def run_stdio_proxy(
                 if isinstance(raw, MCPProxyError):
                     raise raw
                 message = _parse_message(raw, "upstream")
+                request: Optional[Dict[str, Any]] = None
                 if message.get("id") == probe_id and "method" not in message:
                     # A discover response may arrive after the fallback timeout.
                     continue
@@ -1044,7 +1119,17 @@ def run_stdio_proxy(
                     if request is None:
                         log("unmatched upstream JSON-RPC response was suppressed")
                         continue
+                    original_response = copy.deepcopy(message)
                     if request.get("cancelled"):
+                        if request.get("action_receipt_id") is not None:
+                            cancelled_class = "late_after_timeout" if request.get("cancel_reason") == "timeout" else "late_after_cancel"
+                            try:
+                                _record_action_outcome(
+                                    request, original_response, cancelled_class,
+                                    "upstream_rpc_error" if "error" in original_response else "none",
+                                )
+                            except ActionLedgerError:
+                                log("late MCP action outcome could not be checkpointed; intent remains unresolved")
                         log("late upstream response for a cancelled request was suppressed")
                         continue
                     if request is not None:
@@ -1482,6 +1567,35 @@ def run_stdio_proxy(
                         continue
                 else:
                     payload = raw
+                if request is not None and request.get("action_receipt_id") is not None:
+                    original_result = original_response.get("result")
+                    if changed:
+                        outcome_class = "suppressed"
+                        error_category = "response_blocked"
+                    elif "error" in original_response:
+                        outcome_class = "upstream_error"
+                        error_category = "upstream_rpc_error"
+                    elif isinstance(original_result, dict) and original_result.get("isError") is True:
+                        outcome_class = "upstream_error"
+                        error_category = "upstream_tool_error"
+                    else:
+                        outcome_class = "completed"
+                        error_category = "none"
+                    try:
+                        _record_action_outcome(request, original_response, outcome_class, error_category)
+                    except ActionLedgerError:
+                        log("operator action outcome checkpoint failed; result was withheld and the action may already have executed")
+                        if request.get("tools_call"):
+                            withheld = _tool_execution_error(
+                                message.get("id"), bool(request.get("modern")),
+                                "FVK could not durably commit the action outcome; result withheld and action may already have executed.",
+                            )
+                        else:
+                            withheld = _json_rpc_error(
+                                message.get("id"), -32001,
+                                "FVK could not durably commit the action outcome; result withheld and action may already have executed.",
+                            )
+                        payload = _encode_message(withheld)
                 _write_all(output_stream, payload, output_lock)
         except BaseException as exc:
             fatal.set()
@@ -1502,7 +1616,7 @@ def run_stdio_proxy(
                 "_meta": {
                     _PROTOCOL_VERSION_KEY: CURRENT_MCP_VERSION,
                     "io.modelcontextprotocol/clientCapabilities": {},
-                    "io.modelcontextprotocol/clientInfo": {"name": "ForgottenVaultKeys", "version": "1.14.0"},
+                    "io.modelcontextprotocol/clientInfo": {"name": "ForgottenVaultKeys", "version": "1.15.0"},
                 },
             },
         }
@@ -1978,7 +2092,7 @@ def run_stdio_proxy(
                     )
                     continue
                 capability_arguments = params.get("arguments", {}) if kind == "prompt" else {}
-                capability_allowed, capability_reservation_fd = _authorize_capability(
+                capability_allowed, capability_reservation_fd, capability_report = _authorize_capability(
                     method, identifier, capability_arguments, _approval_request_context(params)
                 )
                 if not capability_allowed:
@@ -2010,16 +2124,33 @@ def run_stdio_proxy(
                     )
                     continue
                 if request_key is None:
+                    _release_capability_reservation(capability_reservation_fd)
+                    capability_reservation_fd = None
                     raise MCPProxyError("Internal MCP request ID tracking error")
+                try:
+                    action_receipt_id = _record_action_intent(method, identifier, params, target_decision, capability_report)
+                except ActionLedgerError:
+                    _release_capability_reservation(capability_reservation_fd)
+                    capability_reservation_fd = None
+                    log("operator action intent checkpoint failed; MCP request was not forwarded")
+                    _write_all(
+                        output_stream,
+                        _encode_message(_json_rpc_error(request_id, -32001, "FVK could not durably record this action intent; the request was not forwarded.")),
+                        output_lock,
+                    )
+                    continue
+                pending_record = {
+                    **_pending_lifecycle(message),
+                    "tools_call": False,
+                    "mcp_content_boundary": True,
+                    "policy_target": policy_target,
+                    "modern": _request_is_modern(message, legacy_peer),
+                    "client_capabilities": _request_client_capabilities(message),
+                }
+                if action_receipt_id is not None:
+                    pending_record["action_receipt_id"] = action_receipt_id
                 with pending_lock:
-                    pending[request_key] = {
-                        **_pending_lifecycle(message),
-                        "tools_call": False,
-                        "mcp_content_boundary": True,
-                        "policy_target": policy_target,
-                        "modern": _request_is_modern(message, legacy_peer),
-                        "client_capabilities": _request_client_capabilities(message),
-                    }
+                    pending[request_key] = pending_record
             elif method in MCP_CONTENT_RESPONSE_METHODS:
                 if request_key is not None:
                     with pending_lock:
@@ -2129,7 +2260,7 @@ def run_stdio_proxy(
                     )
                     continue
 
-                capability_allowed, capability_reservation_fd = _authorize_capability(
+                capability_allowed, capability_reservation_fd, capability_report = _authorize_capability(
                     method, tool_name, arguments, _approval_request_context(params)
                 )
                 if not capability_allowed:
@@ -2175,16 +2306,36 @@ def run_stdio_proxy(
                     continue
 
                 if request_key is None:
+                    _release_capability_reservation(capability_reservation_fd)
+                    capability_reservation_fd = None
                     raise MCPProxyError("Internal MCP request ID tracking error")
+                try:
+                    action_receipt_id = _record_action_intent(method, tool_name, params, tool_decision, capability_report)
+                except ActionLedgerError:
+                    _release_capability_reservation(capability_reservation_fd)
+                    capability_reservation_fd = None
+                    log("operator action intent checkpoint failed; MCP tool call was not forwarded")
+                    _write_all(
+                        output_stream,
+                        _encode_message(_tool_execution_error(
+                            request_id, _request_is_modern(message, legacy_peer),
+                            "FVK could not durably record this action intent; the tool call was not forwarded.",
+                        )),
+                        output_lock,
+                    )
+                    continue
+                pending_record = {
+                    **_pending_lifecycle(message),
+                    "tools_call": True,
+                    "tool_name": tool_name,
+                    "method": method,
+                    "modern": _request_is_modern(message, legacy_peer),
+                    "client_capabilities": _request_client_capabilities(message),
+                }
+                if action_receipt_id is not None:
+                    pending_record["action_receipt_id"] = action_receipt_id
                 with pending_lock:
-                    pending[request_key] = {
-                        **_pending_lifecycle(message),
-                        "tools_call": True,
-                        "tool_name": tool_name,
-                        "method": method,
-                        "modern": _request_is_modern(message, legacy_peer),
-                        "client_capabilities": _request_client_capabilities(message),
-                    }
+                    pending[request_key] = pending_record
             elif request_key is not None:
                 with pending_lock:
                     pending[request_key] = {

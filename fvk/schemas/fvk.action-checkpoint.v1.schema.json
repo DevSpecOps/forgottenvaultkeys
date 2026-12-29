@@ -1,0 +1,89 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://forgottenvaultkeys.dev/schemas/fvk.action-checkpoint.v1.schema.json",
+  "title": "ForgottenVaultKeys Action Receipt Checkpoint v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "schema_version",
+    "checkpoint_id",
+    "sequence",
+    "record_id",
+    "record_hmac_sha256",
+    "prefix_chain_sha256",
+    "previous_checkpoint_id",
+    "created_at",
+    "checkpoint_hmac_sha256"
+  ],
+  "properties": {
+    "schema": {
+      "const": "fvk.action-checkpoint.v1"
+    },
+    "schema_version": {
+      "const": 1
+    },
+    "checkpoint_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{32}$"
+    },
+    "sequence": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100000
+    },
+    "record_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{32}$"
+    },
+    "record_hmac_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "previous_checkpoint_id": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[0-9a-f]{32}$"
+    },
+    "created_at": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "checkpoint_hmac_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "prefix_chain_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "sequence": {
+            "const": 1
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "previous_checkpoint_id": {
+            "type": "null"
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "previous_checkpoint_id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$"
+          }
+        }
+      }
+    }
+  ]
+}
